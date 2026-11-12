@@ -130,6 +130,10 @@ fn runtime<'a>(layout: &Layout, schema: &Schema, mode: Mode) -> Vec<Stmt<'a>> {
         out.push(Stmt::Blank);
         out.push(Stmt::Verbatim(CODED.into()));
     }
+    if uses_tail(layout, |tail| matches!(tail, Tail::Bytes { buffer: false, .. })) {
+        out.push(Stmt::Blank);
+        out.push(Stmt::Verbatim("local STRING_SCRATCH: { string } = {}".into()));
+    }
     if uses(layout, |kind| matches!(kind, LeafKind::Rotation { .. })) {
         out.push(Stmt::Blank);
         out.push(Stmt::Verbatim(ROTATION.into()));

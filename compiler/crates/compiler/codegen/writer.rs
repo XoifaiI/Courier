@@ -3,7 +3,7 @@
 
 use super::emitter::{Base, Emitter};
 use super::types::{enum_table, fields_typed, parameters, screaming};
-use crate::layout::{Chunk, Codec, Count, EventLayout, Leaf, LeafKind, NodeId, PathId, Tail, bits_for, mask};
+use crate::layout::{Chunk, Codec, Count, EventLayout, Leaf, LeafKind, LeafSlot, NodeId, PathId, Tail, bits_for, mask};
 use crate::luau::builtins::*;
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
@@ -68,7 +68,7 @@ struct Writer<'e, 'f, 'a> {
     event: &'a str,
     trail: RefCell<Vec<String>>,
     aligned: Cell<bool>,
-    raw_floats: Cell<bool>,
+    raw_leaves: Cell<bool>,
     shared: RefCell<Vec<bool>>,
 }
 
@@ -373,6 +373,9 @@ impl<'a> Writer<'_, '_, 'a> {
                 LeafKind::Value(codec) => match codec {
                     Codec::Bool | Codec::Enum { optional: true, .. } => continue,
                     Codec::Enum { id, .. } if self.chained(id) => continue,
+                    Codec::Int { min, wraps: true, .. } if self.raw_leaves.get() && raw_int(leaf) => {
+                        b.minus(value, min as f64)
+                    }
                     Codec::Int { min, span, wraps: true } => b.invoke(BAND, [b.minus(value, min as f64), b.hex(span)]),
                     Codec::Int { min, span, wraps: false } => {
                         let clamped = self.clamp(b.minus(value, min as f64), span);
@@ -383,7 +386,7 @@ impl<'a> Writer<'_, '_, 'a> {
                         b.invoke(ROUND, [self.clamp(scaled, steps)])
                     }
                     Codec::Enum { id, optional: false } => self.enum_index(id, value, 0, leaf.path),
-                    Codec::F32 if self.raw_floats.get() => {
+                    Codec::F32 if self.raw_leaves.get() => {
                         out.push(self.bind(slot, locals, value));
                         out.push(self.finite_value(b.name(locals.leaves[slot]), leaf.path));
                         continue;
@@ -811,7 +814,7 @@ impl<'a> Writer<'_, '_, 'a> {
                     if self.packable(&[*key, *value]) {
                         let total = locals.count(e, index, count);
                         let entries = [(*key, "[key]."), (*value, "[value].")];
-                        out.extend(self.packed_bytes(*path, &entries, total, |body| {
+                        out.extend(self.packed_bytes(*path, &entries, total, None, |body| {
                             Stmt::ForIn(vec![held_key, held_value], iterable.clone(), body)
                         }));
                         continue;
@@ -899,7 +902,7 @@ impl<'a> Writer<'_, '_, 'a> {
             return out;
         }
         if !flat && self.packable(&[element]) {
-            out.extend(self.packed_bytes(path, &[(element, "")], total, |items| {
+            out.extend(self.packed_bytes(path, &[(element, "")], total, Some((position, item)), |items| {
                 let mut each = body;
                 each.extend(items);
                 Stmt::For(position, b.number(1), total, each)
@@ -929,6 +932,7 @@ impl<'a> Writer<'_, '_, 'a> {
         path: PathId,
         nodes: &[(NodeId, &str)],
         total: ExprId,
+        group: Option<(Name<'a>, Name<'a>)>,
         iterate: impl FnOnce(Block<'a>) -> Stmt<'a>,
     ) -> Block<'a> {
         let (e, b) = (self.e, self.e.b);
@@ -937,68 +941,159 @@ impl<'a> Writer<'_, '_, 'a> {
         let names = [e.temp('B'), e.temp('F'), e.temp('G'), e.temp('Q')];
         let [byte, fill, scale, acc] = names;
         let again = || vec![Stmt::Return(vec![self.again])];
-        let mut item = Vec::new();
-        let mut terms = Vec::new();
-        let mut shift = 0;
-        for &(node, step) in nodes {
-            let node_bits = e.layout.node(node).bits;
-            item.extend(self.within(path, step, || {
-                e.scope(e.layout.node(node).base, || {
-                    let locals = Locals::new(e, node);
-                    let mut out = self.early(node, &locals);
-                    out.extend(self.counts(node, &locals));
-                    out.extend(self.stores(node, &locals));
-                    if node_bits > 0 {
-                        let held = e.temp('W');
-                        out.push(number(held, self.words(node, &locals, None).swap_remove(0)));
-                        let weight = (1u64 << shift) as f64;
-                        terms.push(if shift == 0 { b.name(held) } else { b.mul(b.name(held), b.number(weight)) });
-                    }
-                    for (index, tail) in e.layout.tails(node).iter().enumerate() {
-                        let Tail::Bytes { path, count, buffer } = tail else { continue };
-                        if matches!(count, Count::Fixed(0)) {
-                            continue;
+        let strings: u32 = nodes.iter().map(|(node, _)| joined_strings(e.layout.tails(*node))).sum();
+        let joined = strings > 0
+            && nodes.iter().all(|(node, _)| {
+                e.layout.tails(*node).iter().all(|tail| !matches!(tail, Tail::Bytes { buffer: true, .. }))
+            });
+        let (slot, top, scratch) = if joined {
+            (e.temp('J'), e.temp('T'), e.temp('Z'))
+        } else {
+            (Name::Fixed("_"), Name::Fixed("_"), Name::Fixed("_"))
+        };
+        let build = || -> (Block<'a>, Vec<ExprId>) {
+            let mut item = Vec::new();
+            let mut terms = Vec::new();
+            let mut shift = 0;
+            for &(node, step) in nodes {
+                let node_bits = e.layout.node(node).bits;
+                item.extend(self.within(path, step, || {
+                    e.scope(e.layout.node(node).base, || {
+                        let locals = Locals::new(e, node);
+                        let mut out = self.early(node, &locals);
+                        out.extend(self.counts(node, &locals));
+                        out.extend(self.stores(node, &locals));
+                        if node_bits > 0 {
+                            let held = e.temp('W');
+                            out.push(number(held, self.words(node, &locals, None).swap_remove(0)));
+                            let weight = (1u64 << shift) as f64;
+                            terms.push(if shift == 0 { b.name(held) } else { b.mul(b.name(held), b.number(weight)) });
                         }
-                        let length = locals.count(e, index, count);
-                        let lower = vec![
-                            decrease(b.fixed("Top"), length),
-                            assign(b.fixed("Limit"), b.sub(b.mul(b.fixed("Top"), b.number(8)), b.fixed("GAP"))),
-                        ];
-                        match count {
-                            Count::Fixed(_) => out.extend(lower),
-                            _ => out.push(when(b.gt(length, b.number(0)), lower)),
+                        for (index, tail) in e.layout.tails(node).iter().enumerate() {
+                            let Tail::Bytes { path, count, buffer } = tail else { continue };
+                            if matches!(count, Count::Fixed(0)) {
+                                continue;
+                            }
+                            let length = locals.count(e, index, count);
+                            if joined {
+                                out.push(decrease(b.fixed("Top"), length));
+                                out.push(assign(b.index(b.name(scratch), b.name(slot)), e.read(*path)));
+                                out.push(decrease(b.name(slot), b.number(1)));
+                                continue;
+                            }
+                            let lower = vec![
+                                decrease(b.fixed("Top"), length),
+                                assign(b.fixed("Limit"), b.sub(b.mul(b.fixed("Top"), b.number(8)), b.fixed("GAP"))),
+                            ];
+                            match count {
+                                Count::Fixed(_) => out.extend(lower),
+                                _ => out.push(when(b.gt(length, b.number(0)), lower)),
+                            }
+                            out.push(when(b.gt(b.name(end), b.fixed("Limit")), again()));
+                            let copy = if *buffer {
+                                b.invoke(COPY, [self.stream(), b.fixed("Top"), e.read(*path), b.number(0), length])
+                            } else {
+                                b.invoke(WRITESTRING, [self.stream(), b.fixed("Top"), e.read(*path), length])
+                            };
+                            out.push(Stmt::Call(copy));
                         }
-                        out.push(when(b.gt(b.name(end), b.fixed("Limit")), again()));
-                        let copy = if *buffer {
-                            b.invoke(COPY, [self.stream(), b.fixed("Top"), e.read(*path), b.number(0), length])
-                        } else {
-                            b.invoke(WRITESTRING, [self.stream(), b.fixed("Top"), e.read(*path), length])
-                        };
-                        out.push(Stmt::Call(copy));
-                    }
-                    out
-                })
-            }));
-            shift += node_bits;
-        }
+                        out
+                    })
+                }));
+                shift += node_bits;
+            }
+            (item, terms)
+        };
+        let (mut item, terms) = build();
         let mut out = vec![
             local(end, b.add(self.cursor(), b.mul(total, b.number(bits)))),
             when(b.gt(b.name(end), b.fixed("Limit")), again()),
         ];
+        let pieces = if strings == 1 { total } else { b.mul(total, b.number(strings)) };
+        let mut finish = Vec::new();
+        if joined {
+            out.push(local(slot, pieces));
+            out.push(local(top, b.fixed("Top")));
+            out.push(local(scratch, b.fixed("STRING_SCRATCH")));
+            let concat = || b.invoke(TABLE_CONCAT, [b.name(scratch), b.string(String::new()), b.number(1), pieces]);
+            let used = || b.sub(b.name(top), b.fixed("Top"));
+            let maxima: Vec<u32> = nodes
+                .iter()
+                .flat_map(|(node, _)| e.layout.tails(*node))
+                .filter_map(|tail| match tail {
+                    Tail::Bytes { count, .. } if !matches!(count, Count::Fixed(0)) => count_max(count),
+                    _ => None,
+                })
+                .collect();
+            let (whole, item_index, first) = (e.temp('S'), e.temp('I'), e.temp('K'));
+            let mut cuts =
+                vec![local(first, b.sub(pieces, b.mul(b.sub(b.name(item_index), b.number(1)), b.number(strings))))];
+            for (offset, max) in maxima.iter().enumerate() {
+                let at = if offset == 0 { b.name(first) } else { b.minus(b.name(first), offset as f64) };
+                let cut = b.invoke(STRING_SUB, [b.index(b.name(scratch), at), b.number(1), b.number(*max)]);
+                cuts.push(assign(b.index(b.name(scratch), at), cut));
+            }
+            finish.push(when(
+                b.lt(b.fixed("Top"), b.name(top)),
+                vec![
+                    assign(b.fixed("Limit"), b.sub(b.mul(b.fixed("Top"), b.number(8)), b.fixed("GAP"))),
+                    when(b.gt(b.name(end), b.fixed("Limit")), again()),
+                    local(whole, concat()),
+                    when(
+                        b.ne(b.invoke(STRING_LEN, [b.name(whole)]), used()),
+                        vec![Stmt::For(item_index, b.number(1), total, cuts), assign(b.name(whole), concat())],
+                    ),
+                    Stmt::Call(b.invoke(WRITESTRING, [self.stream(), b.fixed("Top"), b.name(whole), used()])),
+                ],
+            ));
+        }
         if bits == 0 {
             out.push(iterate(item));
+            out.extend(finish);
             return out;
         }
         item.extend(self.accumulate(names, b.sum(terms), b.number((1u64 << bits) as f64), b.number(bits)));
         let kept = b.invoke(BAND, [b.invoke(READU8, [self.stream(), b.name(byte)]), b.sub(b.name(scale), b.number(1))]);
-        out.push(Stmt::Do(vec![
+        let mut block = vec![
             local(byte, b.floor_div(self.cursor(), b.number(8))),
             local(fill, b.invoke(BAND, [self.cursor(), b.number(7)])),
             local(scale, b.invoke(LSHIFT, [b.number(1), b.name(fill)])),
             local(acc, kept),
-            iterate(item),
-            Stmt::Call(b.invoke(WRITEU32, [self.stream(), b.name(byte), b.name(acc)])),
-        ]));
+        ];
+        let factor = PACKED_BITS / bits;
+        match group {
+            Some((position, held)) if factor >= 2 && nodes.len() == 1 => {
+                let base = e.layout.node(nodes[0].0).base;
+                let step = e.temp('P');
+                let mut body = Vec::new();
+                let mut words = Vec::new();
+                for at in 0..factor {
+                    let each = e.temp('X');
+                    e.bind(base, Base::Local(each));
+                    let back = f64::from(factor - 1 - at);
+                    let last = b.mul(b.name(step), b.number(factor));
+                    let index = if back == 0.0 { last } else { b.minus(last, back) };
+                    body.push(local(each, b.index(e.read(path), index)));
+                    let (code, terms) = build();
+                    body.extend(code);
+                    let word = b.sum(terms);
+                    let weight = (1u64 << (at * bits)) as f64;
+                    words.push(if at == 0 { word } else { b.mul(word, b.number(weight)) });
+                }
+                e.bind(base, Base::Local(held));
+                let span = factor * bits;
+                body.extend(self.accumulate(names, b.sum(words), b.number((1u64 << span) as f64), b.number(span)));
+                let groups = b.floor_div(total, b.number(factor));
+                block.push(Stmt::For(step, b.number(1), groups, body));
+                let mut single = vec![local(held, b.index(e.read(path), b.name(position)))];
+                single.extend(item);
+                block.push(Stmt::For(position, b.add(b.mul(groups, b.number(factor)), b.number(1)), total, single));
+            }
+            _ => block.push(iterate(item)),
+        }
+        block.push(Stmt::Call(b.invoke(WRITEU32, [self.stream(), b.name(byte), b.name(acc)])));
+        out.push(Stmt::Do(block));
+        out.extend(finish);
         out.push(assign(self.cursor(), b.name(end)));
         out
     }
@@ -1011,7 +1106,8 @@ impl<'a> Writer<'_, '_, 'a> {
         let leaves = layout.leaves(element);
         let writes = leaves.iter().map(direct_write).collect::<Option<Vec<_>>>()?;
         let floats = leaves.iter().any(|leaf| matches!(leaf.kind, LeafKind::Value(Codec::F32)));
-        (leaves.len() == 1 || floats).then_some(writes)
+        let raw = leaves.iter().all(|leaf| raw_int(leaf) || matches!(leaf.kind, LeafKind::Value(Codec::F32)));
+        (leaves.len() == 1 || floats || raw).then_some(writes)
     }
 
     fn whole_array(
@@ -1024,33 +1120,61 @@ impl<'a> Writer<'_, '_, 'a> {
     ) -> Block<'a> {
         let (e, b) = (self.e, self.e.b);
         let byte = e.temp('B');
+        let vectors: Vec<([LeafSlot; 3], Name<'a>)> =
+            e.layout.byte_vectors(element).into_iter().map(|axes| (axes, e.temp('A'))).collect();
         let mut body = prefix;
-        body.extend(self.whole_item(element, writes, byte));
-        vec![
-            Stmt::Do(vec![
-                local(byte, b.floor_div(self.cursor(), b.number(8))),
-                Stmt::For(position, b.number(1), total, body),
-            ]),
-            increase(self.cursor(), b.mul(total, b.number(e.layout.node(element).bits))),
-        ]
+        body.extend(self.whole_item(element, writes, byte, &vectors));
+        let mut block = vec![local(byte, b.floor_div(self.cursor(), b.number(8)))];
+        for (_, sum) in &vectors {
+            block.push(Stmt::Local(*sum, Some("Vector3".into()), Some(b.fixed(VECTOR3_ZERO))));
+        }
+        block.push(Stmt::For(position, b.number(1), total, body));
+        for (axes, sum) in &vectors {
+            let message = format!(
+                "Courier: {} must have finite components, not NaN or infinity",
+                self.place(self.vector_path(element, axes))
+            );
+            block.push(when(b.ne(b.name(*sum), b.fixed(VECTOR3_ZERO)), vec![self.fail(message)]));
+        }
+        vec![Stmt::Do(block), increase(self.cursor(), b.mul(total, b.number(e.layout.node(element).bits)))]
     }
 
-    fn whole_item(&self, element: NodeId, writes: &[&'static str], byte: Name<'a>) -> Block<'a> {
+    fn vector_path(&self, element: NodeId, axes: &[LeafSlot; 3]) -> PathId {
+        let axis = self.e.layout.leaf(element, axes[0]).path;
+        self.e.layout.path(axis).parent.expect("an axis is a field of its vector")
+    }
+
+    fn whole_item(
+        &self,
+        element: NodeId,
+        writes: &[&'static str],
+        byte: Name<'a>,
+        vectors: &[([LeafSlot; 3], Name<'a>)],
+    ) -> Block<'a> {
         let (e, b) = (self.e, self.e.b);
         let bytes = e.layout.node(element).bits / 8;
         e.scope(e.layout.node(element).base, || {
             let locals = Locals::new(e, element);
+            let whole = |slot: usize| vectors.iter().any(|(axes, _)| axes[0].0 as usize == slot);
+            let inner =
+                |slot: usize| vectors.iter().any(|(axes, _)| axes[1..].iter().any(|axis| axis.0 as usize == slot));
             let mut out = self.early(element, &locals);
-            self.raw_floats.set(true);
-            out.extend(self.stores(element, &locals));
-            self.raw_floats.set(false);
+            self.raw_leaves.set(true);
+            out.extend(self.stores_where(element, &locals, &|slot| !whole(slot) && !inner(slot)));
+            self.raw_leaves.set(false);
+            for (axes, sum) in vectors {
+                let held = locals.leaves[axes[0].0 as usize];
+                out.push(Stmt::Local(held, Some("Vector3".into()), Some(e.read(self.vector_path(element, axes)))));
+                out.push(increase(b.name(*sum), b.mul(b.name(held), b.number(0))));
+            }
             let leaves = e.layout.leaves(element);
-            let mut order: Vec<usize> = (0..leaves.len()).collect();
+            let mut order: Vec<usize> = (0..leaves.len()).filter(|slot| !inner(*slot)).collect();
             order.sort_by_key(|slot| std::cmp::Reverse(leaves[*slot].position));
             for slot in order {
                 let offset = leaves[slot].position / 8;
                 let at = if offset == 0 { b.name(byte) } else { b.add(b.name(byte), b.number(offset)) };
-                out.push(Stmt::Call(b.invoke(writes[slot], [self.stream(), at, b.name(locals.leaves[slot])])));
+                let write = if whole(slot) { WRITEVEC } else { writes[slot] };
+                out.push(Stmt::Call(b.invoke(write, [self.stream(), at, b.name(locals.leaves[slot])])));
             }
             out.push(increase(b.name(byte), b.number(bytes)));
             out
@@ -1097,7 +1221,7 @@ impl<'a> Writer<'_, '_, 'a> {
         group.push(increase(b.name(byte), b.number(4)));
         e.bind(base, Base::Local(item));
         let mut single = prefix;
-        single.extend(self.whole_item(element, &[write], byte));
+        single.extend(self.whole_item(element, &[write], byte, &[]));
         let groups = b.floor_div(total, b.number(factor));
         let done = b.mul(groups, b.number(factor));
         vec![
@@ -1413,6 +1537,16 @@ fn direct_write(leaf: &Leaf) -> Option<&'static str> {
     }
 }
 
+fn raw_int(leaf: &Leaf) -> bool {
+    matches!(leaf.kind, LeafKind::Value(Codec::Int { wraps: true, span, .. }) if span == mask(leaf.bits))
+        && matches!(leaf.bits, 8 | 16 | 32)
+}
+
+fn joined_strings(tails: &[Tail]) -> u32 {
+    tails.iter().filter(|tail| matches!(tail, Tail::Bytes { count, .. } if !matches!(count, Count::Fixed(0)))).count()
+        as u32
+}
+
 pub fn count_max(count: &Count) -> Option<u32> {
     match *count {
         Count::Fixed(fixed) => Some(fixed),
@@ -1459,7 +1593,7 @@ pub fn writer<'a>(e: &Emitter<'_, 'a>, event: &EventLayout, spilled: bool) -> St
         event: &declared.name,
         trail: RefCell::new(Vec::new()),
         aligned: Cell::new(false),
-        raw_floats: Cell::new(false),
+        raw_leaves: Cell::new(false),
         shared: RefCell::new(Vec::new()),
     };
     let mut body = e.scope(base, || writer.message(event));

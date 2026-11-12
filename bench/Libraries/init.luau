@@ -90,6 +90,12 @@ local ENTRIES: { [string]: Entry } = {
 			return require("@self/Squash")
 		end,
 	},
+	VoidSentryUltimate = {
+		Vendor = "voidsentryultimate",
+		Load = function(): Library
+			return require("@self/VoidSentryUltimate")
+		end,
+	},
 	Zap = {
 		Vendor = "zap",
 		Load = function(): Library

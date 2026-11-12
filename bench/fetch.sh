@@ -7,14 +7,16 @@ QUICKNET_COMMIT=edba9a2
 BLINK_VERSION=v0.18.9
 BLINKBLOX_VERSION=v1.3.1
 ZAP_VERSION=v0.6.29
-NETRAY_VERSION=v0.1.1-cli.1
+NETRAY_VERSION=v0.2.0
 SQUASH_VERSION=v5.0.0
-SATSET_VERSION=v0.5.0
+SATSET_VERSION=v0.6.0
 BYTENET_COMMIT=92addc1
 BITNET_COMMIT=f16394b
 PAKNET_VERSION=v0.9.0
 PACK_VERSION=v0.12.1
+VOIDSENTRY_VERSION=V1.2.0
 WORK=$(mktemp -d)
+mkdir -p vendor
 
 Clone() {
 	git clone --quiet "https://github.com/$1.git" "$WORK/$2"
@@ -54,6 +56,11 @@ Clone minecoiii2/bitnet bitnet "$BITNET_COMMIT"
 rm -rf vendor/bitnet
 cp -r "$WORK/bitnet/BitNet" vendor/bitnet
 cp "$WORK/bitnet/LICENSE" vendor/bitnet.LICENSE
+
+Clone Elentium/VoidSentryUltimate voidsentryultimate "$VOIDSENTRY_VERSION"
+rm -rf vendor/voidsentryultimate
+cp -r "$WORK/voidsentryultimate/packages/voidsentryultimate/src" vendor/voidsentryultimate
+cp "$WORK/voidsentryultimate/LICENSE" vendor/voidsentryultimate.LICENSE
 
 Clone isoopod/PakNet paknet "$PAKNET_VERSION"
 Clone isoopod/Pack pack "$PACK_VERSION"
@@ -105,6 +112,7 @@ gh release download "$NETRAY_VERSION" --repo AstaWasTaken/NetRay-Compile -p "Net
 unzip -q "$WORK/NetRay-Compile-windows-x86_64.zip" -d "$WORK"
 rm -rf vendor/netraycompile
 "$WORK/NetRay-Compile.exe" compile schemas/Bench.idl --out-dir vendor/netraycompile --scope NetRayCompile
+rm vendor/netraycompile/Schema.idl vendor/netraycompile/CompileInfo.txt
 cp "$WORK/netray/LICENSE" vendor/netraycompile.LICENSE
 
 ../compiler/target/release/courier.exe --runtime 'game:GetService("ReplicatedStorage"):WaitForChild("Courier")' schemas/Bench.courier vendor/net

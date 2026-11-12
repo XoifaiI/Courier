@@ -241,6 +241,35 @@ impl<'a> Layout<'a> {
         self.directions.iter().flat_map(|direction| direction.events.iter().map(move |event| (direction, event)))
     }
 
+    pub fn byte_vectors(&self, node: NodeId) -> Vec<[LeafSlot; 3]> {
+        let mut out = Vec::new();
+        self.collect_byte_vectors(node, self.node(node).shape, &mut out);
+        out
+    }
+
+    fn collect_byte_vectors(&self, node: NodeId, shape: ShapeId, out: &mut Vec<[LeafSlot; 3]>) {
+        match self.shape(shape) {
+            Shape::Vector(axes) => {
+                let [x, y, z] = axes.map(|axis| self.leaf(node, axis));
+                let real =
+                    [x, y, z].iter().all(|leaf| matches!(leaf.kind, LeafKind::Value(Codec::F32)) && leaf.is_placed());
+                if real
+                    && x.position.is_multiple_of(8)
+                    && y.position == x.position + 32
+                    && z.position == x.position + 64
+                {
+                    out.push(*axes);
+                }
+            }
+            Shape::Struct(fields) => {
+                for field in self.fields(fields) {
+                    self.collect_byte_vectors(node, field.shape, out);
+                }
+            }
+            Shape::Leaf(_) | Shape::Rotation { .. } | Shape::Tail(_) => {}
+        }
+    }
+
     pub fn any_tail(&self, node: NodeId, found: &impl Fn(&Tail) -> bool) -> bool {
         self.tails(node).iter().any(|tail| {
             found(tail)

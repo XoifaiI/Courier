@@ -39,6 +39,8 @@ pub struct Reader<'f, 'e, 'a> {
     head_end: Cell<Option<Name<'a>>>,
     item_byte: Cell<Option<ExprId>>,
     unfinite: Cell<Option<Name<'a>>>,
+    unfinite_vectors: Cell<Option<Name<'a>>>,
+    checked: Cell<bool>,
     raw: Cell<Option<Name<'a>>>,
 }
 
@@ -54,12 +56,80 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
             head_end: Cell::new(None),
             item_byte: Cell::new(None),
             unfinite: Cell::new(None),
+            unfinite_vectors: Cell::new(None),
+            checked: Cell::new(false),
             raw: Cell::new(None),
         }
     }
 
     fn cursor(&self) -> ExprId {
         self.e.fixed("Cursor")
+    }
+
+    fn cursor_byte(&self) -> ExprId {
+        let b = self.e.b;
+        b.invoke(RSHIFT, [self.cursor(), b.number(3)])
+    }
+
+    fn validatable(&self, nodes: &[NodeId]) -> bool {
+        let layout = self.e.layout;
+        nodes.iter().all(|node| {
+            self.fixed_head(*node)
+                && layout.groups(*node).is_empty()
+                && layout.leaves(*node).iter().all(|leaf| {
+                    leaf.is_placed() && !matches!(leaf.kind, LeafKind::Value(Codec::F32 | Codec::F64 { .. }))
+                })
+        })
+    }
+
+    fn validate(&self, nodes: &[NodeId], total: ExprId, out: &mut Block<'a>) {
+        let (e, b) = (self.e, self.e.b);
+        let start = e.temp('A');
+        let sum = e.temp('L');
+        let mut longest: Vec<(u64, Name<'a>)> = Vec::new();
+        let mut fixed = 0;
+        let mut body = Vec::new();
+        for &node in nodes {
+            let mut item = self.rebuild(node, false);
+            let leaves = e.layout.leaves(node);
+            for tail in e.layout.tails(node) {
+                let Tail::Bytes { count, .. } = tail else { continue };
+                match *count {
+                    Count::Fixed(bytes) => fixed += bytes,
+                    Count::Head { leaf: slot, .. } => {
+                        let leaf = &leaves[slot.0 as usize];
+                        item.push(increase(b.name(sum), self.leaf_value(leaf, self.extract(leaf))));
+                    }
+                    Count::Coded { .. } => unreachable!("a fixed head's strings have uncoded lengths"),
+                }
+            }
+            for leaf in leaves {
+                let Some(max) = leaf.check_max else { continue };
+                let name = match longest.iter().find(|(seen, _)| *seen == max) {
+                    Some((_, name)) => *name,
+                    None => {
+                        let name = e.temp('L');
+                        longest.push((max, name));
+                        name
+                    }
+                };
+                item.push(assign(b.name(name), b.invoke(MAX, [b.name(name), self.extract(leaf)])));
+            }
+            body.push(Stmt::Do(item));
+            body.push(increase(self.cursor(), b.number(e.layout.node(node).bits)));
+        }
+        out.push(local(start, self.cursor()));
+        out.push(local(sum, if fixed == 0 { b.number(0) } else { b.mul(total, b.number(fixed)) }));
+        for (_, name) in &longest {
+            out.push(local(*name, b.number(0)));
+        }
+        out.push(Stmt::For(e.temp('I'), b.number(1), total, body));
+        out.push(assign(self.cursor(), b.name(start)));
+        for (max, name) in &longest {
+            out.push(when(b.gt(b.name(*name), b.number(*max as f64)), vec![self.refuse()]));
+        }
+        let end = self.head_end.get().expect("a validated list's heads are hoisted");
+        out.push(when(b.gt(b.name(sum), b.sub(b.fixed("ByteCursor"), b.name(end))), vec![self.refuse()]));
     }
 
     fn source(&self) -> ExprId {
@@ -220,7 +290,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
             if !direct && !used.iter().any(|&is_used| is_used) {
                 return Vec::new();
             }
-            let byte = self.item_byte.get().unwrap_or_else(|| b.floor_div(self.cursor(), b.number(8)));
+            let byte = self.item_byte.get().unwrap_or_else(|| self.cursor_byte());
             let mut out = vec![local(Name::Fixed("Byte"), byte)];
             for (at, &is_used) in used.iter().enumerate() {
                 if is_used {
@@ -244,7 +314,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         let raw = |at: u32| b.name(Name::Temp('A', at));
         let mut out = Vec::new();
         if !first_word_read {
-            out.push(local(Name::Fixed("Byte"), b.floor_div(self.cursor(), b.number(8))));
+            out.push(local(Name::Fixed("Byte"), self.cursor_byte()));
             out.push(local(Name::Fixed("Shift"), b.invoke(BAND, [self.cursor(), b.number(7)])));
             let first = if start == 0 { b.fixed("Byte") } else { b.add(b.fixed("Byte"), b.number(start * 4)) };
             out.push(local(Name::Temp('A', start), b.invoke(READU32, [self.source(), first])));
@@ -379,10 +449,18 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         (out, digits)
     }
 
-    fn shape_value(&self, shape: ShapeId, leaves: &[ExprId], tails: &[ExprId], tag: Option<&'a str>) -> ExprId {
+    fn shape_value(
+        &self,
+        shape: ShapeId,
+        leaves: &[ExprId],
+        tails: &[ExprId],
+        vectors: &[[LeafSlot; 3]],
+        tag: Option<&'a str>,
+    ) -> ExprId {
         let (e, b) = (self.e, self.e.b);
         match e.layout.shape(shape) {
             Shape::Leaf(slot) => leaves[slot.0 as usize],
+            Shape::Vector(axes) if vectors.contains(axes) => leaves[axes[0].0 as usize],
             Shape::Vector([x, y, z]) => {
                 b.invoke(VECTOR3_NEW, [leaves[x.0 as usize], leaves[y.0 as usize], leaves[z.0 as usize]])
             }
@@ -403,7 +481,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
                     entries.push(Entry { key: Some(UNION_TAG.into()), value: b.string(variant) });
                 }
                 for field in e.layout.fields(fields) {
-                    let value = self.shape_value(field.shape, leaves, tails, None);
+                    let value = self.shape_value(field.shape, leaves, tails, vectors, None);
                     entries.push(Entry { key: Some(field.name.into()), value });
                 }
                 b.table(entries, false)
@@ -411,12 +489,18 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         }
     }
 
-    fn field_values(&self, node: NodeId, leaves: &[ExprId], tails: &[ExprId]) -> Vec<ExprId> {
+    fn field_values(
+        &self,
+        node: NodeId,
+        leaves: &[ExprId],
+        tails: &[ExprId],
+        vectors: &[[LeafSlot; 3]],
+    ) -> Vec<ExprId> {
         let layout = self.e.layout;
         let Shape::Struct(fields) = layout.shape(layout.node(node).shape) else {
             panic!("an event's shape is its fields");
         };
-        layout.fields(fields).iter().map(|field| self.shape_value(field.shape, leaves, tails, None)).collect()
+        layout.fields(fields).iter().map(|field| self.shape_value(field.shape, leaves, tails, vectors, None)).collect()
     }
 
     fn locals(&self, node: NodeId) -> Locals<'a> {
@@ -433,20 +517,32 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
 
     fn node_read(&self, node: NodeId, check_head: bool, tag: Option<&'a str>, out: &mut Block<'a>) -> ExprId {
         let locals = self.locals(node);
-        self.read_into(node, &locals, check_head, out);
+        let vectors = self.read_into(node, &locals, check_head, out);
         let shape = self.e.layout.node(node).shape;
-        self.shape_value(shape, &self.names(&locals.leaves), &self.names(&locals.tails), tag)
+        self.shape_value(shape, &self.names(&locals.leaves), &self.names(&locals.tails), &vectors, tag)
     }
 
-    fn read_into(&self, node: NodeId, locals: &Locals<'a>, check_head: bool, out: &mut Block<'a>) {
+    fn read_into(
+        &self,
+        node: NodeId,
+        locals: &Locals<'a>,
+        check_head: bool,
+        out: &mut Block<'a>,
+    ) -> Vec<[LeafSlot; 3]> {
         let (e, b) = (self.e, self.e.b);
         let bits = e.layout.node(node).bits;
         let leaves = e.layout.leaves(node);
         if check_head && bits > 0 {
             out.push(when(b.gt(b.add(self.cursor(), b.number(bits)), self.bit_limit()), vec![self.refuse()]));
         }
+        let vectors = self.byte_vectors(node);
+        let whole = |slot: usize| vectors.iter().any(|axes| axes[0].0 as usize == slot);
+        let inner = |slot: usize| vectors.iter().any(|axes| axes[1..].iter().any(|axis| axis.0 as usize == slot));
         if !leaves.is_empty() {
-            let declared = leaves.iter().zip(&locals.leaves).map(|(leaf, name)| (*name, self.leaf_type(leaf)));
+            let declared =
+                leaves.iter().zip(&locals.leaves).enumerate().filter(|(slot, _)| !inner(*slot)).map(
+                    |(slot, (leaf, name))| (*name, if whole(slot) { "Vector3".into() } else { self.leaf_type(leaf) }),
+                );
             out.push(Stmt::Declare(declared.collect()));
             let chunks = self.chunks(node);
             let wide = chunks.len() > 1;
@@ -455,7 +551,16 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
             for (index, range) in chunks.into_iter().enumerate() {
                 body.extend(self.rebuild_range(node, false, self.reach(node, &range)));
                 for (slot, (leaf, name)) in leaves.iter().zip(&locals.leaves).enumerate() {
-                    if !range.contains(&(leaf.position / 32)) {
+                    if !range.contains(&(leaf.position / 32)) || inner(slot) {
+                        continue;
+                    }
+                    if whole(slot) {
+                        let assigned = self.vector_assign(leaf, *name);
+                        if wide {
+                            body.push(Stmt::Do(assigned));
+                        } else {
+                            body.extend(assigned);
+                        }
                         continue;
                     }
                     if matches!(leaf.kind, LeafKind::Value(Codec::F64 { high: true })) {
@@ -502,6 +607,26 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
             out.push(increase(self.cursor(), b.number(bits)));
         }
         self.tails_read(node, locals, out);
+        vectors
+    }
+
+    fn byte_vectors(&self, node: NodeId) -> Vec<[LeafSlot; 3]> {
+        if !self.aligned.get() {
+            return Vec::new();
+        }
+        self.e.layout.byte_vectors(node)
+    }
+
+    fn vector_assign(&self, leaf: &Leaf, name: Name<'a>) -> Block<'a> {
+        let b = self.e.b;
+        let byte = leaf.position / 8;
+        let offset = if byte == 0 { b.fixed("Byte") } else { b.add(b.fixed("Byte"), b.number(byte)) };
+        let unfinite = b.mul(b.name(name), b.number(0));
+        let check = match self.unfinite_vectors.get() {
+            Some(sum) => increase(b.name(sum), unfinite),
+            None => when(b.ne(unfinite, b.fixed(VECTOR3_ZERO)), vec![self.refuse()]),
+        };
+        vec![assign(b.name(name), b.invoke(READVEC, [self.source(), offset])), check]
     }
 
     fn map_table(&self, count: &Count, total: ExprId) -> ExprId {
@@ -539,7 +664,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         let declared = key_leaves.iter().chain(&value_leaves).map(|(leaf, name)| (*name, self.leaf_type(leaf)));
         out.push(Stmt::Declare(declared.collect()));
         let mut body = vec![
-            local(Name::Fixed("Byte"), b.floor_div(self.cursor(), b.number(8))),
+            local(Name::Fixed("Byte"), self.cursor_byte()),
             local(Name::Fixed("Shift"), b.invoke(BAND, [self.cursor(), b.number(7)])),
             local(
                 Name::Temp('W', 0),
@@ -560,7 +685,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         let shape = |node: NodeId, locals: &Locals<'a>| {
             let leaves = self.names(&locals.leaves);
             let tails = self.names(&locals.tails);
-            self.shape_value(e.layout.node(node).shape, &leaves, &tails, None)
+            self.shape_value(e.layout.node(node).shape, &leaves, &tails, &[], None)
         };
         Some((shape(key, &key_locals), shape(value, &value_locals)))
     }
@@ -582,9 +707,17 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
                     let entry_bits = e.layout.node(*key).min_bits + e.layout.node(*value).min_bits;
                     let room = b.sub(self.bit_limit(), self.cursor());
                     out.push(when(b.gt(b.mul(total, b.number(entry_bits)), room), vec![self.refuse()]));
-                    out.push(local(held, b.cast(self.map_table(count, total), "any")));
+                    let validated = self.validatable(&[*key, *value]);
+                    if !validated {
+                        out.push(local(held, b.cast(self.map_table(count, total), "any")));
+                    }
                     let outer = self.head_end.get();
                     let hoisted = self.hoist(&[*key, *value], total, out);
+                    if validated {
+                        self.validate(&[*key, *value], total, out);
+                        out.push(local(held, b.cast(self.map_table(count, total), "any")));
+                    }
+                    let checked = self.checked.replace(validated);
                     let mut body = Vec::new();
                     let key_held = e.temp('K');
                     let paired = if hoisted { self.pair_read(*key, *value, &mut body) } else { None };
@@ -606,6 +739,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
                     } else {
                         body.push(assign(target, read_value));
                     }
+                    self.checked.set(checked);
                     out.push(Stmt::For(e.temp('I'), b.number(1), total, body));
                 }
                 Tail::Array { count, element, chunk: Some(chunk), .. } => {
@@ -649,28 +783,49 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
                         self.aligned.set(aligned);
                         continue;
                     }
-                    out.push(local(held, b.cast(b.invoke(TABLE_CREATE, [total]), "any")));
+                    let has_tails = !e.layout.tails(*element).is_empty();
+                    let validated = has_tails && self.validatable(&[*element]);
+                    if !validated {
+                        out.push(local(held, b.cast(b.invoke(TABLE_CREATE, [total]), "any")));
+                    }
                     let position = e.temp('I');
                     let mut body = Vec::new();
-                    let has_tails = !e.layout.tails(*element).is_empty();
                     let indexed = *padded && !has_tails && !self.bare_instance(*element);
-                    let floats =
-                        indexed && e.layout.leaves(*element).iter().any(|leaf| self.direct(leaf) == Some(READF32));
+                    let vectors = if indexed { self.byte_vectors(*element) } else { Vec::new() };
+                    let in_vector =
+                        |slot: usize| vectors.iter().any(|axes| axes.iter().any(|axis| axis.0 as usize == slot));
+                    let floats = indexed
+                        && e.layout
+                            .leaves(*element)
+                            .iter()
+                            .enumerate()
+                            .any(|(slot, leaf)| self.direct(leaf) == Some(READF32) && !in_vector(slot));
                     let unfinite = e.temp('U');
                     if floats {
                         out.push(local(unfinite, b.number(0)));
                         self.unfinite.set(Some(unfinite));
                     }
+                    let unfinite_vectors = (!vectors.is_empty()).then(|| e.temp('U'));
+                    if let Some(sum) = unfinite_vectors {
+                        out.push(Stmt::Local(sum, Some("Vector3".into()), Some(b.fixed(VECTOR3_ZERO))));
+                        self.unfinite_vectors.set(Some(sum));
+                    }
                     let base = e.temp('B');
                     if indexed {
                         let bytes = element_node.bits / 8;
-                        out.push(local(base, b.sub(b.floor_div(self.cursor(), b.number(8)), b.number(bytes))));
+                        out.push(local(base, b.sub(self.cursor_byte(), b.number(bytes))));
                         let step = if bytes == 1 { b.name(position) } else { b.mul(b.name(position), b.number(bytes)) };
                         self.item_byte.set(Some(b.add(b.name(base), step)));
                     }
                     let outer = self.head_end.get();
                     let hoisted = has_tails && self.hoist(&[*element], total, out);
+                    if validated {
+                        self.validate(&[*element], total, out);
+                        out.push(local(held, b.cast(b.invoke(TABLE_CREATE, [total]), "any")));
+                    }
+                    let checked = self.checked.replace(validated);
                     let value = self.node_read(*element, has_tails && !hoisted, None, &mut body);
+                    self.checked.set(checked);
                     self.head_end.set(outer);
                     if self.bare_instance(*element) {
                         let kept = e.temp('K');
@@ -732,6 +887,10 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
                         self.unfinite.set(None);
                         out.push(when(b.ne(b.name(unfinite), b.number(0)), vec![self.refuse()]));
                     }
+                    if let Some(sum) = unfinite_vectors {
+                        self.unfinite_vectors.set(None);
+                        out.push(when(b.ne(b.name(sum), b.fixed(VECTOR3_ZERO)), vec![self.refuse()]));
+                    }
                     if indexed {
                         self.item_byte.set(None);
                         out.push(increase(self.cursor(), b.mul(total, b.number(element_node.bits))));
@@ -744,8 +903,10 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
                         Some(end) => b.name(end),
                         None => b.invoke(RSHIFT, [b.add(self.cursor(), b.number(7)), b.number(3)]),
                     };
-                    let room = b.sub(b.fixed("ByteCursor"), used);
-                    out.push(when(b.gt(total, room), vec![self.refuse()]));
+                    if !self.checked.get() {
+                        let room = b.sub(b.fixed("ByteCursor"), used);
+                        out.push(when(b.gt(total, room), vec![self.refuse()]));
+                    }
                     out.push(decrease(b.fixed("ByteCursor"), total));
                     if *buffer {
                         out.push(local(held, b.invoke(CREATE, [total])));
@@ -802,12 +963,12 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         let shape = e.layout.node(element).shape;
         let (filled, step, packed, part) = (e.temp('I'), e.temp('J'), e.temp('R'), e.temp('Q'));
         let window = || {
-            let word = b.invoke(READU32, [self.source(), b.floor_div(self.cursor(), b.number(8))]);
+            let word = b.invoke(READU32, [self.source(), self.cursor_byte()]);
             b.invoke(RSHIFT, [word, b.invoke(BAND, [self.cursor(), b.number(7)])])
         };
         let split = |count: ExprId| {
             let digit = b.sub(b.name(packed), b.mul(b.name(part), b.number(chunk.base as f64)));
-            let value = self.shape_value(shape, &[self.leaf_value(leaf, digit)], &[], None);
+            let value = self.shape_value(shape, &[self.leaf_value(leaf, digit)], &[], &[], None);
             let target = b.index(b.name(held), b.add(b.name(filled), b.name(step)));
             vec![
                 Stmt::For(
@@ -872,7 +1033,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
             let target = b.index(b.name(held), b.minus(b.name(end), f64::from(7 - bit)));
             body.push(assign(target, b.invoke(BTEST, [b.name(bits), b.hex(1 << bit)])));
         }
-        let mut walk = vec![local(base, b.sub(b.floor_div(self.cursor(), b.number(8)), b.number(1)))];
+        let mut walk = vec![local(base, b.sub(self.cursor_byte(), b.number(1)))];
         if !aligned {
             walk.push(local(shift, b.invoke(BAND, [self.cursor(), b.number(7)])));
         }
@@ -925,7 +1086,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
             Count::Coded { k, max } => {
                 let (held, window, zeros, top) = (e.temp('C'), e.temp('H'), e.temp('Z'), e.temp('N'));
                 out.push(Stmt::Local(held, Some("number".into()), None));
-                let read = b.invoke(READU32, [self.source(), b.floor_div(self.cursor(), b.number(8))]);
+                let read = b.invoke(READU32, [self.source(), self.cursor_byte()]);
                 let low = b.invoke(EXTRACT, [b.name(window), b.add(b.name(zeros), b.number(1)), b.name(top)]);
                 let value = b.sub(b.add(low, b.invoke(LSHIFT, [b.number(1), b.name(top)])), b.number(1u32 << k));
                 let fast = vec![
@@ -1021,8 +1182,8 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         let instances = self.has_instances(event.node);
         let mut body = Vec::new();
         let locals = self.locals(event.node);
-        self.read_into(event.node, &locals, true, &mut body);
-        let values = self.field_values(event.node, &self.names(&locals.leaves), &self.names(&locals.tails));
+        let vectors = self.read_into(event.node, &locals, true, &mut body);
+        let values = self.field_values(event.node, &self.names(&locals.leaves), &self.names(&locals.tails), &vectors);
         body.extend(self.deliver(event, values, false));
         let instance_cursor = if instances { b.fixed("InstanceCursor") } else { b.number(0) };
         body.push(Stmt::Return(vec![self.cursor(), b.fixed("ByteCursor"), instance_cursor]));
@@ -1067,6 +1228,9 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         }
         if let (Some(raw), Some(_)) = (self.raw.get(), leaf.check_max) {
             return vec![assign(b.name(raw), self.extract(leaf)), assign(target, self.leaf_value(leaf, b.name(raw)))];
+        }
+        if self.checked.get() && leaf.check_max.is_some() {
+            return vec![assign(target, self.leaf_value(leaf, self.extract(leaf)))];
         }
         match leaf.check_max {
             Some(max) => vec![
@@ -1128,7 +1292,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         }
         out.extend(checks);
         out.extend(reads);
-        let arguments = self.field_values(node, &values, &[]);
+        let arguments = self.field_values(node, &values, &[], &[]);
         out.extend(self.deliver(event, arguments, true));
         out.push(increase(self.cursor(), b.number(bits)));
         out
@@ -1217,7 +1381,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
             local(Name::Fixed("Tag"), b.invoke(BAND, [window(), b.hex(mask(first))]))
         };
         let mut body = vec![
-            local(Name::Fixed("Byte"), b.floor_div(self.cursor(), b.number(8))),
+            local(Name::Fixed("Byte"), self.cursor_byte()),
             local(Name::Fixed("Shift"), b.invoke(BAND, [self.cursor(), b.number(7)])),
             local(Name::Temp('A', 0), b.invoke(READU32, [self.source(), b.fixed("Byte")])),
             tag,

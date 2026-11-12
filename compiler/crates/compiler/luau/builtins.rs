@@ -17,6 +17,8 @@ pub const WRITEU16: &str = "buffer.writeu16";
 pub const WRITEU32: &str = "buffer.writeu32";
 pub const READF32: &str = "buffer.readf32";
 pub const WRITEF32: &str = "buffer.writef32";
+pub const READVEC: &str = "buffer.readvectorf32x3";
+pub const WRITEVEC: &str = "buffer.writevectorf32x3";
 pub const READSTRING: &str = "buffer.readstring";
 pub const WRITESTRING: &str = "buffer.writestring";
 pub const COPY: &str = "buffer.copy";
@@ -33,13 +35,16 @@ pub const ROUND: &str = "math.round";
 pub const TABLE_CREATE: &str = "table.create";
 pub const TABLE_CLONE: &str = "table.clone";
 pub const STRING_LEN: &str = "string.len";
+pub const STRING_SUB: &str = "string.sub";
+pub const TABLE_CONCAT: &str = "table.concat";
 pub const TYPEOF: &str = "typeof";
 pub const ERROR: &str = "error";
 pub const REQUIRE: &str = "require";
 pub const VECTOR3_NEW: &str = "Vector3.new";
+pub const VECTOR3_ZERO: &str = "Vector3.zero";
 pub const CFRAME_NEW: &str = "CFrame.new";
 
-pub const FAST: [&str; 21] = [
+pub const FAST: [&str; 23] = [
     BAND, BOR, BTEST, COUNTLZ, COUNTRZ, EXTRACT, LSHIFT, RSHIFT, READU8, READU16, READU32, WRITEU8, WRITEU16, WRITEU32,
-    READF32, WRITEF32, ABS, FLOOR, MAX, MIN, ROUND,
+    READF32, WRITEF32, READVEC, WRITEVEC, ABS, FLOOR, MAX, MIN, ROUND,
 ];
