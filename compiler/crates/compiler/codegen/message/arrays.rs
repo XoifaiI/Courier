@@ -1,0 +1,408 @@
+//! Lists. A list is its count, then its items one after another; this module picks how the
+//! items are written and read, and the other modules hold each way:
+//!
+//! - `chunks`: items of one small leaf, several summed into one number per chunk.
+//! - `bools`: bools, eight to a byte.
+//! - `whole`: items of whole bytes in a padded list, written straight to the buffer.
+//! - `packed`: small items, many to a word.
+//! - otherwise each item is written as a node of its own.
+//!
+//! A list whose items hold strings is read in two passes when it can be: first every item's
+//! head, to check the strings fit, then the items. That way the per-item checks go.
+
+use super::HeadCheck;
+use super::head::FirstWord;
+use super::read::{NonFiniteSums, ReadContext, Reader, Start};
+use super::whole::Direct;
+use super::write::{Context, Writer};
+use crate::codegen::emitter::Base;
+use crate::layout::{Chunk, Codec, Count, Leaf, LeafKind, NodeId, PathId, Tail};
+use crate::luau::builtins::{MAX, RSHIFT, TABLE_CREATE, VECTOR3_ZERO};
+use crate::luau::{Block, Entry, ExprId, Name, Stmt, TableStyle, assign, increase, local, when};
+
+/// A list whose items take no bits could claim any count and cost nothing to send, so a
+/// reader refuses one that claims more than this.
+const MAX_ZERO_BIT_ITEMS: u32 = 1024;
+
+/// The most leaves of a fixed-size list read without a loop.
+const MAX_UNROLLED: u32 = 8;
+
+/// The most leaves one reader function unrolls in all, to keep it short.
+const MAX_UNROLLED_PER_READER: u32 = 32;
+
+/// The list a writer is writing, item by item.
+pub(super) struct Items<'a> {
+    pub(super) path: PathId,
+    pub(super) total: ExprId,
+    /// The loop's index.
+    pub(super) position: Name<'a>,
+    /// The local that holds the item at `position`.
+    pub(super) item: Name<'a>,
+}
+
+impl<'a> Items<'a> {
+    /// `local item = list[position]`.
+    pub(super) fn fetch(&self, writer: &Writer<'_, '_, 'a>) -> Stmt<'a> {
+        let (emitter, ast) = (writer.emitter, writer.emitter.ast);
+        local(self.item, ast.index(emitter.read(self.path), ast.name(self.position)))
+    }
+}
+
+impl<'a> Writer<'_, '_, 'a> {
+    pub(super) fn write_array(
+        &self,
+        path: PathId,
+        count: Count,
+        element: NodeId,
+        chunk: Option<Chunk>,
+        total: ExprId,
+        context: Context,
+    ) -> Block<'a> {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let layout = emitter.layout;
+        let items = Items { path, total, position: emitter.temp('I'), item: emitter.temp('X') };
+        let element_node = layout.node(element);
+        emitter.bind(element_node.base, Base::Local(items.item));
+        if let Some(chunk) = chunk {
+            return self.write_chunked(element, chunk, count, &items, context);
+        }
+        let mut out = Vec::new();
+        let flat = layout.tails(element).is_empty();
+        if flat && element_node.bits > 0 {
+            out.push(self.room(Some(ast.mul(total, ast.number(element_node.bits)))));
+        }
+        if layout.packs_bools(count, element) {
+            out.extend(if context.aligned {
+                self.write_bool_bytes(emitter.read(path), total)
+            } else {
+                self.write_bools(emitter.read(path), total)
+            });
+            return out;
+        }
+        if let Some(writes) = self.whole_writes(element, context) {
+            if let [write @ (Direct::U8 | Direct::U16)] = writes[..] {
+                out.extend(self.write_grouped(element, write, &items, context));
+            } else {
+                out.extend(self.write_whole(element, &writes, &items, context));
+            }
+            return out;
+        }
+        if flat && self.packs_items(element, context) {
+            out.extend(self.write_packed(element, &items, context));
+            return out;
+        }
+        if !flat && self.packs_with_strings(&[element]) {
+            let fetch = items.fetch(self);
+            out.extend(self.write_packed_with_strings(&[(element, context)], total, Some(&items), |written| {
+                let mut each = vec![fetch];
+                each.extend(written);
+                Stmt::For(items.position, ast.number(1), total, each)
+            }));
+            return out;
+        }
+        let mut body = vec![items.fetch(self)];
+        let check = if flat { HeadCheck::Done } else { HeadCheck::Needed };
+        body.extend(self.write_node(element, context, check));
+        out.push(Stmt::For(items.position, ast.number(1), total, body));
+        out
+    }
+}
+
+impl<'a> Reader<'_, '_, 'a> {
+    /// Reads a list into the local `list`. A context starting on a byte says the list is
+    /// padded.
+    pub(super) fn read_array(
+        &self,
+        context: ReadContext<'a>,
+        count: Count,
+        element: NodeId,
+        total: ExprId,
+        list: Name<'a>,
+        out: &mut Block<'a>,
+    ) {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let layout = emitter.layout;
+        out.push(self.refuse_too_many(element, total));
+        if layout.packs_bools(count, element) {
+            self.read_bool_bytes(context, element, total, list, out);
+            return;
+        }
+        if let Some(fixed) = self.take_unroll(count, element) {
+            self.read_unrolled(context, element, fixed, list, out);
+            return;
+        }
+
+        let has_tails = !layout.tails(element).is_empty();
+        let validated = has_tails && self.validatable(&[element]);
+        let create = || local(list, ast.cast(ast.invoke(TABLE_CREATE, [total]), "any"));
+        if !validated {
+            out.push(create());
+        }
+        let position = emitter.temp('I');
+
+        let indexed = context.start.is_aligned() && !has_tails && !self.is_bare_instance(element);
+        let (item_context, base) = if indexed {
+            let (item_context, base) = self.index_items(context, element, position, out);
+            (item_context, Some(base))
+        } else {
+            (context, None)
+        };
+
+        let head_end = if has_tails { self.hoist_heads(&[element], total, out) } else { None };
+        if validated {
+            let end = head_end.expect("a validated list's heads are hoisted");
+            self.validate(item_context, &[element], total, end, out);
+            out.push(create());
+        }
+        let read_context = ReadContext { head_end: head_end.or(context.head_end), checked: validated, ..item_context };
+        let check = if has_tails && head_end.is_none() { HeadCheck::Needed } else { HeadCheck::Done };
+        let mut body = Vec::new();
+        let value = self.node_read(read_context, element, check, None, &mut body);
+        body.extend(self.store_item(element, value, list, position, out));
+
+        let small = |leaf: &Leaf| matches!(self.direct(context, leaf), Some(Direct::U8 | Direct::U16));
+        match base {
+            Some(base) if matches!(layout.leaves(element), [leaf] if small(leaf)) => {
+                let (group, done) = self.read_grouped(item_context, element, total, base, list);
+                out.push(group);
+                out.push(Stmt::For(position, ast.add(done, ast.number(1)), total, body));
+            }
+            Some(_) | None => out.push(Stmt::For(position, ast.number(1), total, body)),
+        }
+        out.extend(self.check_sums(item_context.sums));
+        if base.is_some() {
+            out.push(increase(self.cursor(), ast.mul(total, ast.number(layout.node(element).bits))));
+        }
+    }
+
+    /// Refuses a list whose count could not fit in what is left of the frame.
+    fn refuse_too_many(&self, element: NodeId, total: ExprId) -> Stmt<'a> {
+        let ast = self.emitter.ast;
+        let min_bits = self.emitter.layout.node(element).min_bits;
+        let refused = if min_bits == 0 {
+            ast.gt(total, ast.number(MAX_ZERO_BIT_ITEMS))
+        } else {
+            ast.gt(ast.mul(total, ast.number(min_bits)), self.room())
+        };
+        when(refused, vec![self.refuse()])
+    }
+
+    /// Sets a padded list of items with no tails to be read at a byte per item, with no
+    /// cursor: each item at `base` plus its position times its bytes. Returns the items'
+    /// context and `base`.
+    fn index_items(
+        &self,
+        context: ReadContext<'a>,
+        element: NodeId,
+        position: Name<'a>,
+        out: &mut Block<'a>,
+    ) -> (ReadContext<'a>, Name<'a>) {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let sums = self.nonfinite_sums(context, element, out);
+        let base = emitter.temp('B');
+        let bytes = emitter.layout.node(element).bits / 8;
+        out.push(local(base, ast.sub(self.cursor_byte(), ast.number(bytes))));
+        let step = if bytes == 1 { ast.name(position) } else { ast.mul(ast.name(position), ast.number(bytes)) };
+        let start = Start::ItemByte(ast.add(ast.name(base), step));
+        (ReadContext { sums, start, ..context }, base)
+    }
+
+    /// Reads a small fixed list item by item, with no loop.
+    fn read_unrolled(
+        &self,
+        context: ReadContext<'a>,
+        element: NodeId,
+        fixed: u32,
+        list: Name<'a>,
+        out: &mut Block<'a>,
+    ) {
+        let ast = self.emitter.ast;
+        let values: Vec<ExprId> =
+            (0..fixed).map(|_| self.node_read(context, element, HeadCheck::Done, None, out)).collect();
+        let entries = values.into_iter().map(|value| Entry { key: None, value });
+        out.push(local(list, ast.cast(ast.table(entries, TableStyle::OneLine), "any")));
+    }
+
+    /// Declares the sums that check an indexed list's f32s and vectors are finite, where it
+    /// has any read directly.
+    fn nonfinite_sums(&self, context: ReadContext<'a>, element: NodeId, out: &mut Block<'a>) -> NonFiniteSums<'a> {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let vectors = self.byte_vectors(context, element);
+        let in_vector = |slot: usize| vectors.iter().any(|axes| axes.iter().any(|axis| axis.0 as usize == slot));
+        let has_floats = emitter
+            .layout
+            .leaves(element)
+            .iter()
+            .enumerate()
+            .any(|(slot, leaf)| self.direct(context, leaf) == Some(Direct::F32) && !in_vector(slot));
+        let mut sums = NonFiniteSums::default();
+        if has_floats {
+            let sum = emitter.temp('U');
+            out.push(local(sum, ast.number(0)));
+            sums.floats = Some(sum);
+        }
+        if !vectors.is_empty() {
+            let sum = emitter.temp('U');
+            out.push(Stmt::Local(sum, Some("Vector3".into()), Some(ast.fixed(VECTOR3_ZERO))));
+            sums.vectors = Some(sum);
+        }
+        sums
+    }
+
+    /// Refuses the frame unless every value the sums cover was finite.
+    fn check_sums(&self, sums: NonFiniteSums<'a>) -> Block<'a> {
+        let ast = self.emitter.ast;
+        let mut out = Vec::new();
+        if let Some(sum) = sums.floats {
+            out.push(when(ast.ne(ast.name(sum), ast.number(0)), vec![self.refuse()]));
+        }
+        if let Some(sum) = sums.vectors {
+            out.push(when(ast.ne(ast.name(sum), ast.fixed(VECTOR3_ZERO)), vec![self.refuse()]));
+        }
+        out
+    }
+
+    /// Puts an item read into the list. A list of instances skips those that did not
+    /// arrive, so it stays a list; its count of arrived items is declared in `out`.
+    fn store_item(
+        &self,
+        element: NodeId,
+        value: ExprId,
+        list: Name<'a>,
+        position: Name<'a>,
+        out: &mut Block<'a>,
+    ) -> Block<'a> {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        if !self.is_bare_instance(element) {
+            return vec![assign(ast.index(ast.name(list), ast.name(position)), value)];
+        }
+        let arrived = emitter.temp('K');
+        out.push(local(arrived, ast.number(0)));
+        vec![when(
+            value,
+            vec![
+                increase(ast.name(arrived), ast.number(1)),
+                assign(ast.index(ast.name(list), ast.name(arrived)), value),
+            ],
+        )]
+    }
+
+    /// If a fixed list is small enough to read without a loop, spends the reader's unroll
+    /// budget on it and returns its item count.
+    fn take_unroll(&self, count: Count, element: NodeId) -> Option<u32> {
+        let layout = self.emitter.layout;
+        let Count::Fixed(fixed) = count else { return None };
+        let cost = fixed * layout.leaves(element).len().max(1) as u32;
+        let fits = fixed > 0
+            && cost <= MAX_UNROLLED
+            && self.unrolled.get() + cost <= MAX_UNROLLED_PER_READER
+            && layout.tails(element).is_empty()
+            && !self.is_bare_instance(element);
+        if !fits {
+            return None;
+        }
+        self.unrolled.set(self.unrolled.get() + cost);
+        Some(fixed)
+    }
+
+    /// Whether every item's head has a fixed size and holds every check, so all heads can be
+    /// checked in a first pass: strings with uncoded lengths, no floats or groups.
+    pub(super) fn validatable(&self, nodes: &[NodeId]) -> bool {
+        let layout = self.emitter.layout;
+        nodes.iter().all(|node| {
+            self.has_fixed_head(*node)
+                && layout.groups(*node).is_empty()
+                && layout.leaves(*node).iter().all(|leaf| {
+                    leaf.is_placed() && !matches!(leaf.kind, LeafKind::Value(Codec::F32 | Codec::F64 { .. }))
+                })
+        })
+    }
+
+    /// Whether a node's every tail is a string or buffer with an uncoded length, so where the
+    /// next item's head starts is known without reading this one.
+    fn has_fixed_head(&self, node: NodeId) -> bool {
+        self.emitter.layout.tails(node).iter().all(|tail| match tail {
+            Tail::Bytes { count, .. } => !matches!(count, Count::Coded { .. }),
+            Tail::Optional { .. }
+            | Tail::Array { .. }
+            | Tail::Map { .. }
+            | Tail::Instance { .. }
+            | Tail::Union { .. } => false,
+        })
+    }
+
+    /// For items with fixed heads, finds the byte where the heads end, which bounds the
+    /// strings' bytes, and returns its local; else None.
+    pub(super) fn hoist_heads(&self, nodes: &[NodeId], total: ExprId, out: &mut Block<'a>) -> Option<Name<'a>> {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        if !nodes.iter().all(|node| self.has_fixed_head(*node)) {
+            return None;
+        }
+        let bits: u32 = nodes.iter().map(|node| emitter.layout.node(*node).bits).sum();
+        let end = emitter.temp('H');
+        let past = ast.add(self.cursor(), ast.add(ast.mul(total, ast.number(bits)), ast.number(7)));
+        out.push(local(end, ast.invoke(RSHIFT, [past, ast.number(3)])));
+        Some(end)
+    }
+
+    /// The first pass over items with fixed heads: checks every leaf against its largest
+    /// value and the strings' total length against the bytes left, then rewinds the cursor.
+    pub(super) fn validate(
+        &self,
+        context: ReadContext<'a>,
+        nodes: &[NodeId],
+        total: ExprId,
+        head_end: Name<'a>,
+        out: &mut Block<'a>,
+    ) {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let start = emitter.temp('A');
+        let lengths = emitter.temp('L');
+        // One running maximum per distinct largest value, checked once after the loop.
+        let mut largest: Vec<(u64, Name<'a>)> = Vec::new();
+        let mut fixed = 0;
+        let mut body = Vec::new();
+        for &node in nodes {
+            let mut item = self.load_head(context, node, FirstWord::Load);
+            let leaves = emitter.layout.leaves(node);
+            for tail in emitter.layout.tails(node) {
+                let Tail::Bytes { count, .. } = tail else { continue };
+                match *count {
+                    Count::Fixed(bytes) => fixed += bytes,
+                    Count::Head { leaf: slot, .. } => {
+                        let leaf = &leaves[slot.0 as usize];
+                        let length = self.leaf_value(context, leaf, self.extract(context, leaf));
+                        item.push(increase(ast.name(lengths), length));
+                    }
+                    Count::Coded { .. } => unreachable!("a fixed head's strings have uncoded lengths"),
+                }
+            }
+            for leaf in leaves {
+                let Some(max) = leaf.check_max else { continue };
+                let name = match largest.iter().find(|(seen, _)| *seen == max) {
+                    Some((_, name)) => *name,
+                    None => {
+                        let name = emitter.temp('L');
+                        largest.push((max, name));
+                        name
+                    }
+                };
+                item.push(assign(ast.name(name), ast.invoke(MAX, [ast.name(name), self.extract(context, leaf)])));
+            }
+            body.push(Stmt::Do(item));
+            body.push(increase(self.cursor(), ast.number(emitter.layout.node(node).bits)));
+        }
+        out.push(local(start, self.cursor()));
+        out.push(local(lengths, if fixed == 0 { ast.number(0) } else { ast.mul(total, ast.number(fixed)) }));
+        for (_, name) in &largest {
+            out.push(local(*name, ast.number(0)));
+        }
+        out.push(Stmt::For(emitter.temp('I'), ast.number(1), total, body));
+        out.push(assign(self.cursor(), ast.name(start)));
+        for (max, name) in &largest {
+            out.push(when(ast.gt(ast.name(*name), ast.number(*max as f64)), vec![self.refuse()]));
+        }
+        let bytes_left = ast.sub(ast.fixed("ByteCursor"), ast.name(head_end));
+        out.push(when(ast.gt(ast.name(lengths), bytes_left), vec![self.refuse()]));
+    }
+}

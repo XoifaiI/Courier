@@ -3,9 +3,8 @@
 mod api;
 mod declarations;
 mod emitter;
+mod luau_types;
+mod message;
 mod module;
-mod reader;
-mod types;
-mod writer;
 
 pub use module::{File, Mode, Options, Runtime, generate};

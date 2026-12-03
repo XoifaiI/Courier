@@ -3,8 +3,9 @@
 pub mod codegen;
 mod compile;
 mod error;
+mod ids;
 pub mod layout;
-pub mod luau;
+mod luau;
 pub mod schema;
 
 pub use compile::{compile, compile_schema};

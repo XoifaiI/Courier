@@ -1,24 +1,34 @@
-//! The parsed schema.
+//! The parsed schema: its declared types, events and functions, and the arena of every type a
+//! field uses.
+//!
+//! Everything refers to everything else by id: a `TypeId` is an index into `Schema::types`, an
+//! `EnumId` into `Schema::enums`, and so on. After `Schema::desugar` each function is also two
+//! events and a union (see `Role`), and later stages work from those events.
 
 use std::borrow::Cow;
 
+use crate::ids::id;
+
+/// A name from the schema. Borrowed from the source text, or owned when the compiler made it,
+/// as `Schema::desugar` does for `BuyReply`.
 pub type Name<'s> = Cow<'s, str>;
 
-macro_rules! id {
-    ($($id:ident),*) => {$(
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-        pub struct $id(pub u32);
-
-        impl $id {
-            pub fn index(self) -> usize {
-                self.0 as usize
-            }
-        }
-    )*};
+id! {
+    /// A type in `Schema::types`. Equal types share one id (`Schema::intern`), so two ids are
+    /// equal exactly when their types are.
+    TypeId,
+    /// An enum in `Schema::enums`.
+    EnumId,
+    /// A struct in `Schema::structs`.
+    StructId,
+    /// A union in `Schema::unions`, declared or made by `Schema::desugar`.
+    UnionId,
+    /// A function in `Schema::functions`.
+    FunctionId,
 }
 
-id!(TypeId, EnumId, StructId, UnionId, FunctionId);
-
+/// The limits on a count: an array's length, a map's entries, or a string's or buffer's bytes.
+/// `max` is `None` when there is no upper limit, and then `min` is 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bounds {
     pub min: u32,
@@ -28,30 +38,82 @@ pub struct Bounds {
 impl Bounds {
     pub const UNBOUNDED: Bounds = Bounds { min: 0, max: None };
 
+    /// The count, when `min` and `max` are the same so every value has exactly that many.
     pub fn fixed(self) -> Option<u32> {
         self.max.filter(|max| *max == self.min)
     }
 }
 
+/// A type a field can have. Types that hold other types refer to them by `TypeId`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Type<'s> {
     Bool,
-    Int { min: i64, max: i64, wraps: bool },
-    Float { min: f64, max: f64, step: f64 },
-    Vector { min: f64, max: f64, step: f64 },
-    Real { wide: bool },
+    /// A whole number from `min` to `max`, both included. `wraps` is true for the sized types
+    /// (`u8`, `i32`), whose values are written masked to their width; it is false for
+    /// `int(min..max)`, whose values are clamped to the range.
+    Int {
+        min: i64,
+        max: i64,
+        wraps: bool,
+    },
+    /// `float(min..max, step)`: a number from `min` to `max`, sent as the nearest multiple of
+    /// `step` above `min`.
+    Float {
+        min: f64,
+        max: f64,
+        step: f64,
+    },
+    /// `vector(min..max, step)`: a `Vector3` whose axes are each sent like a `Float`.
+    Vector {
+        min: f64,
+        max: f64,
+        step: f64,
+    },
+    /// `f32`, or `f64` when `wide`, sent at full precision.
+    Real {
+        wide: bool,
+    },
+    /// `vector` with no range: a `Vector3` whose axes are each an `f32`.
     RealVector,
-    Rotation { degrees: f64 },
-    CFrame { min: f64, max: f64, step: f64, degrees: f64 },
+    /// `rotation(degrees)`: the rotation of a `CFrame`, sent to within `degrees`.
+    Rotation {
+        degrees: f64,
+    },
+    /// `cframe(min..max, step, degrees)`: a position sent like a `Vector` and a rotation sent
+    /// like a `Rotation`.
+    CFrame {
+        min: f64,
+        max: f64,
+        step: f64,
+        degrees: f64,
+    },
     Enum(EnumId),
     Struct(StructId),
     Union(UnionId),
+    /// `T?`: a value or nil. The inner type is never itself `Optional`.
     Optional(TypeId),
-    Array { element: TypeId, bounds: Bounds },
-    Map { key: TypeId, value: TypeId, bounds: Bounds },
+    /// `T[bounds]`. The element is never `Optional`, since a Luau array cannot hold nil.
+    Array {
+        element: TypeId,
+        bounds: Bounds,
+    },
+    /// `map(key, value, bounds)`, with `bounds` on the number of entries. The key is a bool, a
+    /// number, an enum or a string, and the value is never `Optional`.
+    Map {
+        key: TypeId,
+        value: TypeId,
+        bounds: Bounds,
+    },
+    /// `string(bounds)`, with `bounds` on its length in bytes.
     Text(Bounds),
+    /// `buffer(bounds)`, with `bounds` on its length in bytes.
     Buffer(Bounds),
-    Instance { class: Option<Name<'s>> },
+    /// `Instance` or `Instance(class)`. Sent beside the buffer, not in it; when it comes from a
+    /// client, the reader checks that it is a `class`.
+    Instance {
+        class: Option<Name<'s>>,
+    },
+    /// An `InstanceHandle`, passed through as it is rather than resolved to its Instance.
     Handle,
 }
 
@@ -61,6 +123,7 @@ pub struct Field<'s> {
     pub ty: TypeId,
 }
 
+/// One end of the connection: the side that sends an event or calls a function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Side {
     Server,
@@ -78,8 +141,12 @@ impl Side {
     }
 }
 
+/// What an event is for. `Schema::desugar` turns each function into a `Request` event, sent from
+/// the calling side with `CALL_ID` before the arguments, and a `Reply` event, sent back from the
+/// other side with `CALL_ID` and the call's result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
+    /// An event the schema declared as an event.
     Message,
     Request(FunctionId),
     Reply(FunctionId),
@@ -88,7 +155,9 @@ pub enum Role {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Event<'s> {
     pub name: Name<'s>,
+    /// The side that sends it.
     pub from: Side,
+    /// False for an event declared `unreliable`, which then carries no Instances.
     pub reliable: bool,
     pub role: Role,
     pub fields: Vec<Field<'s>>,
@@ -97,35 +166,41 @@ pub struct Event<'s> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Function<'s> {
     pub name: Name<'s>,
+    /// The side that calls it.
     pub from: Side,
     pub arguments: Vec<Field<'s>>,
     pub results: Vec<Field<'s>>,
 }
 
+/// An enum, with its values in the order declared. It has at least two.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Enum<'s> {
     pub name: Name<'s>,
     pub values: Vec<Name<'s>>,
 }
 
+/// A struct. It has at least one field.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Struct<'s> {
     pub name: Name<'s>,
     pub fields: Vec<Field<'s>>,
 }
 
+/// One of a union's variants. Its fields may be empty, and none is named `UNION_TAG`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Variant<'s> {
     pub name: Name<'s>,
     pub fields: Vec<Field<'s>>,
 }
 
+/// A union: a value is one of its variants. It has at least two.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Union<'s> {
     pub name: Name<'s>,
     pub variants: Vec<Variant<'s>>,
 }
 
+/// A type the schema declared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Declaration {
     Enum(EnumId),
@@ -133,19 +208,47 @@ pub enum Declaration {
     Union(UnionId),
 }
 
+/// The field of a union value, in Luau, that holds the name of its variant.
 pub const UNION_TAG: &str = "Kind";
+/// The first field of a function's request and reply events, which pairs a reply with its call.
 pub const CALL_ID: &str = "CallId";
+/// The field of a function's reply event that holds its `{name}Result` union.
 pub const CALL_RESULT: &str = "Result";
+/// The variant of a function's result union for a call that succeeded; its fields are the
+/// function's results.
+pub const RESULT_OK: &str = "Ok";
+/// The variant of a function's result union for a call that failed.
+pub const RESULT_ERROR: &str = "Error";
+/// The one field of `RESULT_ERROR`: why the call failed.
+pub const ERROR_REASON: &str = "Reason";
+/// The most bytes an `ERROR_REASON` may hold.
 pub const REASON_LENGTH: u32 = 200;
+/// The largest count a size bound may name.
+pub const MAX_SIZE: u32 = 16_777_215;
+
+/// The name of the event that carries a function's reply.
+pub(super) fn reply_event_name(function: &str) -> String {
+    format!("{function}Reply")
+}
+
+/// The name of the union a function's reply holds.
+pub(super) fn result_union_name(function: &str) -> String {
+    format!("{function}Result")
+}
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Schema<'s> {
+    /// Every type a field uses, each once.
     pub types: Vec<Type<'s>>,
     pub enums: Vec<Enum<'s>>,
     pub structs: Vec<Struct<'s>>,
+    /// The declared unions, then one `{name}Result` union per function.
     pub unions: Vec<Union<'s>>,
+    /// The declared events, then a request and a reply per function.
     pub events: Vec<Event<'s>>,
     pub functions: Vec<Function<'s>>,
+    /// The declared enums, structs and unions in the order they were declared. The unions made
+    /// by `desugar` are not listed.
     pub declarations: Vec<Declaration>,
 }
 
@@ -170,6 +273,7 @@ impl<'s> Schema<'s> {
         &self.functions[id.index()]
     }
 
+    /// The id of `ty` in `types`, adding it if no equal type is there yet.
     pub fn intern(&mut self, ty: Type<'s>) -> TypeId {
         if let Some(found) = self.types.iter().position(|existing| *existing == ty) {
             return TypeId(found as u32);
@@ -178,15 +282,27 @@ impl<'s> Schema<'s> {
         TypeId(self.types.len() as u32 - 1)
     }
 
+    /// Whether a value of this type carries an `Instance` or a `Handle` anywhere inside it.
+    /// Never finishes on a type that holds itself, which the parser refuses.
     pub fn holds_instance(&self, ty: TypeId) -> bool {
-        let any = |fields: &[Field]| fields.iter().any(|field| self.holds_instance(field.ty));
+        let any_field_holds = |fields: &[Field]| fields.iter().any(|field| self.holds_instance(field.ty));
         match self.ty(ty) {
             Type::Instance { .. } | Type::Handle => true,
             Type::Optional(inner) | Type::Array { element: inner, .. } => self.holds_instance(*inner),
             Type::Map { key, value, .. } => self.holds_instance(*key) || self.holds_instance(*value),
-            Type::Struct(id) => any(&self.structure(*id).fields),
-            Type::Union(id) => self.union(*id).variants.iter().any(|variant| any(&variant.fields)),
-            _ => false,
+            Type::Struct(id) => any_field_holds(&self.structure(*id).fields),
+            Type::Union(id) => self.union(*id).variants.iter().any(|variant| any_field_holds(&variant.fields)),
+            Type::Bool
+            | Type::Int { .. }
+            | Type::Float { .. }
+            | Type::Vector { .. }
+            | Type::Real { .. }
+            | Type::RealVector
+            | Type::Rotation { .. }
+            | Type::CFrame { .. }
+            | Type::Enum(_)
+            | Type::Text(_)
+            | Type::Buffer(_) => false,
         }
     }
 
@@ -194,42 +310,59 @@ impl<'s> Schema<'s> {
         self.events.iter().filter(move |event| event.from == side)
     }
 
+    /// Turns each function into two reliable events and a union, added after the declared
+    /// events and unions in the order of the functions:
+    ///
+    /// - a request named as the function, sent from its side, whose fields are `CALL_ID` (a
+    ///   `u16`) and then the arguments;
+    /// - a `{name}Result` union with an `Ok` variant holding the results and an `Error` variant
+    ///   holding a `Reason` string of at most `REASON_LENGTH` bytes;
+    /// - a `{name}Reply` event, sent from the other side, whose fields are `CALL_ID` and
+    ///   `CALL_RESULT`, the result union.
+    ///
+    /// The functions stay in `functions`. Run it once; `parse_unit` does.
     pub fn desugar(&mut self) {
-        let call_id = self.intern(Type::Int { min: 0, max: 65535, wraps: true });
+        let call_id = self.intern(Type::Int { min: 0, max: i64::from(u16::MAX), wraps: true });
         let reason = self.intern(Type::Text(Bounds { min: 0, max: Some(REASON_LENGTH) }));
         for index in 0..self.functions.len() {
-            let id = FunctionId(index as u32);
-            let function = self.functions[index].clone();
-            let mut request = vec![Field { name: Cow::Borrowed(CALL_ID), ty: call_id }];
-            request.extend(function.arguments);
-            self.events.push(Event {
-                name: function.name.clone(),
-                from: function.from,
-                reliable: true,
-                role: Role::Request(id),
-                fields: request,
-            });
-            self.unions.push(Union {
-                name: Cow::Owned(format!("{}Result", function.name)),
-                variants: vec![
-                    Variant { name: Cow::Borrowed("Ok"), fields: function.results },
-                    Variant {
-                        name: Cow::Borrowed("Error"),
-                        fields: vec![Field { name: Cow::Borrowed("Reason"), ty: reason }],
-                    },
-                ],
-            });
-            let result = self.intern(Type::Union(UnionId(self.unions.len() as u32 - 1)));
-            self.events.push(Event {
-                name: Cow::Owned(format!("{}Reply", function.name)),
-                from: function.from.other(),
-                reliable: true,
-                role: Role::Reply(id),
-                fields: vec![
-                    Field { name: Cow::Borrowed(CALL_ID), ty: call_id },
-                    Field { name: Cow::Borrowed(CALL_RESULT), ty: result },
-                ],
-            });
+            self.desugar_function(FunctionId(index as u32), call_id, reason);
         }
+    }
+
+    fn desugar_function(&mut self, id: FunctionId, call_id: TypeId, reason: TypeId) {
+        let function = self.function(id).clone();
+
+        let mut request = vec![Field { name: Cow::Borrowed(CALL_ID), ty: call_id }];
+        request.extend(function.arguments);
+        self.events.push(Event {
+            name: function.name.clone(),
+            from: function.from,
+            reliable: true,
+            role: Role::Request(id),
+            fields: request,
+        });
+
+        self.unions.push(Union {
+            name: Cow::Owned(result_union_name(&function.name)),
+            variants: vec![
+                Variant { name: Cow::Borrowed(RESULT_OK), fields: function.results },
+                Variant {
+                    name: Cow::Borrowed(RESULT_ERROR),
+                    fields: vec![Field { name: Cow::Borrowed(ERROR_REASON), ty: reason }],
+                },
+            ],
+        });
+        let result = self.intern(Type::Union(UnionId(self.unions.len() as u32 - 1)));
+
+        self.events.push(Event {
+            name: Cow::Owned(reply_event_name(&function.name)),
+            from: function.from.other(),
+            reliable: true,
+            role: Role::Reply(id),
+            fields: vec![
+                Field { name: Cow::Borrowed(CALL_ID), ty: call_id },
+                Field { name: Cow::Borrowed(CALL_RESULT), ty: result },
+            ],
+        });
     }
 }

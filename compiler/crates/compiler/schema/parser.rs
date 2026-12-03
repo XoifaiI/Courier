@@ -1,7 +1,11 @@
-//! Parses and checks a schema, then turns each function into a request and a reply event.
+//! Parses and checks a schema, then turns each function into a request and a reply event
+//! (`Schema::desugar`).
 //!
-//! A unit is every schema of one folder, read as one text in file name order, so a type may be
-//! used in any file and before it is declared.
+//! A unit is every schema of one folder, read as one text in the order given, so a type may be
+//! used in any file and before it is declared. For that, the tokens are first scanned for every
+//! enum, struct and union to give each its id, and only then parsed. The checks that need the
+//! whole unit, a type that holds itself and an unreliable event that carries Instances, run
+//! after parsing.
 //!
 //! ```text
 //! Schema   := { Enum | Struct | Union | Event | Function }
@@ -23,149 +27,208 @@
 //!           | "map" "(" Type "," Type ["," Bounds] ")" | EnumName | StructName | UnionName
 //! Bounds   := Number | ".." Number | Number ".." Number
 //! ```
+//!
+//! A `Name` may also be a keyword (`Token::word`); `names` holds the names that are refused.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+use super::built_in_type::{BuiltInType, SizedInt};
+use super::keyword::{DeclarationKind, Keyword};
 use super::lexer::{Token, tokenize_file};
-use super::names::{KEYWORDS, RESERVED_TYPES, is_reserved_field};
+use super::names::{is_luau_keyword, is_reserved_declaration, is_reserved_field};
 use super::types::{
-    Bounds, Declaration, Enum, EnumId, Event, Field, Function, Role, Schema, Side, Struct, StructId, Type, TypeId,
-    UNION_TAG, Union, UnionId, Variant,
+    Bounds, CALL_ID, Declaration, Enum, EnumId, Event, Field, Function, MAX_SIZE, Role, Schema, Side, Struct, StructId,
+    Type, TypeId, UNION_TAG, Union, UnionId, Variant, reply_event_name, result_union_name,
 };
 use crate::error::{Error, SchemaError, Span};
 
-const LARGEST_COUNT: f64 = 16_777_215.0;
-
+/// The result of one parsing step. The error carries where it was found.
 type Parsed<T> = Result<T, (Span, SchemaError)>;
 
+/// Where a list of fields appears, which decides the names its fields may take.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FieldOwner {
+    /// A struct or a union variant.
+    Type,
+    /// An event, or a function's arguments or results. These fields also may not take a name
+    /// `is_reserved_field` refuses.
+    Message,
+}
+
+struct Parser<'s> {
+    /// Every token of the unit, ending with one `End`.
+    tokens: Vec<(Token<'s>, Span)>,
+    /// The index in `tokens` of the next token to read.
+    position: usize,
+    /// What has been parsed so far.
+    schema: Schema<'s>,
+    /// Each enum, struct and union of the unit with the id it gets when declared, found before
+    /// parsing so a type can be named before its declaration.
+    type_names: HashMap<&'s str, Declaration>,
+    /// Every name declared so far, with where.
+    declared_names: HashMap<Cow<'s, str>, Span>,
+    /// The unit's file names, indexed by `Span::file`.
+    file_names: Vec<String>,
+    /// Where each struct and union was declared, for the checks after parsing.
+    declaration_spans: HashMap<Declaration, Span>,
+    /// Each unreliable event's index in `schema.events` and where it was declared, for the
+    /// checks after parsing.
+    unreliable_events: Vec<(usize, Span)>,
+}
+
+/// Parses one schema on its own. Its spans name file 0.
 pub fn parse(source: &str) -> Result<Schema<'_>, Error> {
     parse_unit(&[("", source)])
 }
 
+/// Parses a unit, given as `(file name, source)` pairs, as one text in the order given. Spans
+/// name a file by its index in `files`.
+///
+/// # Errors
+///
+/// The first mistake found, as `Error::Schema`.
 pub fn parse_unit<'s>(files: &[(&str, &'s str)]) -> Result<Schema<'s>, Error> {
-    let located = |(span, error)| Error::Schema(span, error);
-    let mut tokens = Vec::new();
-    for (index, (_, source)) in files.iter().enumerate() {
-        let mut file = tokenize_file(source, index as u32).map_err(located)?;
-        if index + 1 < files.len() {
-            file.pop();
-        }
-        tokens.extend(file);
-    }
-    if tokens.is_empty() {
-        tokens.push((Token::End, Span { file: 0, line: 1, column: 1 }));
-    }
-    let mut parser = Parser {
-        types: declared_types(&tokens),
-        tokens,
-        index: 0,
-        schema: Schema::default(),
-        declared: HashMap::new(),
-        files: files.iter().map(|(name, _)| name.to_string()).collect(),
-        spans: HashMap::new(),
-        unreliable: Vec::new(),
-    };
-    parser.schema().map_err(located)?;
-    parser.check().map_err(located)?;
+    let schema_error = |(span, error)| Error::Schema(span, error);
+    let tokens = tokenize_unit(files).map_err(schema_error)?;
+    let file_names = files.iter().map(|(name, _)| name.to_string()).collect();
+    let mut parser = Parser::new(tokens, file_names);
+    parser.parse_schema().map_err(schema_error)?;
+    parser.check().map_err(schema_error)?;
     let mut schema = parser.schema;
     schema.desugar();
     Ok(schema)
 }
 
-#[derive(Clone, Copy)]
-enum Declared {
-    Enum(EnumId),
-    Struct(StructId),
-    Union(UnionId),
+/// The tokens of every file in order, with one `End` at the very end.
+fn tokenize_unit<'s>(files: &[(&str, &'s str)]) -> Parsed<Vec<(Token<'s>, Span)>> {
+    let mut tokens = Vec::new();
+    for (index, (_, source)) in files.iter().enumerate() {
+        let mut file_tokens = tokenize_file(source, index as u32)?;
+        let is_last = index + 1 == files.len();
+        if !is_last {
+            file_tokens.pop();
+        }
+        tokens.extend(file_tokens);
+    }
+    // Only when there are no files at all.
+    if tokens.is_empty() {
+        tokens.push((Token::End, Span { file: 0, line: 1, column: 1 }));
+    }
+    Ok(tokens)
 }
 
-struct Parser<'s> {
-    tokens: Vec<(Token<'s>, Span)>,
-    index: usize,
-    schema: Schema<'s>,
-    types: HashMap<&'s str, Declared>,
-    declared: HashMap<Cow<'s, str>, Span>,
-    files: Vec<String>,
-    spans: HashMap<Declaration, Span>,
-    unreliable: Vec<(usize, Span)>,
-}
-
-fn declared_types<'s>(tokens: &[(Token<'s>, Span)]) -> HashMap<&'s str, Declared> {
-    let mut found = HashMap::new();
-    let (mut depth, mut enums, mut structs, mut unions) = (0usize, 0, 0, 0);
+/// Finds each enum, struct and union declared in `tokens`, and the id it will get, without
+/// parsing. The ids count up per kind in the order of the declarations, as the parser gives
+/// them. Where two share a name the first wins here, and the parser refuses the second.
+fn declared_type_names<'s>(tokens: &[(Token<'s>, Span)]) -> HashMap<&'s str, Declaration> {
+    let mut names = HashMap::new();
+    let mut depth = 0usize;
+    let (mut enums, mut structs, mut unions) = (0, 0, 0);
     for (index, (token, _)) in tokens.iter().enumerate() {
         match *token {
             Token::Symbol("{") => depth += 1,
             Token::Symbol("}") => depth = depth.saturating_sub(1),
-            Token::Name(keyword @ ("enum" | "struct" | "union")) if depth == 0 => {
-                let named = index.checked_sub(1).is_some_and(|before| {
-                    matches!(tokens[before].0, Token::Name("enum" | "struct" | "union" | "event" | "function"))
-                });
-                let Some((Token::Name(name), _)) = tokens.get(index + 1) else { continue };
-                if named {
+            Token::Keyword(Keyword::Declaration(kind)) if depth == 0 => {
+                // In `event union from Server {}`, "union" is the name being declared.
+                let is_declared_name = index
+                    .checked_sub(1)
+                    .is_some_and(|before| matches!(tokens[before].0, Token::Keyword(Keyword::Declaration(_))));
+                if is_declared_name {
                     continue;
                 }
-                let declared = match keyword {
-                    "enum" => Declared::Enum(EnumId(next_id(&mut enums))),
-                    "struct" => Declared::Struct(StructId(next_id(&mut structs))),
-                    _ => Declared::Union(UnionId(next_id(&mut unions))),
+                let Some(name) = tokens.get(index + 1).and_then(|(next, _)| next.word()) else { continue };
+                let declaration = match kind {
+                    DeclarationKind::Enum => Declaration::Enum(EnumId(next_id(&mut enums))),
+                    DeclarationKind::Struct => Declaration::Struct(StructId(next_id(&mut structs))),
+                    DeclarationKind::Union => Declaration::Union(UnionId(next_id(&mut unions))),
+                    DeclarationKind::Event | DeclarationKind::Function => continue,
                 };
-                found.entry(*name).or_insert(declared);
+                names.entry(name).or_insert(declaration);
             }
-            _ => {}
+            Token::Name(_) | Token::Keyword(_) | Token::Number(_) | Token::Text(_) | Token::Symbol(_) | Token::End => {}
         }
     }
-    found
+    names
 }
 
+/// Returns `count`, then adds one to it.
 fn next_id(count: &mut u32) -> u32 {
     *count += 1;
     *count - 1
 }
 
+/// An error saying `wanted` was expected where `found` is.
+fn expected<T>((found, span): (Token<'_>, Span), wanted: impl Into<String>) -> Parsed<T> {
+    Err((span, SchemaError::Expected { expected: wanted.into(), found: found.describe() }))
+}
+
+/// The keywords quoted and joined as a choice, for an error: `"a", "b" or "c"`.
+fn one_of(keywords: &[Keyword]) -> String {
+    let quoted: Vec<String> = keywords.iter().map(|keyword| format!("\"{keyword}\"")).collect();
+    match quoted.split_last() {
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
+        None => String::new(),
+    }
+}
+
+fn is_whole(number: f64) -> bool {
+    number.fract() == 0.0
+}
+
+/// Whether a map may be keyed by this type: a bool, a number, an enum or a string.
+fn can_be_map_key(ty: &Type) -> bool {
+    match ty {
+        Type::Bool | Type::Int { .. } | Type::Float { .. } | Type::Real { .. } | Type::Enum(_) | Type::Text(_) => true,
+        Type::Vector { .. }
+        | Type::RealVector
+        | Type::Rotation { .. }
+        | Type::CFrame { .. }
+        | Type::Struct(_)
+        | Type::Union(_)
+        | Type::Optional(_)
+        | Type::Array { .. }
+        | Type::Map { .. }
+        | Type::Buffer(_)
+        | Type::Instance { .. }
+        | Type::Handle => false,
+    }
+}
+
 impl<'s> Parser<'s> {
-    fn peek(&self) -> Token<'s> {
-        self.tokens[self.index].0
+    fn new(tokens: Vec<(Token<'s>, Span)>, file_names: Vec<String>) -> Self {
+        Parser {
+            type_names: declared_type_names(&tokens),
+            tokens,
+            position: 0,
+            schema: Schema::default(),
+            declared_names: HashMap::new(),
+            file_names,
+            declaration_spans: HashMap::new(),
+            unreliable_events: Vec::new(),
+        }
     }
 
+    /// The next token, without reading it.
+    fn peek(&self) -> (Token<'s>, Span) {
+        self.tokens[self.position]
+    }
+
+    /// Reads the next token. It stays on the final `End`, so reading on keeps returning `End`.
     fn next(&mut self) -> (Token<'s>, Span) {
-        let token = self.tokens[self.index];
-        if self.index + 1 < self.tokens.len() {
-            self.index += 1;
+        let token = self.peek();
+        if self.position + 1 < self.tokens.len() {
+            self.position += 1;
         }
         token
     }
 
-    fn expected<T>(&self, (token, span): (Token<'s>, Span), expected: impl Into<String>) -> Parsed<T> {
-        Err((span, SchemaError::Expected { expected: expected.into(), found: token.describe() }))
-    }
-
-    fn symbol(&mut self, symbol: &'static str) -> Parsed<Span> {
-        match self.next() {
-            (Token::Symbol(found), span) if found == symbol => Ok(span),
-            token => self.expected(token, format!("\"{symbol}\"")),
-        }
-    }
-
-    fn name(&mut self, what: &'static str) -> Parsed<(&'s str, Span)> {
-        match self.next() {
-            (Token::Name(name), span) => Ok((name, span)),
-            token => self.expected(token, what),
-        }
-    }
-
-    fn number(&mut self) -> Parsed<f64> {
-        match self.next() {
-            (Token::Number(number), _) => Ok(number),
-            token => self.expected(token, "a number"),
-        }
-    }
-
     fn at(&self, symbol: &str) -> bool {
-        matches!(self.peek(), Token::Symbol(found) if found == symbol)
+        matches!(self.peek().0, Token::Symbol(found) if found == symbol)
     }
 
+    /// Reads `symbol` if it comes next, and says whether it did.
     fn eat(&mut self, symbol: &str) -> bool {
         let found = self.at(symbol);
         if found {
@@ -174,218 +237,85 @@ impl<'s> Parser<'s> {
         found
     }
 
-    fn list(&mut self, mut item: impl FnMut(&mut Self) -> Parsed<()>) -> Parsed<()> {
-        self.symbol("{")?;
+    fn expect_symbol(&mut self, symbol: &'static str) -> Parsed<Span> {
+        match self.next() {
+            (Token::Symbol(found), span) if found == symbol => Ok(span),
+            token => expected(token, format!("\"{symbol}\"")),
+        }
+    }
+
+    /// Reads a name, or a keyword as a name; `what` names it in the error if something else comes
+    /// next.
+    fn expect_name(&mut self, what: &'static str) -> Parsed<(&'s str, Span)> {
+        let (token, span) = self.next();
+        match token.word() {
+            Some(name) => Ok((name, span)),
+            None => expected((token, span), what),
+        }
+    }
+
+    fn expect_number(&mut self) -> Parsed<f64> {
+        match self.next() {
+            (Token::Number(number), _) => Ok(number),
+            token => expected(token, "a number"),
+        }
+    }
+
+    /// `{ item, item, ... }`, with an optional comma after the last item.
+    fn braced_list(&mut self, mut item: impl FnMut(&mut Self) -> Parsed<()>) -> Parsed<()> {
+        self.expect_symbol("{")?;
         while !self.at("}") {
             item(self)?;
             if !self.eat(",") && !self.at("}") {
-                return self.expected(self.tokens[self.index], "\",\" or \"}\"");
+                return expected(self.peek(), "\",\" or \"}\"");
             }
         }
-        self.symbol("}")?;
+        self.expect_symbol("}")?;
         Ok(())
     }
 
+    /// Claims a name for a declaration. Types, events and functions share one set of names.
     fn declare(&mut self, name: Cow<'s, str>, span: Span) -> Parsed<()> {
-        if KEYWORDS.contains(&name.as_ref()) || RESERVED_TYPES.contains(&name.as_ref()) {
+        if is_reserved_declaration(&name) {
             return Err((span, SchemaError::ReservedName(name.into_owned())));
         }
-        if let Some(first) = self.declared.get(&name) {
-            let at = if first.file == span.file {
+        if let Some(first) = self.declared_names.get(&name) {
+            let location = if first.file == span.file {
                 format!("line {}", first.line)
             } else {
-                format!("line {} of {}", first.line, self.files[first.file as usize])
+                format!("line {} of {}", first.line, self.file_names[first.file as usize])
             };
-            return Err((span, SchemaError::AlreadyDeclared { name: name.into_owned(), at }));
+            return Err((span, SchemaError::AlreadyDeclared { name: name.into_owned(), at: location }));
         }
-        self.declared.insert(name, span);
+        self.declared_names.insert(name, span);
         Ok(())
     }
 
-    fn bounds(&mut self, closing: &str) -> Parsed<Bounds> {
-        let span = self.tokens[self.index].1;
-        if self.at(closing) {
-            return Ok(Bounds::UNBOUNDED);
-        }
-        let (min, max) = if self.eat("..") {
-            (0.0, self.number()?)
-        } else {
-            let first = self.number()?;
-            if self.eat("..") { (first, self.number()?) } else { (first, first) }
-        };
-        if min.fract() != 0.0 || max.fract() != 0.0 || min < 0.0 || min > max || max > LARGEST_COUNT {
-            return Err((span, SchemaError::Size { min, max }));
-        }
-        Ok(Bounds { min: min as u32, max: Some(max as u32) })
-    }
-
-    fn degrees(&mut self, span: Span) -> Parsed<f64> {
-        let degrees = self.number()?;
-        if (0.001..=45.0).contains(&degrees) { Ok(degrees) } else { Err((span, SchemaError::Degrees(degrees))) }
-    }
-
-    fn quantized(&mut self, kind: &'static str, span: Span) -> Parsed<(f64, f64, f64)> {
-        let min = self.number()?;
-        self.symbol("..")?;
-        let max = self.number()?;
-        self.symbol(",")?;
-        let step = self.number()?;
-        if min >= max || step <= 0.0 {
-            return Err((span, SchemaError::QuantizedRange { kind, min, max, step }));
-        }
-        Ok((min, max, step))
-    }
-
-    fn base(&mut self) -> Parsed<Type<'s>> {
-        let (name, span) = self.name("a type")?;
-        let ty = match name {
-            "bool" => Type::Bool,
-            "int" => {
-                self.symbol("(")?;
-                let min = self.number()?;
-                self.symbol("..")?;
-                let max = self.number()?;
-                self.symbol(")")?;
-                if min.fract() != 0.0 || max.fract() != 0.0 || min >= max {
-                    return Err((span, SchemaError::IntRange { min, max }));
-                }
-                Type::Int { min: min as i64, max: max as i64, wraps: false }
-            }
-            "vector" if !self.at("(") => Type::RealVector,
-            "f32" => Type::Real { wide: false },
-            "f64" => Type::Real { wide: true },
-            "map" => {
-                self.symbol("(")?;
-                let key = self.ty()?;
-                if !matches!(
-                    self.schema.ty(key),
-                    Type::Bool
-                        | Type::Int { .. }
-                        | Type::Float { .. }
-                        | Type::Real { .. }
-                        | Type::Enum(_)
-                        | Type::Text(_)
-                ) {
-                    return Err((span, SchemaError::MapKey));
-                }
-                self.symbol(",")?;
-                let value = self.ty()?;
-                if matches!(self.schema.ty(value), Type::Optional(_)) {
-                    return Err((span, SchemaError::OptionalMapValues));
-                }
-                let bounds = if self.eat(",") { self.bounds(")")? } else { Bounds::UNBOUNDED };
-                self.symbol(")")?;
-                Type::Map { key, value, bounds }
-            }
-            "float" | "vector" => {
-                self.symbol("(")?;
-                let kind = if name == "float" { "float" } else { "vector" };
-                let (min, max, step) = self.quantized(kind, span)?;
-                self.symbol(")")?;
-                if name == "float" { Type::Float { min, max, step } } else { Type::Vector { min, max, step } }
-            }
-            "cframe" => {
-                self.symbol("(")?;
-                let (min, max, step) = self.quantized("cframe", span)?;
-                self.symbol(",")?;
-                let degrees = self.degrees(span)?;
-                self.symbol(")")?;
-                Type::CFrame { min, max, step, degrees }
-            }
-            "rotation" => {
-                self.symbol("(")?;
-                let degrees = self.degrees(span)?;
-                self.symbol(")")?;
-                Type::Rotation { degrees }
-            }
-            "Instance" => {
-                let class = if self.eat("(") {
-                    let (class, _) = self.name("a class name")?;
-                    self.symbol(")")?;
-                    Some(Cow::Borrowed(class))
-                } else {
-                    None
-                };
-                Type::Instance { class }
-            }
-            "Handle" => Type::Handle,
-            "string" | "buffer" => {
-                let bounds = if self.eat("(") {
-                    let bounds = self.bounds(")")?;
-                    self.symbol(")")?;
-                    bounds
-                } else {
-                    Bounds::UNBOUNDED
-                };
-                if name == "string" { Type::Text(bounds) } else { Type::Buffer(bounds) }
-            }
-            _ => match sized_int(name) {
-                Some((_, width)) if !(1..=32).contains(&width) => return Err((span, SchemaError::IntWidth(width))),
-                Some((true, width)) => Type::Int { min: -(1 << (width - 1)), max: (1 << (width - 1)) - 1, wraps: true },
-                Some((false, width)) => Type::Int { min: 0, max: (1 << width) - 1, wraps: true },
-                None => match self.types.get(name) {
-                    Some(Declared::Enum(id)) => Type::Enum(*id),
-                    Some(Declared::Struct(id)) => Type::Struct(*id),
-                    Some(Declared::Union(id)) => Type::Union(*id),
-                    None => return Err((span, SchemaError::UnknownType(name.to_string()))),
-                },
-            },
-        };
-        Ok(ty)
-    }
-
-    fn ty(&mut self) -> Parsed<TypeId> {
-        let base = self.base()?;
-        let mut ty = self.schema.intern(base);
+    /// The declarations of the whole unit, up to its `End`.
+    fn parse_schema(&mut self) -> Parsed<()> {
         loop {
-            if self.at("?") {
-                let (_, span) = self.next();
-                if matches!(self.schema.ty(ty), Type::Optional(_)) {
-                    return Err((span, SchemaError::OptionalTwice));
-                }
-                ty = self.schema.intern(Type::Optional(ty));
-            } else if self.at("[") {
-                let (_, span) = self.next();
-                if matches!(self.schema.ty(ty), Type::Optional(_)) {
-                    return Err((span, SchemaError::OptionalElements));
-                }
-                let bounds = self.bounds("]")?;
-                self.symbol("]")?;
-                ty = self.schema.intern(Type::Array { element: ty, bounds });
-            } else {
-                return Ok(ty);
+            let kind = match self.next() {
+                (Token::End, _) => return Ok(()),
+                (Token::Keyword(Keyword::Declaration(kind)), _) => kind,
+                token => return expected(token, one_of(&DeclarationKind::ALL.map(DeclarationKind::keyword))),
+            };
+            match kind {
+                DeclarationKind::Enum => self.enum_declaration()?,
+                DeclarationKind::Struct => self.struct_declaration()?,
+                DeclarationKind::Union => self.union_declaration()?,
+                DeclarationKind::Event => self.event_declaration()?,
+                DeclarationKind::Function => self.function_declaration()?,
             }
         }
     }
 
-    fn fields(&mut self, parameters: bool) -> Parsed<Vec<Field<'s>>> {
-        let mut fields: Vec<Field<'s>> = Vec::new();
-        self.list(|parser| {
-            let (name, span) = parser.name("a field name")?;
-            if fields.iter().any(|field| field.name == name) {
-                return Err((span, SchemaError::Repeated { kind: "field", name: name.to_string() }));
-            }
-            if KEYWORDS.contains(&name) {
-                return Err((span, SchemaError::KeywordField(name.to_string())));
-            }
-            if parameters && is_reserved_field(name) {
-                return Err((span, SchemaError::ReservedField(name.to_string())));
-            }
-            parser.symbol(":")?;
-            let ty = parser.ty()?;
-            fields.push(Field { name: Cow::Borrowed(name), ty });
-            Ok(())
-        })?;
-        Ok(fields)
-    }
-
-    fn enumeration(&mut self) -> Parsed<()> {
-        let (name, span) = self.name("an enum name")?;
+    fn enum_declaration(&mut self) -> Parsed<()> {
+        let (name, span) = self.expect_name("an enum name")?;
         let id = EnumId(self.schema.enums.len() as u32);
         self.declare(Cow::Borrowed(name), span)?;
         let mut values: Vec<Cow<'s, str>> = Vec::new();
-        self.list(|parser| {
-            let (value, span) = parser.name("an enum value")?;
+        self.braced_list(|parser| {
+            let (value, span) = parser.expect_name("an enum value")?;
             if values.iter().any(|existing| existing == value) {
                 return Err((span, SchemaError::Repeated { kind: "enum value", name: value.to_string() }));
             }
@@ -400,31 +330,31 @@ impl<'s> Parser<'s> {
         Ok(())
     }
 
-    fn structure(&mut self) -> Parsed<()> {
-        let (name, span) = self.name("a struct name")?;
+    fn struct_declaration(&mut self) -> Parsed<()> {
+        let (name, span) = self.expect_name("a struct name")?;
         let id = StructId(self.schema.structs.len() as u32);
         self.declare(Cow::Borrowed(name), span)?;
-        let fields = self.fields(false)?;
+        let fields = self.fields(FieldOwner::Type)?;
         if fields.is_empty() {
             return Err((span, SchemaError::EmptyStruct));
         }
         self.schema.structs.push(Struct { name: Cow::Borrowed(name), fields });
         self.schema.declarations.push(Declaration::Struct(id));
-        self.spans.insert(Declaration::Struct(id), span);
+        self.declaration_spans.insert(Declaration::Struct(id), span);
         Ok(())
     }
 
-    fn union(&mut self) -> Parsed<()> {
-        let (name, span) = self.name("a union name")?;
+    fn union_declaration(&mut self) -> Parsed<()> {
+        let (name, span) = self.expect_name("a union name")?;
         let id = UnionId(self.schema.unions.len() as u32);
         self.declare(Cow::Borrowed(name), span)?;
         let mut variants: Vec<Variant<'s>> = Vec::new();
-        self.list(|parser| {
-            let (variant, span) = parser.name("a variant name")?;
+        self.braced_list(|parser| {
+            let (variant, span) = parser.expect_name("a variant name")?;
             if variants.iter().any(|existing| existing.name == variant) {
                 return Err((span, SchemaError::Repeated { kind: "variant", name: variant.to_string() }));
             }
-            let fields = if parser.at("{") { parser.fields(false)? } else { Vec::new() };
+            let fields = if parser.at("{") { parser.fields(FieldOwner::Type)? } else { Vec::new() };
             if fields.iter().any(|field| field.name == UNION_TAG) {
                 return Err((span, SchemaError::VariantTag));
             }
@@ -436,82 +366,288 @@ impl<'s> Parser<'s> {
         }
         self.schema.unions.push(Union { name: Cow::Borrowed(name), variants });
         self.schema.declarations.push(Declaration::Union(id));
-        self.spans.insert(Declaration::Union(id), span);
+        self.declaration_spans.insert(Declaration::Union(id), span);
         Ok(())
     }
 
-    fn side(&mut self) -> Parsed<Side> {
-        match self.next() {
-            (Token::Name("from"), _) => {}
-            token => return self.expected(token, "\"from\""),
-        }
-        match self.next() {
-            (Token::Name("Server"), _) => Ok(Side::Server),
-            (Token::Name("Client"), _) => Ok(Side::Client),
-            token => self.expected(token, "\"Server\" or \"Client\""),
-        }
-    }
-
-    fn event(&mut self) -> Parsed<()> {
-        let (name, span) = self.name("an event name")?;
+    fn event_declaration(&mut self) -> Parsed<()> {
+        let (name, span) = self.expect_name("an event name")?;
         self.declare(Cow::Borrowed(name), span)?;
-        let from = self.side()?;
-        let reliable = self.peek() != Token::Name("unreliable");
+        let from = self.sending_side()?;
+        let reliable = self.peek().0 != Token::Keyword(Keyword::Unreliable);
         if !reliable {
             self.next();
-            self.unreliable.push((self.schema.events.len(), span));
+            // Checked after parsing, since a field may name a type declared further on.
+            self.unreliable_events.push((self.schema.events.len(), span));
         }
-        let fields = self.fields(true)?;
+        let fields = self.fields(FieldOwner::Message)?;
         self.schema.events.push(Event { name: Cow::Borrowed(name), from, reliable, role: Role::Message, fields });
         Ok(())
     }
 
-    fn function(&mut self) -> Parsed<()> {
-        let (name, span) = self.name("a function name")?;
+    /// Declares the function's own name and the names `Schema::desugar` will give its reply
+    /// event and result union, so none of them clashes with another declaration.
+    fn function_declaration(&mut self) -> Parsed<()> {
+        let (name, span) = self.expect_name("a function name")?;
         self.declare(Cow::Borrowed(name), span)?;
-        self.declare(Cow::Owned(format!("{name}Reply")), span)?;
-        self.declare(Cow::Owned(format!("{name}Result")), span)?;
-        let from = self.side()?;
-        let arguments = self.fields(true)?;
-        if arguments.iter().any(|field| field.name == super::types::CALL_ID) {
+        self.declare(Cow::Owned(reply_event_name(name)), span)?;
+        self.declare(Cow::Owned(result_union_name(name)), span)?;
+        let from = self.sending_side()?;
+        let arguments = self.fields(FieldOwner::Message)?;
+        if arguments.iter().any(|field| field.name == CALL_ID) {
             return Err((span, SchemaError::CallIdArgument));
         }
-        self.symbol("->")?;
-        let results = self.fields(true)?;
+        self.expect_symbol("->")?;
+        let results = self.fields(FieldOwner::Message)?;
         self.schema.functions.push(Function { name: Cow::Borrowed(name), from, arguments, results });
         Ok(())
     }
 
-    fn schema(&mut self) -> Parsed<()> {
-        loop {
-            match self.next() {
-                (Token::End, _) => return Ok(()),
-                (Token::Name("enum"), _) => self.enumeration()?,
-                (Token::Name("struct"), _) => self.structure()?,
-                (Token::Name("union"), _) => self.union()?,
-                (Token::Name("event"), _) => self.event()?,
-                (Token::Name("function"), _) => self.function()?,
-                token => {
-                    return self.expected(token, "\"enum\", \"struct\", \"union\", \"event\" or \"function\"");
-                }
+    /// `"from" Side`.
+    fn sending_side(&mut self) -> Parsed<Side> {
+        match self.next() {
+            (Token::Keyword(Keyword::From), _) => {}
+            token => return expected(token, format!("\"{}\"", Keyword::From)),
+        }
+        match self.next() {
+            (Token::Keyword(Keyword::Side(side)), _) => Ok(side),
+            token => expected(token, one_of(&Side::BOTH.map(Keyword::Side))),
+        }
+    }
+
+    /// `{ Name: Type, ... }`, which may be empty.
+    fn fields(&mut self, owner: FieldOwner) -> Parsed<Vec<Field<'s>>> {
+        let mut fields: Vec<Field<'s>> = Vec::new();
+        self.braced_list(|parser| {
+            let (name, span) = parser.expect_name("a field name")?;
+            if fields.iter().any(|field| field.name == name) {
+                return Err((span, SchemaError::Repeated { kind: "field", name: name.to_string() }));
             }
+            if is_luau_keyword(name) {
+                return Err((span, SchemaError::KeywordField(name.to_string())));
+            }
+            if owner == FieldOwner::Message && is_reserved_field(name) {
+                return Err((span, SchemaError::ReservedField(name.to_string())));
+            }
+            parser.expect_symbol(":")?;
+            let ty = parser.ty()?;
+            fields.push(Field { name: Cow::Borrowed(name), ty });
+            Ok(())
+        })?;
+        Ok(fields)
+    }
+
+    /// A base type and its `?` and `[Bounds]` suffixes, applied left to right, interned.
+    fn ty(&mut self) -> Parsed<TypeId> {
+        let base = self.base_type()?;
+        let mut ty = self.schema.intern(base);
+        loop {
+            let (_, span) = self.peek();
+            let is_optional = matches!(self.schema.ty(ty), Type::Optional(_));
+            if self.eat("?") {
+                if is_optional {
+                    return Err((span, SchemaError::OptionalTwice));
+                }
+                ty = self.schema.intern(Type::Optional(ty));
+            } else if self.eat("[") {
+                if is_optional {
+                    return Err((span, SchemaError::OptionalElements));
+                }
+                let bounds = self.bounds("]")?;
+                self.expect_symbol("]")?;
+                ty = self.schema.intern(Type::Array { element: ty, bounds });
+            } else {
+                return Ok(ty);
+            }
+        }
+    }
+
+    /// A type without its suffixes: `Base` in the grammar.
+    fn base_type(&mut self) -> Parsed<Type<'s>> {
+        let (name, span) = self.expect_name("a type")?;
+        let Some(built_in) = BuiltInType::from_text(name) else { return self.named_type(name, span) };
+        let ty = match built_in {
+            BuiltInType::Bool => Type::Bool,
+            BuiltInType::F32 => Type::Real { wide: false },
+            BuiltInType::F64 => Type::Real { wide: true },
+            BuiltInType::Handle => Type::Handle,
+            BuiltInType::Int => self.int_type(span)?,
+            BuiltInType::Float => {
+                let (min, max, step) = self.parenthesized_quantized_range(BuiltInType::Float, span)?;
+                Type::Float { min, max, step }
+            }
+            BuiltInType::Vector if self.at("(") => {
+                let (min, max, step) = self.parenthesized_quantized_range(BuiltInType::Vector, span)?;
+                Type::Vector { min, max, step }
+            }
+            BuiltInType::Vector => Type::RealVector,
+            BuiltInType::Rotation => self.rotation_type(span)?,
+            BuiltInType::CFrame => self.cframe_type(span)?,
+            BuiltInType::String => Type::Text(self.optional_size()?),
+            BuiltInType::Buffer => Type::Buffer(self.optional_size()?),
+            BuiltInType::Instance => self.instance_type()?,
+            BuiltInType::Map => self.map_type(span)?,
+        };
+        Ok(ty)
+    }
+
+    /// `(min..max)`, after `int`.
+    fn int_type(&mut self, span: Span) -> Parsed<Type<'s>> {
+        self.expect_symbol("(")?;
+        let min = self.expect_number()?;
+        self.expect_symbol("..")?;
+        let max = self.expect_number()?;
+        self.expect_symbol(")")?;
+        if !is_whole(min) || !is_whole(max) || min >= max {
+            return Err((span, SchemaError::IntRange { min, max }));
+        }
+        Ok(Type::Int { min: min as i64, max: max as i64, wraps: false })
+    }
+
+    /// `min..max, step`, as `(min, max, step)`. `kind` names the type in the error.
+    fn quantized_range(&mut self, kind: BuiltInType, span: Span) -> Parsed<(f64, f64, f64)> {
+        let min = self.expect_number()?;
+        self.expect_symbol("..")?;
+        let max = self.expect_number()?;
+        self.expect_symbol(",")?;
+        let step = self.expect_number()?;
+        if min >= max || step <= 0.0 {
+            return Err((span, SchemaError::QuantizedRange { kind: kind.text(), min, max, step }));
+        }
+        Ok((min, max, step))
+    }
+
+    /// `(min..max, step)`, after `float` or `vector`.
+    fn parenthesized_quantized_range(&mut self, kind: BuiltInType, span: Span) -> Parsed<(f64, f64, f64)> {
+        self.expect_symbol("(")?;
+        let range = self.quantized_range(kind, span)?;
+        self.expect_symbol(")")?;
+        Ok(range)
+    }
+
+    /// The largest error a rotation may be sent with, in degrees.
+    fn rotation_error(&mut self, span: Span) -> Parsed<f64> {
+        let degrees = self.expect_number()?;
+        if !(0.001..=45.0).contains(&degrees) {
+            return Err((span, SchemaError::Degrees(degrees)));
+        }
+        Ok(degrees)
+    }
+
+    /// `(degrees)`, after `rotation`.
+    fn rotation_type(&mut self, span: Span) -> Parsed<Type<'s>> {
+        self.expect_symbol("(")?;
+        let degrees = self.rotation_error(span)?;
+        self.expect_symbol(")")?;
+        Ok(Type::Rotation { degrees })
+    }
+
+    /// `(min..max, step, degrees)`, after `cframe`.
+    fn cframe_type(&mut self, span: Span) -> Parsed<Type<'s>> {
+        self.expect_symbol("(")?;
+        let (min, max, step) = self.quantized_range(BuiltInType::CFrame, span)?;
+        self.expect_symbol(",")?;
+        let degrees = self.rotation_error(span)?;
+        self.expect_symbol(")")?;
+        Ok(Type::CFrame { min, max, step, degrees })
+    }
+
+    /// `Bounds`, or no bounds at all when `closing` comes next. `..max` means `0..max`, and a
+    /// lone number is an exact count.
+    fn bounds(&mut self, closing: &str) -> Parsed<Bounds> {
+        let (_, span) = self.peek();
+        if self.at(closing) {
+            return Ok(Bounds::UNBOUNDED);
+        }
+        let (min, max) = if self.eat("..") {
+            (0.0, self.expect_number()?)
+        } else {
+            let first = self.expect_number()?;
+            if self.eat("..") { (first, self.expect_number()?) } else { (first, first) }
+        };
+        if !is_whole(min) || !is_whole(max) || min < 0.0 || min > max || max > f64::from(MAX_SIZE) {
+            return Err((span, SchemaError::Size { min, max }));
+        }
+        Ok(Bounds { min: min as u32, max: Some(max as u32) })
+    }
+
+    /// The `(Bounds)` that may follow `string` or `buffer`.
+    fn optional_size(&mut self) -> Parsed<Bounds> {
+        if !self.eat("(") {
+            return Ok(Bounds::UNBOUNDED);
+        }
+        let bounds = self.bounds(")")?;
+        self.expect_symbol(")")?;
+        Ok(bounds)
+    }
+
+    /// The `(ClassName)` that may follow `Instance`.
+    fn instance_type(&mut self) -> Parsed<Type<'s>> {
+        if !self.eat("(") {
+            return Ok(Type::Instance { class: None });
+        }
+        let (class, _) = self.expect_name("a class name")?;
+        self.expect_symbol(")")?;
+        Ok(Type::Instance { class: Some(Cow::Borrowed(class)) })
+    }
+
+    /// `(Key, Value[, Bounds])`, after `map`.
+    fn map_type(&mut self, span: Span) -> Parsed<Type<'s>> {
+        self.expect_symbol("(")?;
+        let key = self.ty()?;
+        if !can_be_map_key(self.schema.ty(key)) {
+            return Err((span, SchemaError::MapKey));
+        }
+        self.expect_symbol(",")?;
+        let value = self.ty()?;
+        if matches!(self.schema.ty(value), Type::Optional(_)) {
+            return Err((span, SchemaError::OptionalMapValues));
+        }
+        let bounds = if self.eat(",") { self.bounds(")")? } else { Bounds::UNBOUNDED };
+        self.expect_symbol(")")?;
+        Ok(Type::Map { key, value, bounds })
+    }
+
+    /// A sized integer such as `u8` or `i32`, or a declared enum, struct or union.
+    fn named_type(&self, name: &str, span: Span) -> Parsed<Type<'s>> {
+        if let Some(sized) = SizedInt::parse(name) {
+            return sized.to_type().map_err(|error| (span, error));
+        }
+        match self.type_names.get(name) {
+            Some(Declaration::Enum(id)) => Ok(Type::Enum(*id)),
+            Some(Declaration::Struct(id)) => Ok(Type::Struct(*id)),
+            Some(Declaration::Union(id)) => Ok(Type::Union(*id)),
+            None => Err((span, SchemaError::UnknownType(name.to_string()))),
         }
     }
 }
 
+/// The checks that need the whole unit parsed.
 impl Parser<'_> {
     fn check(&self) -> Parsed<()> {
+        // First, since `holds_instance` would never finish on a type that holds itself.
+        self.check_no_type_holds_itself()?;
+        self.check_unreliable_events()
+    }
+
+    fn check_no_type_holds_itself(&self) -> Parsed<()> {
         for &declaration in &self.schema.declarations {
             let name = match declaration {
                 Declaration::Struct(id) => &self.schema.structure(id).name,
                 Declaration::Union(id) => &self.schema.union(id).name,
                 Declaration::Enum(_) => continue,
             };
-            if self.fields_of(declaration).into_iter().any(|ty| self.holds(ty, declaration, &mut Vec::new())) {
-                return Err((self.spans[&declaration], SchemaError::HoldsItself(name.to_string())));
+            let holds_itself =
+                self.field_types(declaration).into_iter().any(|ty| self.type_holds(ty, declaration, &mut Vec::new()));
+            if holds_itself {
+                return Err((self.declaration_spans[&declaration], SchemaError::HoldsItself(name.to_string())));
             }
         }
-        for &(index, span) in &self.unreliable {
+        Ok(())
+    }
+
+    fn check_unreliable_events(&self) -> Parsed<()> {
+        for &(index, span) in &self.unreliable_events {
             let event = &self.schema.events[index];
             if event.fields.iter().any(|field| self.schema.holds_instance(field.ty)) {
                 return Err((span, SchemaError::UnreliableInstances(event.name.to_string())));
@@ -520,7 +656,8 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn fields_of(&self, declaration: Declaration) -> Vec<TypeId> {
+    /// The types of a declaration's fields, every variant's for a union.
+    fn field_types(&self, declaration: Declaration) -> Vec<TypeId> {
         match declaration {
             Declaration::Struct(id) => self.schema.structure(id).fields.iter().map(|field| field.ty).collect(),
             Declaration::Union(id) => self
@@ -535,13 +672,30 @@ impl Parser<'_> {
         }
     }
 
-    fn holds(&self, ty: TypeId, target: Declaration, seen: &mut Vec<Declaration>) -> bool {
+    /// Whether a value of type `ty` can contain a `target`, looking through optionals, arrays,
+    /// maps and the fields of structs and unions. `seen` lists the declarations already looked
+    /// into, so a cycle that does not pass through `target` ends.
+    fn type_holds(&self, ty: TypeId, target: Declaration, seen: &mut Vec<Declaration>) -> bool {
         let declaration = match self.schema.ty(ty) {
-            Type::Optional(inner) | Type::Array { element: inner, .. } => return self.holds(*inner, target, seen),
-            Type::Map { key, value, .. } => return self.holds(*key, target, seen) || self.holds(*value, target, seen),
+            Type::Optional(inner) | Type::Array { element: inner, .. } => return self.type_holds(*inner, target, seen),
+            Type::Map { key, value, .. } => {
+                return self.type_holds(*key, target, seen) || self.type_holds(*value, target, seen);
+            }
             Type::Struct(id) => Declaration::Struct(*id),
             Type::Union(id) => Declaration::Union(*id),
-            _ => return false,
+            Type::Bool
+            | Type::Int { .. }
+            | Type::Float { .. }
+            | Type::Vector { .. }
+            | Type::Real { .. }
+            | Type::RealVector
+            | Type::Rotation { .. }
+            | Type::CFrame { .. }
+            | Type::Enum(_)
+            | Type::Text(_)
+            | Type::Buffer(_)
+            | Type::Instance { .. }
+            | Type::Handle => return false,
         };
         if declaration == target {
             return true;
@@ -550,21 +704,8 @@ impl Parser<'_> {
             return false;
         }
         seen.push(declaration);
-        self.fields_of(declaration).into_iter().any(|inner| self.holds(inner, target, seen))
+        self.field_types(declaration).into_iter().any(|inner| self.type_holds(inner, target, seen))
     }
-}
-
-fn sized_int(name: &str) -> Option<(bool, u64)> {
-    let signed = match name.as_bytes().first() {
-        Some(b'u') => false,
-        Some(b'i') => true,
-        _ => return None,
-    };
-    let digits = &name[1..];
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    digits.parse().ok().map(|width| (signed, width))
 }
 
 #[cfg(test)]

@@ -2,17 +2,23 @@
 
 use std::fmt::Write as _;
 
-use super::ast::{Arena, Entry, Expr, ExprId, Name, Parameter, Stmt, TypeBody};
+use super::ast::{Arena, Entry, Expr, ExprId, Name, Parameter, Stmt, TableStyle, TypeBody};
 
+/// Precedences beside `BinOp::precedence`: a unary operator binds tighter than any binary
+/// one, an atom never needs parentheses, and an if-expression, cast or function binds
+/// loosest of all.
 const UNARY: u8 = 7;
 const ATOM: u8 = 10;
+const LOOSEST: u8 = 0;
 
+/// Prints a block of statements as Luau source.
 pub fn print(arena: &Arena, block: &[Stmt]) -> String {
     let mut printer = Printer { arena, out: String::with_capacity(block.len() * 48) };
     printer.block(block, 0);
     printer.out
 }
 
+/// A number as Luau source: a whole number without a fraction.
 pub fn number(value: f64) -> String {
     if value.fract() == 0.0 && value.abs() < 1e15 { format!("{}", value as i64) } else { format!("{value:?}") }
 }
@@ -39,34 +45,34 @@ impl Printer<'_, '_> {
         }
     }
 
-    fn names(&mut self, names: &[Name]) {
-        for (position, name) in names.iter().enumerate() {
-            if position > 0 {
-                self.out.push_str(", ");
-            }
-            self.name(*name);
-        }
-    }
-
-    fn parameters(&mut self, parameters: &[Parameter]) {
-        self.out.push('(');
-        for (position, parameter) in parameters.iter().enumerate() {
-            if position > 0 {
-                self.out.push_str(", ");
-            }
-            self.name(parameter.name);
-            let _ = write!(self.out, ": {}", parameter.ty);
-        }
-        self.out.push(')');
-    }
-
-    fn list(&mut self, items: &[ExprId], depth: usize) {
+    /// Prints each item with `each`, with commas between.
+    fn separated<T>(&mut self, items: &[T], mut each: impl FnMut(&mut Self, &T)) {
         for (position, item) in items.iter().enumerate() {
             if position > 0 {
                 self.out.push_str(", ");
             }
-            self.expr(*item, depth);
+            each(self, item);
         }
+    }
+
+    /// `name: type`.
+    fn typed(&mut self, name: Name, ty: &str) {
+        self.name(name);
+        let _ = write!(self.out, ": {ty}");
+    }
+
+    fn names(&mut self, names: &[Name]) {
+        self.separated(names, |printer, name| printer.name(*name));
+    }
+
+    fn parameters(&mut self, parameters: &[Parameter]) {
+        self.out.push('(');
+        self.separated(parameters, |printer, parameter| printer.typed(parameter.name, &parameter.ty));
+        self.out.push(')');
+    }
+
+    fn list(&mut self, items: &[ExprId], depth: usize) {
+        self.separated(items, |printer, item| printer.expr(*item, depth));
     }
 
     fn block(&mut self, block: &[Stmt], depth: usize) {
@@ -101,15 +107,7 @@ impl Printer<'_, '_> {
             Stmt::Locals(names, ty, value) => {
                 self.out.push_str("local ");
                 match ty {
-                    Some(ty) => {
-                        for (position, name) in names.iter().enumerate() {
-                            if position > 0 {
-                                self.out.push_str(", ");
-                            }
-                            self.name(*name);
-                            let _ = write!(self.out, ": {ty}");
-                        }
-                    }
+                    Some(ty) => self.separated(names, |printer, name| printer.typed(*name, ty)),
                     None => self.names(names),
                 }
                 self.out.push_str(" = ");
@@ -118,13 +116,7 @@ impl Printer<'_, '_> {
             }
             Stmt::Declare(names) => {
                 self.out.push_str("local ");
-                for (position, (name, ty)) in names.iter().enumerate() {
-                    if position > 0 {
-                        self.out.push_str(", ");
-                    }
-                    self.name(*name);
-                    let _ = write!(self.out, ": {ty}");
-                }
+                self.separated(names, |printer, (name, ty)| printer.typed(*name, ty));
                 self.out.push('\n');
             }
             Stmt::Assign(targets, values) => {
@@ -226,6 +218,7 @@ impl Printer<'_, '_> {
         }
     }
 
+    /// A call with each argument on its own line.
     fn call_lines(&mut self, call: ExprId, depth: usize) {
         let arena = self.arena;
         let arguments = match arena.expr(call) {
@@ -238,7 +231,22 @@ impl Printer<'_, '_> {
                 let _ = write!(self.out, ":{method}");
                 arena.list(arguments)
             }
-            _ => {
+            Expr::Name(_)
+            | Expr::Field(..)
+            | Expr::Index(..)
+            | Expr::Number(_)
+            | Expr::Hex(_)
+            | Expr::Str(_)
+            | Expr::Nil
+            | Expr::Bool(_)
+            | Expr::Vararg
+            | Expr::Binary(..)
+            | Expr::Not(_)
+            | Expr::Length(_)
+            | Expr::If(..)
+            | Expr::Table(..)
+            | Expr::Cast(..)
+            | Expr::Function(_) => {
                 self.expr(call, depth);
                 self.out.push('\n');
                 return;
@@ -262,12 +270,24 @@ impl Printer<'_, '_> {
         match self.arena.expr(id) {
             Expr::Binary(op, ..) => op.precedence(),
             Expr::Not(_) | Expr::Length(_) => UNARY,
-            Expr::If(..) | Expr::Cast(..) | Expr::Function(_) => 0,
+            Expr::If(..) | Expr::Cast(..) | Expr::Function(_) => LOOSEST,
             Expr::Number(value) if *value < 0.0 => UNARY,
-            _ => ATOM,
+            Expr::Name(_)
+            | Expr::Field(..)
+            | Expr::Index(..)
+            | Expr::Call(..)
+            | Expr::Method(..)
+            | Expr::Number(_)
+            | Expr::Hex(_)
+            | Expr::Str(_)
+            | Expr::Nil
+            | Expr::Bool(_)
+            | Expr::Vararg
+            | Expr::Table(..) => ATOM,
         }
     }
 
+    /// Prints `id`, in parentheses if it binds looser than `needed`.
     fn operand(&mut self, id: ExprId, needed: u8, depth: usize) {
         if self.precedence(id) < needed {
             self.out.push('(');
@@ -353,9 +373,9 @@ impl Printer<'_, '_> {
                 self.out.push_str(" else ");
                 self.expr(rest, depth);
             }
-            Expr::Table(entries, multiline) => self.table(arena.entries(entries), *multiline, depth),
+            Expr::Table(entries, style) => self.table(arena.entries(entries), *style, depth),
             Expr::Cast(inner, ty) => {
-                self.operand(*inner, 1, depth);
+                self.operand(*inner, LOOSEST + 1, depth);
                 let _ = write!(self.out, " :: {ty}");
             }
             Expr::Function(index) => {
@@ -373,32 +393,45 @@ impl Printer<'_, '_> {
         }
     }
 
-    fn table(&mut self, entries: &[Entry], multiline: bool, depth: usize) {
+    fn table(&mut self, entries: &[Entry], style: TableStyle, depth: usize) {
         if entries.is_empty() {
             self.out.push_str("{}");
             return;
         }
-        self.out.push_str(if multiline { "{\n" } else { "{ " });
-        for (position, entry) in entries.iter().enumerate() {
-            if multiline {
-                self.indent(depth + 1);
-            } else if position > 0 {
-                self.out.push_str(", ");
-            }
-            if let Some(key) = &entry.key {
-                let _ = write!(self.out, "{key} = ");
-            }
-            self.expr(entry.value, depth + 1);
-            if multiline {
-                self.out.push_str(",\n");
-            }
+        match style {
+            TableStyle::OneLine => self.table_on_one_line(entries, depth),
+            TableStyle::EntryPerLine => self.table_entry_per_line(entries, depth),
         }
-        if multiline {
-            self.indent(depth);
-            self.out.push('}');
-        } else {
-            self.out.push_str(" }");
+    }
+
+    fn table_on_one_line(&mut self, entries: &[Entry], depth: usize) {
+        self.out.push_str("{ ");
+        self.separated(entries, |printer, entry| printer.entry(entry, depth));
+        self.out.push_str(" }");
+    }
+
+    fn table_entry_per_line(&mut self, entries: &[Entry], depth: usize) {
+        self.out.push_str(
+            "{
+",
+        );
+        for entry in entries {
+            self.indent(depth + 1);
+            self.entry(entry, depth);
+            self.out.push_str(
+                ",
+",
+            );
         }
+        self.indent(depth);
+        self.out.push('}');
+    }
+
+    fn entry(&mut self, entry: &Entry, depth: usize) {
+        if let Some(key) = &entry.key {
+            let _ = write!(self.out, "{key} = ");
+        }
+        self.expr(entry.value, depth + 1);
     }
 }
 
@@ -415,10 +448,10 @@ mod tests {
 
     #[test]
     fn parentheses_follow_precedence() {
-        let text = printed(|b| {
-            let scaled = b.mul(b.add(b.fixed("A"), b.number(1)), b.number(8));
-            let chain = b.sum([b.fixed("A"), b.mul(b.fixed("B"), b.number(4)), b.fixed("C")]);
-            let nested = b.sub(b.fixed("A"), b.sub(b.fixed("B"), b.fixed("C")));
+        let text = printed(|ast| {
+            let scaled = ast.mul(ast.add(ast.fixed("A"), ast.number(1)), ast.number(8));
+            let chain = ast.sum([ast.fixed("A"), ast.mul(ast.fixed("B"), ast.number(4)), ast.fixed("C")]);
+            let nested = ast.sub(ast.fixed("A"), ast.sub(ast.fixed("B"), ast.fixed("C")));
             vec![local(Name::Fixed("X"), scaled), local(Name::Fixed("Y"), chain), local(Name::Fixed("Z"), nested)]
         });
         assert_eq!(text, "local X = (A + 1) * 8\nlocal Y = A + B * 4 + C\nlocal Z = A - (B - C)\n");
@@ -426,10 +459,10 @@ mod tests {
 
     #[test]
     fn negative_offsets_read_as_additions() {
-        let text = printed(|b| {
+        let text = printed(|ast| {
             vec![
-                local(Name::Temp('V', 1), b.minus(b.fixed("A"), -100.0)),
-                local(Name::Temp('V', 2), b.minus(b.fixed("A"), 2.5)),
+                local(Name::Temp('V', 1), ast.minus(ast.fixed("A"), -100.0)),
+                local(Name::Temp('V', 2), ast.minus(ast.fixed("A"), 2.5)),
             ]
         });
         assert_eq!(text, "local V1 = A + 100\nlocal V2 = A - 2.5\n");
@@ -437,13 +470,13 @@ mod tests {
 
     #[test]
     fn closures_indent_their_bodies() {
-        let text = printed(|b| {
-            let closure = |b: &Ast<'static>| {
+        let text = printed(|ast| {
+            let closure = |ast: &Ast<'static>| {
                 let parameters = vec![Parameter::new(Name::Fixed("A"), "number")];
-                b.function(parameters, "", vec![Stmt::Return(vec![b.fixed("A")])])
+                ast.function(parameters, "", vec![Stmt::Return(vec![ast.fixed("A")])])
             };
-            let table = b.table([Entry { key: Some("F".into()), value: closure(b) }], true);
-            let called = b.call(closure(b), []);
+            let table = ast.table([Entry { key: Some("F".into()), value: closure(ast) }], TableStyle::EntryPerLine);
+            let called = ast.call(closure(ast), []);
             vec![local(Name::Fixed("T"), table), local(Name::Fixed("X"), called)]
         });
         assert_eq!(
@@ -454,8 +487,8 @@ mod tests {
 
     #[test]
     fn methods_and_fields_print_on_their_object() {
-        let text = printed(|b| {
-            let handle = b.method(b.field(b.fixed("EVENTS"), "Hit"), "Handle", [b.fixed("Handler"), b.nil()]);
+        let text = printed(|ast| {
+            let handle = ast.method(ast.field(ast.fixed("EVENTS"), "Hit"), "Handle", [ast.fixed("Handler"), ast.nil()]);
             vec![Stmt::Call(handle)]
         });
         assert_eq!(text, "EVENTS.Hit:Handle(Handler, nil)\n");

@@ -2,6 +2,11 @@
 
 use std::fmt;
 
+use crate::luau::limits::{MAX_LOCALS, MAX_REGISTERS};
+use crate::schema::{CALL_ID, MAX_SIZE, UNION_TAG};
+
+/// A place in a schema. `file` is the file's index among those compiled together; the
+/// message names it only when it differs from the file being reported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Span {
     pub file: u32,
@@ -17,14 +22,21 @@ impl fmt::Display for Span {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// The schema text is wrong at `Span`.
     #[error("{0}: {1}")]
     Schema(Span, SchemaError),
+    /// The schema is valid but a value cannot be sent; `path` names it, as `Event.Field`.
     #[error("{path}: {problem}")]
     Layout { path: String, problem: LayoutError },
     #[error(
-        "the module needs {needed} top level locals, over Luau's limit of 200, one for each enum, union and function; merge some"
+        "the module needs {needed} top level locals, over Luau's limit of {MAX_LOCALS}, one for each enum, union and function; merge some"
     )]
     TooManyLocals { needed: usize },
+    /// A generated function is over Luau's limits (see `luau::limits`), so it would not load.
+    #[error(
+        "the generated function {function} needs {locals} locals alive at once and {registers} registers, over Luau's limits of {MAX_LOCALS} and {MAX_REGISTERS}; send fewer fields in one event"
+    )]
+    FunctionTooLarge { function: String, locals: u32, registers: u32 },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -45,9 +57,9 @@ pub enum SchemaError {
     KeywordField(String),
     #[error("field name \"{0}\" is reserved by the generated code")]
     ReservedField(String),
-    #[error("variant field \"Kind\" is reserved for the variant's name")]
+    #[error("variant field \"{UNION_TAG}\" is reserved for the variant's name")]
     VariantTag,
-    #[error("argument name \"CallId\" is reserved for the call id")]
+    #[error("argument name \"{CALL_ID}\" is reserved for the call id")]
     CallIdArgument,
     #[error("unknown type \"{0}\"; declare it as an enum, struct or union in any schema of this folder")]
     UnknownType(String),
@@ -61,7 +73,7 @@ pub enum SchemaError {
     QuantizedRange { kind: &'static str, min: f64, max: f64, step: f64 },
     #[error("a rotation's error must be 0.001 to 45 degrees, got {0}")]
     Degrees(f64),
-    #[error("a size needs whole numbers from 0 to 16777215 with min at most max, got {min}..{max}")]
+    #[error("a size needs whole numbers from 0 to {MAX_SIZE} with min at most max, got {min}..{max}")]
     Size { min: f64, max: f64 },
     #[error("a type is optional once")]
     OptionalTwice,

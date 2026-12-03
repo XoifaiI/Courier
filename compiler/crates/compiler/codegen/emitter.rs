@@ -1,4 +1,8 @@
-//! Shared state while one module is being emitted.
+//! What one module's generation shares, and the state of the function being generated.
+//!
+//! A function's state is its temporary names, which node values are bound to which Luau
+//! names, and every field read it emitted. When the function is done, `hoist` turns each
+//! field read repeated in one scope into a local, so `Item.Position.X` is looked up once.
 
 use std::cell::{Cell, RefCell};
 
@@ -6,18 +10,21 @@ use crate::layout::{Layout, PathId};
 use crate::luau::{Ast, Block, Expr, ExprId, Name, Stmt, local};
 use crate::schema::Schema;
 
+/// Where a node's value comes from in the function being generated.
 #[derive(Debug, Clone, Copy)]
 pub enum Base<'a> {
+    /// The node is the function's parameters: each field is a parameter of its own name.
     Parameters,
+    /// The node is the value of this local.
     Local(Name<'a>),
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Read {
+struct FieldRead {
     path: PathId,
     expr: ExprId,
     scope: u32,
-    alive: bool,
+    hoisted: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -26,24 +33,26 @@ struct Scope {
     base: PathId,
 }
 
+// The state is in cells because generation builds nested expressions through shared
+// references (`ast.add(ast.number(1), emitter.read(path))`), as the syntax tree does.
 pub struct Emitter<'e, 'a> {
     pub schema: &'a Schema<'a>,
     pub layout: &'e Layout<'a>,
-    pub b: &'e Ast<'a>,
-    temps: Cell<u32>,
+    pub ast: &'e Ast<'a>,
+    temporaries: Cell<u32>,
     bases: RefCell<Vec<(PathId, Base<'a>)>>,
-    reads: RefCell<Vec<Read>>,
+    reads: RefCell<Vec<FieldRead>>,
     scopes: RefCell<Vec<Scope>>,
     current: Cell<Option<u32>>,
 }
 
 impl<'e, 'a> Emitter<'e, 'a> {
-    pub fn new(schema: &'a Schema<'a>, layout: &'e Layout<'a>, b: &'e Ast<'a>) -> Emitter<'e, 'a> {
+    pub fn new(schema: &'a Schema<'a>, layout: &'e Layout<'a>, ast: &'e Ast<'a>) -> Emitter<'e, 'a> {
         Emitter {
             schema,
             layout,
-            b,
-            temps: Cell::new(0),
+            ast,
+            temporaries: Cell::new(0),
             bases: RefCell::default(),
             reads: RefCell::default(),
             scopes: RefCell::default(),
@@ -51,24 +60,27 @@ impl<'e, 'a> Emitter<'e, 'a> {
         }
     }
 
+    /// A new temporary name, numbered within the function. The letter only helps a person
+    /// reading the generated code.
     pub fn temp(&self, letter: char) -> Name<'a> {
-        let next = self.temps.get() + 1;
-        self.temps.set(next);
+        let next = self.temporaries.get() + 1;
+        self.temporaries.set(next);
         Name::Temp(letter, next)
     }
 
     pub fn fixed(&self, name: &'a str) -> ExprId {
-        self.b.fixed(name)
+        self.ast.fixed(name)
     }
 
     pub fn begin_function(&self) {
-        self.temps.set(0);
+        self.temporaries.set(0);
         self.bases.borrow_mut().clear();
         self.reads.borrow_mut().clear();
         self.scopes.borrow_mut().clear();
         self.current.set(None);
     }
 
+    /// From now on the value at `path` is `base`; a later binding of the same path wins.
     pub fn bind(&self, path: PathId, base: Base<'a>) {
         self.bases.borrow_mut().push((path, base));
     }
@@ -77,25 +89,29 @@ impl<'e, 'a> Emitter<'e, 'a> {
         self.bases.borrow().iter().rev().find(|(bound, _)| *bound == path).map(|(_, base)| *base)
     }
 
+    /// The expression for the value at `path`: a bound local, a parameter, or a field of its
+    /// parent's value.
     pub fn read(&self, path: PathId) -> ExprId {
         if let Some(Base::Local(name)) = self.base(path) {
-            return self.b.name(name);
+            return self.ast.name(name);
         }
         let step = self.layout.path(path);
         let (Some(parent), Some(field)) = (step.parent, step.field) else {
             panic!("path {path:?} is a node's value with nothing bound to it");
         };
         if let Some(Base::Parameters) = self.base(parent) {
-            return self.b.fixed(field);
+            return self.ast.fixed(field);
         }
         let object = self.read(parent);
-        let expr = self.b.field(object, field);
+        let expr = self.ast.field(object, field);
         if let Some(scope) = self.current.get() {
-            self.reads.borrow_mut().push(Read { path, expr, scope, alive: true });
+            self.reads.borrow_mut().push(FieldRead { path, expr, scope, hoisted: false });
         }
         expr
     }
 
+    /// Emits a block that reads the node whose value is `base`. The block starts with a slot
+    /// that `hoist` fills with the locals for field reads repeated inside it.
     pub fn scope(&self, base: PathId, emit: impl FnOnce() -> Block<'a>) -> Block<'a> {
         let slot = self.scopes.borrow().len() as u32;
         let parent = self.current.get();
@@ -107,7 +123,7 @@ impl<'e, 'a> Emitter<'e, 'a> {
         block
     }
 
-    fn within(&self, mut path: PathId, ancestor: PathId) -> bool {
+    fn is_within(&self, mut path: PathId, ancestor: PathId) -> bool {
         loop {
             if path == ancestor {
                 return true;
@@ -128,14 +144,16 @@ impl<'e, 'a> Emitter<'e, 'a> {
         depth
     }
 
-    fn owner(&self, read: &Read) -> u32 {
+    /// The outermost scope a read can move up to: it stops at a scope whose node the read's
+    /// path passes through, since that node's value only exists inside it.
+    fn owner(&self, read: &FieldRead) -> u32 {
         let scopes = self.scopes.borrow();
         let mut owner = read.scope;
         let mut passed = read.scope;
         while let Some(parent) = scopes[passed as usize].parent {
             let inner_base = scopes[passed as usize].base;
-            let blocks = inner_base != read.path && self.within(read.path, inner_base);
-            if blocks || !self.within(read.path, scopes[parent as usize].base) {
+            let blocks = inner_base != read.path && self.is_within(read.path, inner_base);
+            if blocks || !self.is_within(read.path, scopes[parent as usize].base) {
                 break;
             }
             owner = parent;
@@ -144,6 +162,8 @@ impl<'e, 'a> Emitter<'e, 'a> {
         owner
     }
 
+    /// Replaces each field read made twice or more in one scope with a local declared at the
+    /// top of that scope, shallow paths first so deeper ones can use them.
     pub fn hoist(&self, body: &mut Block<'a>) {
         let scope_count = self.scopes.borrow().len();
         let mut filled: Vec<Block<'a>> = vec![Vec::new(); scope_count];
@@ -151,7 +171,7 @@ impl<'e, 'a> Emitter<'e, 'a> {
         for scope in 0..scope_count as u32 {
             let mut paths: Vec<PathId> = Vec::new();
             for (read, owner) in self.reads.borrow().iter().zip(&owners) {
-                if *owner == scope && read.alive && !paths.contains(&read.path) {
+                if *owner == scope && !read.hoisted && !paths.contains(&read.path) {
                     paths.push(read.path);
                 }
             }
@@ -160,7 +180,7 @@ impl<'e, 'a> Emitter<'e, 'a> {
                 let uses: Vec<usize> = (0..owners.len())
                     .filter(|index| {
                         let read = self.reads.borrow()[*index];
-                        owners[*index] == scope && read.alive && read.path == path
+                        owners[*index] == scope && !read.hoisted && read.path == path
                     })
                     .collect();
                 if uses.len() < 2 {
@@ -168,11 +188,11 @@ impl<'e, 'a> Emitter<'e, 'a> {
                 }
                 let name = self.temp('R');
                 let first = self.reads.borrow()[uses[0]].expr;
-                let definition = self.b.push(self.b.get(first));
+                let definition = self.ast.push(self.ast.get(first));
                 for index in uses {
                     let mut reads = self.reads.borrow_mut();
-                    reads[index].alive = false;
-                    self.b.replace(reads[index].expr, Expr::Name(name));
+                    reads[index].hoisted = true;
+                    self.ast.replace(reads[index].expr, Expr::Name(name));
                 }
                 filled[scope as usize].push(local(name, definition));
             }
@@ -193,7 +213,9 @@ fn fill_slots<'a>(block: &mut Block<'a>, filled: &mut [Block<'a>]) {
         }
         match &mut block[index] {
             Stmt::If(branches, otherwise) => {
-                branches.iter_mut().for_each(|(_, body)| fill_slots(body, filled));
+                for (_, body) in branches.iter_mut() {
+                    fill_slots(body, filled);
+                }
                 if let Some(body) = otherwise {
                     fill_slots(body, filled);
                 }
@@ -202,7 +224,19 @@ fn fill_slots<'a>(block: &mut Block<'a>, filled: &mut [Block<'a>]) {
                 fill_slots(body, filled);
             }
             Stmt::Function { body, .. } => fill_slots(body, filled),
-            _ => {}
+            Stmt::Local(..)
+            | Stmt::Locals(..)
+            | Stmt::Declare(..)
+            | Stmt::Assign(..)
+            | Stmt::Compound(..)
+            | Stmt::Call(..)
+            | Stmt::CallLines(..)
+            | Stmt::Return(..)
+            | Stmt::Break
+            | Stmt::TypeAlias { .. }
+            | Stmt::Verbatim(..)
+            | Stmt::Blank
+            | Stmt::Slot(..) => {}
         }
         index += 1;
     }

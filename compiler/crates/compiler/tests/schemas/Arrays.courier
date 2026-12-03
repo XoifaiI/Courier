@@ -1,0 +1,43 @@
+-- Arrays in every count form and element kind, both in an unaligned event (all bounds at
+-- most 64) and in aligned ones (an unbounded or long array).
+struct Pair { Left: u8, Right: u16 }
+struct Labeled { Label: string(..12), Score: u8 }
+struct Mixed { Label: string(..12), Note: string(..8), Score: u4 }
+struct Point { At: vector, Weight: f32 }
+
+event SmallArrays from Server {
+	Fixed: u8[3],
+	Head: u16[2..9],
+	Bools: bool[..40],
+	FewBools: bool[5],
+	ManyBools: bool[12],
+	Packed: u5[..30],
+	Chunked: int(0..2)[..60],
+	ChunkedFixed: int(0..4)[7],
+	Pairs: Pair[..10],
+	Labels: Labeled[..10],
+	Mixed: Mixed[..6],
+	Nested: u8[..4][..4],
+	Floats: f32[..8],
+	Reals: vector[..5],
+	Texts: string(..10)[..8],
+}
+
+event Bulk from Server {
+	Octets: u8[],
+	Shorts: u16[..300],
+	Words: u32[],
+	Floats: f32[],
+	Reals: vector[],
+	Points: Point[],
+	Bools: bool[],
+	FewBools: bool[5],
+	ManyBools: bool[12],
+	Pairs: Pair[],
+	Labels: Labeled[],
+	Chunked: int(0..2)[],
+	Signed: i16[..100],
+	Texts: string(..10)[],
+}
+
+event Coded from Client { Values: u8[], Text: string, Data: buffer, FixedText: string(4), HeadData: buffer(..9) }

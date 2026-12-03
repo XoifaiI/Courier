@@ -1,27 +1,29 @@
 //! Works out where every value of every message goes, bit by bit.
+//!
+//! Each event becomes a node: its fixed-size values are leaves at bit positions in the head,
+//! and its lists, maps, strings, optionals, unions and instances are tails that follow. Small
+//! leaves are then packed into groups (see `packing`).
 
 use super::numbers::{IdCodes, bits_for, float_steps, mask, rotation_steps};
 use super::packing::{Chunk, group_bits, groups};
 use super::types::{
-    Codec, Count, Digit, Direction, EventLayout, Group, GroupId, Layout, Leaf, LeafKind, LeafSlot, Node, NodeId, Path,
-    PathId, Shape, ShapeField, ShapeId, Tail, TailSlot,
+    BytesKind, Codec, Count, Digit, Direction, EventLayout, Group, GroupId, InstanceKind, Layout, Leaf, LeafKind,
+    LeafSlot, Node, NodeId, Path, PathId, Shape, ShapeField, ShapeId, Tail, TailSlot,
 };
 use crate::error::{Error, LayoutError};
 use crate::schema::{Bounds, Field, Schema, Side, Type, TypeId, UnionId};
 
+/// The Exp-Golomb order of a coded count: strings and buffers tend to be longer than lists.
 const BYTES_K: u32 = 3;
 const ARRAY_K: u32 = 2;
-const SPREAD: u32 = 64;
 
+/// An event that holds a list or map that may be longer than this is aligned: its head starts
+/// on a byte, so its lists of whole-byte items can be padded and copied byte by byte.
+const MAX_UNALIGNED_ITEMS: u32 = 64;
+
+/// The layout of every event of the schema.
 pub fn layout<'a>(schema: &'a Schema) -> Result<Layout<'a>, Error> {
-    let mut builder = Builder {
-        schema,
-        layout: Layout::default(),
-        open: Vec::new(),
-        spare: Vec::new(),
-        trail: Vec::new(),
-        aligned: false,
-    };
+    let mut builder = Builder::new(schema);
     for from in Side::BOTH {
         let events: Vec<usize> = (0..schema.events.len()).filter(|index| schema.events[*index].from == from).collect();
         let ids = IdCodes::new(events.len() as u64);
@@ -29,10 +31,11 @@ pub fn layout<'a>(schema: &'a Schema) -> Result<Layout<'a>, Error> {
         for (position, &index) in events.iter().enumerate() {
             let event = &schema.events[index];
             let (code, code_bits) = ids.code(position as u32 + 1);
-            let aligned = event.fields.iter().any(|field| spreads(schema, field.ty));
+            let aligned = event.fields.iter().any(|field| holds_long_list(schema, field.ty));
             builder.trail.push(&event.name);
             builder.aligned = aligned;
             let base = builder.path(None, None);
+            // An aligned event's id goes before the padding, not in its head.
             let offset = if aligned { 0 } else { code_bits };
             let node = builder.node(offset, base, |builder, base| builder.fields(&event.fields, base))?;
             builder.trail.pop();
@@ -52,36 +55,53 @@ pub fn layout<'a>(schema: &'a Schema) -> Result<Layout<'a>, Error> {
     Ok(builder.layout)
 }
 
-fn spreads(schema: &Schema, ty: TypeId) -> bool {
-    let any = |fields: &[Field]| fields.iter().any(|field| spreads(schema, field.ty));
+/// Whether a value of this type may hold a list or map longer than `MAX_UNALIGNED_ITEMS`.
+fn holds_long_list(schema: &Schema, ty: TypeId) -> bool {
+    let any = |fields: &[Field]| fields.iter().any(|field| holds_long_list(schema, field.ty));
     match schema.ty(ty) {
-        Type::Array { bounds, .. } | Type::Map { bounds, .. } if bounds.max.is_none_or(|max| max > SPREAD) => true,
-        Type::Array { element: inner, .. } | Type::Optional(inner) => spreads(schema, *inner),
-        Type::Map { key, value, .. } => spreads(schema, *key) || spreads(schema, *value),
+        Type::Array { bounds, .. } | Type::Map { bounds, .. }
+            if bounds.max.is_none_or(|max| max > MAX_UNALIGNED_ITEMS) =>
+        {
+            true
+        }
+        Type::Array { element: inner, .. } | Type::Optional(inner) => holds_long_list(schema, *inner),
+        Type::Map { key, value, .. } => holds_long_list(schema, *key) || holds_long_list(schema, *value),
         Type::Struct(id) => any(&schema.structure(*id).fields),
         Type::Union(id) => schema.union(*id).variants.iter().any(|variant| any(&variant.fields)),
-        _ => false,
+        Type::Bool
+        | Type::Int { .. }
+        | Type::Float { .. }
+        | Type::Vector { .. }
+        | Type::Real { .. }
+        | Type::RealVector
+        | Type::Rotation { .. }
+        | Type::CFrame { .. }
+        | Type::Enum(_)
+        | Type::Text(_)
+        | Type::Buffer(_)
+        | Type::Instance { .. }
+        | Type::Handle => false,
     }
 }
 
+/// The size of one value of a type, for the editor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Measure {
+    /// Bits in the head.
     pub bits: u32,
+    /// The fewest bits in all, tails included.
     pub min_bits: u32,
+    /// Whether the size depends on the value.
     pub variable: bool,
+    /// For a list or map, the fewest bits of each item or entry.
     pub per_item: Option<u32>,
+    /// For a list or map, whether its items' size depends on their values.
     pub item_varies: bool,
 }
 
+/// Lays out one value of `ty` on its own.
 pub fn measure(schema: &Schema, ty: TypeId) -> Result<Measure, Error> {
-    let mut builder = Builder {
-        schema,
-        layout: Layout::default(),
-        open: Vec::new(),
-        spare: Vec::new(),
-        trail: Vec::new(),
-        aligned: false,
-    };
+    let mut builder = Builder::new(schema);
     let base = builder.path(None, None);
     let node = builder.node(0, base, |builder, base| builder.add(ty, base))?;
     let laid = builder.layout.node(node);
@@ -94,7 +114,9 @@ pub fn measure(schema: &Schema, ty: TypeId) -> Result<Measure, Error> {
             Some(laid_out.node(*key).min_bits + laid_out.node(*value).min_bits),
             varies(laid_out, *key) || varies(laid_out, *value),
         ),
-        _ => (None, false),
+        Some(Tail::Array { chunk: Some(_), .. })
+        | Some(Tail::Optional { .. } | Tail::Bytes { .. } | Tail::Instance { .. } | Tail::Union { .. })
+        | None => (None, false),
     };
     Ok(Measure {
         bits: laid.bits,
@@ -105,14 +127,17 @@ pub fn measure(schema: &Schema, ty: TypeId) -> Result<Measure, Error> {
     })
 }
 
+/// Whether a node's size in bits depends on its values. An instance takes no bits, and a
+/// fixed list varies only if its items do.
 pub fn varies(layout: &Layout, node: NodeId) -> bool {
     layout.tails(node).iter().any(|tail| match tail {
         Tail::Instance { .. } => false,
         Tail::Array { count: Count::Fixed(_), element, padded: false, .. } => varies(layout, *element),
-        _ => true,
+        Tail::Array { .. } | Tail::Optional { .. } | Tail::Map { .. } | Tail::Bytes { .. } | Tail::Union { .. } => true,
     })
 }
 
+/// A node being laid out.
 #[derive(Default)]
 struct Open<'a> {
     leaves: Vec<Leaf>,
@@ -124,13 +149,28 @@ struct Open<'a> {
 struct Builder<'a> {
     schema: &'a Schema<'a>,
     layout: Layout<'a>,
+    /// The nodes being laid out, innermost last.
     open: Vec<Open<'a>>,
+    /// Finished nodes' buffers, to reuse.
     spare: Vec<Open<'a>>,
+    /// The names down to the current field, for error messages.
     trail: Vec<&'a str>,
+    /// The current event is aligned, so its lists may be padded.
     aligned: bool,
 }
 
 impl<'a> Builder<'a> {
+    fn new(schema: &'a Schema<'a>) -> Builder<'a> {
+        Builder {
+            schema,
+            layout: Layout::default(),
+            open: Vec::new(),
+            spare: Vec::new(),
+            trail: Vec::new(),
+            aligned: false,
+        }
+    }
+
     fn path(&mut self, parent: Option<PathId>, field: Option<&'a str>) -> PathId {
         self.layout.paths.push(Path { parent, field });
         PathId(self.layout.paths.len() as u32 - 1)
@@ -149,6 +189,7 @@ impl<'a> Builder<'a> {
         self.open.last_mut().expect("a node is open while its fields are laid out")
     }
 
+    /// Lays out a node whose head starts at bit `offset`: `fill` adds its values.
     fn node(
         &mut self,
         offset: u32,
@@ -172,6 +213,8 @@ impl<'a> Builder<'a> {
         Ok(NodeId(self.layout.nodes.len() as u32 - 1))
     }
 
+    /// Adds a leaf wide enough for `0..=max`. If `max` leaves some of its bits' values
+    /// unused, a reader checks the value against it.
     fn leaf(&mut self, kind: LeafKind, max: u64, path: PathId) -> Result<LeafSlot, Error> {
         let bits = bits_for(max);
         if bits > 32 {
@@ -184,6 +227,8 @@ impl<'a> Builder<'a> {
         Ok(LeafSlot(open.leaves.len() as u32 - 1))
     }
 
+    /// Packs a finished node's small leaves into groups, then places its other leaves and
+    /// its groups' words from bit `offset`. Returns the node's groups.
     fn pack(&mut self, open: &mut Open<'a>, offset: u32) -> std::ops::Range<u32> {
         let start = self.layout.groups.len() as u32;
         let maxes: Vec<u64> =
@@ -237,6 +282,7 @@ impl<'a> Builder<'a> {
         self.shape(Shape::Tail(slot))
     }
 
+    /// Where a list's count goes: nowhere if fixed, a head leaf if bounded, else coded.
     fn count(&mut self, bounds: Bounds, k: u32, path: PathId) -> Result<Count, Error> {
         match bounds.max {
             Some(max) if max == bounds.min => Ok(Count::Fixed(max)),
@@ -246,6 +292,7 @@ impl<'a> Builder<'a> {
                 Ok(Count::Head { leaf, min: bounds.min, max })
             }
             None => {
+                // The shortest code, for a count of 0.
                 self.current().min_bits += k + 1;
                 Ok(Count::Coded { k, max: None })
             }
@@ -285,6 +332,7 @@ impl<'a> Builder<'a> {
         Ok(axes)
     }
 
+    /// A map's key or value, as a node of its own.
     fn entry(&mut self, ty: TypeId, step: &'a str) -> Result<NodeId, Error> {
         self.trail.push(step);
         let base = self.path(None, None);
@@ -297,6 +345,7 @@ impl<'a> Builder<'a> {
         let steps = rotation_steps(degrees);
         let mut parts = [LeafSlot(0); 4];
         for (part, slot) in (0u8..).zip(parts.iter_mut()) {
+            // Part 0 says which of the four quaternion components is left out.
             let largest = if part == 0 { 3 } else { u64::from(steps) };
             *slot = self.leaf(LeafKind::Rotation { part, steps }, largest, path)?;
         }
@@ -320,6 +369,13 @@ impl<'a> Builder<'a> {
         Ok(self.tail(Tail::Union { path, union, tag, variants: range, optional }))
     }
 
+    /// A string or buffer.
+    fn bytes(&mut self, bounds: Bounds, kind: BytesKind, path: PathId) -> Result<ShapeId, Error> {
+        let count = self.count(bounds, BYTES_K, path)?;
+        Ok(self.tail(Tail::Bytes { path, count, kind }))
+    }
+
+    /// Lays out a value of `ty` in the open node and returns its shape.
     fn add(&mut self, ty: TypeId, path: PathId) -> Result<ShapeId, Error> {
         let schema = self.schema;
         let leaf = |builder: &mut Self, codec: Codec, max: u64| -> Result<ShapeId, Error> {
@@ -341,6 +397,7 @@ impl<'a> Builder<'a> {
                 Ok(self.shape(Shape::Vector(axes)))
             }
             Type::Real { wide: false } => leaf(self, Codec::F32, u64::from(u32::MAX)),
+            // The low word, then the high word, whose leaf stands for the whole value.
             Type::Real { wide: true } => {
                 self.leaf(LeafKind::Value(Codec::F64 { high: false }), u64::from(u32::MAX), path)?;
                 let high = self.leaf(LeafKind::Value(Codec::F64 { high: true }), u64::from(u32::MAX), path)?;
@@ -352,6 +409,7 @@ impl<'a> Builder<'a> {
             }
             &Type::Map { key, value, bounds } => {
                 let count = self.count(bounds, ARRAY_K, path)?;
+                // Nothing inside a map is padded.
                 let aligned = std::mem::replace(&mut self.aligned, false);
                 let key = self.entry(key, "[key]");
                 let value = self.entry(value, "[value]");
@@ -376,26 +434,30 @@ impl<'a> Builder<'a> {
                 leaf(self, Codec::Enum { id, optional: false }, count - 1)
             }
             &Type::Union(id) => self.union(id, false, path),
-            &Type::Struct(id) => {
-                let mut shapes = Vec::new();
-                for field in &schema.structure(id).fields {
-                    self.trail.push(&field.name);
-                    let field_path = self.path(Some(path), Some(&field.name));
-                    let shape = self.add(field.ty, field_path)?;
-                    self.trail.pop();
-                    shapes.push(ShapeField { name: &field.name, shape });
-                }
-                let start = self.layout.shape_fields.len() as u32;
-                self.layout.shape_fields.extend(shapes);
-                Ok(self.shape(Shape::Struct(start..self.layout.shape_fields.len() as u32)))
-            }
+            &Type::Struct(id) => self.fields(&schema.structure(id).fields, path),
+            // An optional enum or union keeps nil as tag 0; anything else takes a presence bit.
             &Type::Optional(inner) => match *schema.ty(inner) {
                 Type::Enum(id) => {
                     let count = schema.enumeration(id).values.len() as u64;
                     leaf(self, Codec::Enum { id, optional: true }, count)
                 }
                 Type::Union(id) => self.union(id, true, path),
-                _ => {
+                Type::Bool
+                | Type::Int { .. }
+                | Type::Float { .. }
+                | Type::Vector { .. }
+                | Type::Real { .. }
+                | Type::RealVector
+                | Type::Rotation { .. }
+                | Type::CFrame { .. }
+                | Type::Struct(_)
+                | Type::Optional(_)
+                | Type::Array { .. }
+                | Type::Map { .. }
+                | Type::Text(_)
+                | Type::Buffer(_)
+                | Type::Instance { .. }
+                | Type::Handle => {
                     let present = self.leaf(LeafKind::Presence, 1, path)?;
                     let node = self.node(0, path, |builder, base| builder.add(inner, base))?;
                     Ok(self.tail(Tail::Optional { path, present, node }))
@@ -428,17 +490,15 @@ impl<'a> Builder<'a> {
                     && chunk.is_none()
                     && self.layout.tails(node).is_empty()
                     && element_bits > 0
-                    && (element_bits.is_multiple_of(8)
-                        || (self.layout.is_bare_bool(node) && !matches!(count, Count::Fixed(fixed) if fixed < 8)));
+                    && (element_bits.is_multiple_of(8) || self.layout.packs_bools(count, node));
                 Ok(self.tail(Tail::Array { path, count, element: node, chunk, padded }))
             }
-            Type::Instance { class } => Ok(self.tail(Tail::Instance { path, class: class.as_deref(), handle: false })),
-            Type::Handle => Ok(self.tail(Tail::Instance { path, class: None, handle: true })),
-            &Type::Text(bounds) | &Type::Buffer(bounds) => {
-                let count = self.count(bounds, BYTES_K, path)?;
-                let buffer = matches!(schema.ty(ty), Type::Buffer(_));
-                Ok(self.tail(Tail::Bytes { path, count, buffer }))
+            Type::Instance { class } => {
+                Ok(self.tail(Tail::Instance { path, kind: InstanceKind::Instance { class: class.as_deref() } }))
             }
+            Type::Handle => Ok(self.tail(Tail::Instance { path, kind: InstanceKind::Handle })),
+            &Type::Text(bounds) => self.bytes(bounds, BytesKind::Text, path),
+            &Type::Buffer(bounds) => self.bytes(bounds, BytesKind::Buffer, path),
         }
     }
 }

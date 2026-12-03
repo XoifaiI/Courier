@@ -1,0 +1,111 @@
+//! Finding schemas on disk: the folders that hold them, each folder's schemas in file name order,
+//! and the units a compile target names.
+
+use std::path::{Component, Path, PathBuf};
+
+use crate::command::Target;
+use crate::error::Error;
+
+/// Folders never searched for schemas, besides hidden ones.
+const SKIPPED_FOLDERS: [&str; 3] = ["node_modules", "Packages", "target"];
+
+/// A folder's schemas, compiled together into `output`.
+pub(crate) struct Unit {
+    pub(crate) schemas: Vec<PathBuf>,
+    pub(crate) output: PathBuf,
+}
+
+pub(crate) fn is_schema(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "courier")
+}
+
+/// The file name of `path`, or nothing for a path that has none.
+pub(crate) fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+}
+
+/// The schemas' file names, joined with commas.
+pub(crate) fn file_names(schemas: &[PathBuf]) -> String {
+    let names: Vec<String> = schemas.iter().map(|path| file_name(path)).filter(|name| !name.is_empty()).collect();
+    names.join(", ")
+}
+
+/// The folder `path` is in, or nothing for a path that has none.
+fn folder_of(path: &Path) -> PathBuf {
+    path.parent().map_or_else(PathBuf::new, Path::to_path_buf)
+}
+
+/// `path` without `.` components or `name/..` pairs, or `.` when nothing is left. It works on the
+/// text alone, without asking the file system.
+pub(crate) fn tidy_path(path: &Path) -> PathBuf {
+    let mut tidied = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir if matches!(tidied.components().next_back(), Some(Component::Normal(_))) => {
+                tidied.pop();
+            }
+            other => tidied.push(other),
+        }
+    }
+    if tidied.as_os_str().is_empty() { PathBuf::from(".") } else { tidied }
+}
+
+/// The schemas in `folder`, in file name order. An unreadable folder has none.
+pub(crate) fn schemas_in(folder: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
+    let mut schemas: Vec<PathBuf> =
+        entries.flatten().map(|entry| entry.path()).filter(|path| is_schema(path)).collect();
+    schemas.sort();
+    schemas
+}
+
+/// Adds `folder` and every folder below it that holds a schema to `found`, skipping hidden folders
+/// and `SKIPPED_FOLDERS`.
+fn find_schema_folders(folder: &Path, found: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(folder) else { return };
+    let mut has_schema = false;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if path.is_dir() {
+            if !name.starts_with('.') && !SKIPPED_FOLDERS.contains(&name.as_str()) {
+                find_schema_folders(&path, found);
+            }
+        } else if is_schema(&path) {
+            has_schema = true;
+        }
+    }
+    if has_schema {
+        found.push(folder.to_path_buf());
+    }
+}
+
+/// Every folder under the current one that holds a schema, sorted.
+pub(crate) fn schema_folders() -> Vec<PathBuf> {
+    let mut folders = Vec::new();
+    find_schema_folders(Path::new("."), &mut folders);
+    folders.sort();
+    folders
+}
+
+pub(crate) fn units(target: &Target) -> Result<Vec<Unit>, Error> {
+    match target {
+        Target::EveryFolder => Ok(schema_folders()
+            .into_iter()
+            .map(|folder| Unit { schemas: schemas_in(&folder), output: tidy_path(&folder) })
+            .collect()),
+        Target::Path { input, output } => {
+            let (schemas, folder) = if input.is_dir() {
+                (schemas_in(input), input.clone())
+            } else {
+                (vec![input.clone()], folder_of(input))
+            };
+            if schemas.is_empty() {
+                return Err(Error::NoSchemas(input.clone()));
+            }
+            let output = output.clone().unwrap_or_else(|| tidy_path(&folder));
+            Ok(vec![Unit { schemas, output }])
+        }
+    }
+}

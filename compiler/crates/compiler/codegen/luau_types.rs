@@ -2,9 +2,19 @@
 
 use super::module::Mode;
 use crate::luau::{Name, Parameter};
-use crate::schema::{Enum, Event, Field, Role, Schema, Side, Type, TypeId};
+use crate::schema::{Enum, Event, Field, Role, Schema, Side, Type, TypeId, Union};
 
-pub fn luau_type(schema: &Schema, ty: TypeId, sending: bool) -> String {
+/// Whose view of a value a Luau type describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Perspective {
+    /// What a sender passes.
+    Sender,
+    /// What a receiver gets: nil for an instance that did not arrive.
+    Receiver,
+}
+
+/// The Luau type of a schema type, as `perspective` sees it.
+pub fn luau_type(schema: &Schema, ty: TypeId, perspective: Perspective) -> String {
     match schema.ty(ty) {
         Type::Bool => "boolean".to_string(),
         Type::Int { .. } | Type::Float { .. } | Type::Real { .. } => "number".to_string(),
@@ -14,30 +24,39 @@ pub fn luau_type(schema: &Schema, ty: TypeId, sending: bool) -> String {
         Type::Struct(id) => schema.structure(*id).name.to_string(),
         Type::Union(id) => schema.union(*id).name.to_string(),
         Type::Optional(inner) => {
-            let inner = luau_type(schema, *inner, sending);
+            let inner = luau_type(schema, *inner, perspective);
             if inner.ends_with('?') { inner } else { format!("{inner}?") }
         }
-        Type::Array { element, .. } => match schema.ty(*element) {
-            Type::Instance { class } => format!("{{ {} }}", class.as_deref().unwrap_or("Instance")),
-            _ => format!("{{ {} }}", luau_type(schema, *element, sending)),
-        },
+        // A list or map skips instances that did not arrive, so its instances are never nil.
+        Type::Array { element, .. } => {
+            if let Type::Instance { class } = schema.ty(*element) {
+                format!("{{ {} }}", class.as_deref().unwrap_or("Instance"))
+            } else {
+                format!("{{ {} }}", luau_type(schema, *element, perspective))
+            }
+        }
         Type::Map { key, value, .. } => {
-            let value = match schema.ty(*value) {
-                Type::Instance { class } => class.as_deref().unwrap_or("Instance").to_string(),
-                _ => luau_type(schema, *value, sending),
+            let value = if let Type::Instance { class } = schema.ty(*value) {
+                class.as_deref().unwrap_or("Instance").to_string()
+            } else {
+                luau_type(schema, *value, perspective)
             };
-            format!("{{ [{}]: {value} }}", luau_type(schema, *key, sending))
+            format!("{{ [{}]: {value} }}", luau_type(schema, *key, perspective))
         }
         Type::Text(_) => "string".to_string(),
         Type::Buffer(_) => "buffer".to_string(),
         Type::Instance { class } => {
             let class = class.as_deref().unwrap_or("Instance");
-            if sending { class.to_string() } else { format!("{class}?") }
+            match perspective {
+                Perspective::Sender => class.to_string(),
+                Perspective::Receiver => format!("{class}?"),
+            }
         }
         Type::Handle => "InstanceHandle".to_string(),
     }
 }
 
+/// A name with its Luau type: a parameter or a field.
 #[derive(Debug, Clone)]
 pub struct Typed<'a> {
     pub name: &'a str,
@@ -54,8 +73,8 @@ impl<'a> Typed<'a> {
     }
 }
 
-pub fn fields_typed<'a>(schema: &Schema, fields: &'a [Field], sending: bool) -> Vec<Typed<'a>> {
-    fields.iter().map(|field| Typed::new(&field.name, luau_type(schema, field.ty, sending))).collect()
+pub fn fields_typed<'a>(schema: &Schema, fields: &'a [Field], perspective: Perspective) -> Vec<Typed<'a>> {
+    fields.iter().map(|field| Typed::new(&field.name, luau_type(schema, field.ty, perspective))).collect()
 }
 
 pub fn parameters<'a>(typed: &[Typed<'a>]) -> Vec<Parameter<'a>> {
@@ -67,29 +86,39 @@ pub fn function_type(arguments: &[Typed], returns: &str) -> String {
     format!("({}) -> {returns}", arguments.join(", "))
 }
 
-pub fn returns(schema: &Schema, fields: &[Field], sending: bool) -> String {
-    let types: Vec<String> = fields.iter().map(|field| luau_type(schema, field.ty, sending)).collect();
+pub fn returns(schema: &Schema, fields: &[Field], perspective: Perspective) -> String {
+    let types: Vec<String> = fields.iter().map(|field| luau_type(schema, field.ty, perspective)).collect();
     format!("({})", types.join(", "))
 }
 
+/// The Luau type of the player who sent a message.
+pub fn sender_type(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Codec => "any",
+        Mode::Api => "Player",
+    }
+}
+
+/// The type of an event's handler; None for a reply, which has none.
 pub fn handler_type(schema: &Schema, event: &Event, mode: Mode) -> Option<String> {
     let mut arguments = Vec::new();
     if event.from == Side::Client {
-        arguments.push(Typed::new("Sender", if mode == Mode::Api { "Player" } else { "any" }));
+        arguments.push(Typed::new("Sender", sender_type(mode)));
     }
     match (mode, event.role) {
         (Mode::Codec, _) | (Mode::Api, Role::Message) => {
-            arguments.extend(fields_typed(schema, &event.fields, false));
+            arguments.extend(fields_typed(schema, &event.fields, Perspective::Receiver));
             Some(function_type(&arguments, "()"))
         }
         (Mode::Api, Role::Request(function)) => {
-            arguments.extend(fields_typed(schema, &event.fields[1..], false));
-            Some(function_type(&arguments, &returns(schema, &schema.function(function).results, true)))
+            arguments.extend(fields_typed(schema, &event.fields[1..], Perspective::Receiver));
+            Some(function_type(&arguments, &returns(schema, &schema.function(function).results, Perspective::Sender)))
         }
         (Mode::Api, Role::Reply(_)) => None,
     }
 }
 
+/// The fields a caller passes: a request's first field is its call id.
 pub fn arguments<'e, 's>(event: &'e Event<'s>) -> &'e [Field<'s>] {
     match event.role {
         Role::Request(_) => &event.fields[1..],
@@ -97,10 +126,11 @@ pub fn arguments<'e, 's>(event: &'e Event<'s>) -> &'e [Field<'s>] {
     }
 }
 
+/// The type of a middleware's view of one call of an event.
 pub fn call_type(schema: &Schema, event: &Event) -> String {
     let fields: Vec<String> = arguments(event)
         .iter()
-        .map(|field| format!("{}: {}", field.name, luau_type(schema, field.ty, false)))
+        .map(|field| format!("{}: {}", field.name, luau_type(schema, field.ty, Perspective::Receiver)))
         .collect();
     let args = if fields.is_empty() { "{}".to_string() } else { format!("{{ {} }}", fields.join(", ")) };
     let player = if event.from == Side::Client { "Player" } else { "nil" };
@@ -110,6 +140,7 @@ pub fn call_type(schema: &Schema, event: &Event) -> String {
     )
 }
 
+/// `WeaponKind` as `WEAPON_KIND`, for the names of generated tables.
 pub fn screaming(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 4);
     for (position, character) in text.chars().enumerate() {
@@ -121,8 +152,14 @@ pub fn screaming(text: &str) -> String {
     out
 }
 
+/// The table of an enum: its names in order, and each name's index from 0.
 pub fn enum_table(declared: &Enum) -> String {
     format!("{}_ENUM", screaming(&declared.name))
+}
+
+/// The table from a large union's variant names to their indexes.
+pub fn union_index_table(declared: &Union) -> String {
+    format!("{}_INDEX", screaming(&declared.name))
 }
 
 #[cfg(test)]

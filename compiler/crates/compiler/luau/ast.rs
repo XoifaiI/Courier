@@ -1,4 +1,5 @@
-//! The Luau AST the generator builds.
+//! The Luau syntax tree the generator builds. Expressions live in one arena and are named
+//! by `ExprId`; statements own their blocks.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -7,8 +8,11 @@ use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Name<'a> {
+    /// Written as it is: `Cursor`, `buffer.readu32`.
     Fixed(&'a str),
+    /// A generated name kept in the arena, such as `WriteHit`.
     Symbol(u32),
+    /// A function's numbered temporary, such as `V3`.
     Temp(char, u32),
 }
 
@@ -59,6 +63,8 @@ impl BinOp {
         }
     }
 
+    /// Whether `a op (b op c)` equals `(a op b) op c`, so the right side needs no
+    /// parentheses at the same precedence.
     pub fn associative(self) -> bool {
         matches!(self, BinOp::Add | BinOp::Mul | BinOp::Or | BinOp::And)
     }
@@ -81,9 +87,17 @@ pub enum Expr<'a> {
     Not(ExprId),
     Length(ExprId),
     If(ExprId, ExprId, ExprId),
-    Table(Range<u32>, bool),
+    Table(Range<u32>, TableStyle),
     Cast(ExprId, TypeText<'a>),
+    /// An index into the arena's functions.
     Function(u32),
+}
+
+/// How a table constructor is printed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableStyle {
+    OneLine,
+    EntryPerLine,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -126,11 +140,14 @@ pub enum TypeBody<'a> {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stmt<'a> {
     Local(Name<'a>, Option<TypeText<'a>>, Option<ExprId>),
+    /// `local a, b: T = f()`: several results of one value.
     Locals(Vec<Name<'a>>, Option<TypeText<'a>>, ExprId),
+    /// `local a: A, b: B`, with no values.
     Declare(Vec<(Name<'a>, TypeText<'a>)>),
     Assign(Vec<ExprId>, Vec<ExprId>),
     Compound(ExprId, BinOp, ExprId),
     Call(ExprId),
+    /// A call with each argument on its own line.
     CallLines(ExprId),
     If(Vec<(ExprId, Block<'a>)>, Option<Block<'a>>),
     While(ExprId, Block<'a>),
@@ -139,13 +156,27 @@ pub enum Stmt<'a> {
     Do(Block<'a>),
     Return(Vec<ExprId>),
     Break,
-    Function { name: Name<'a>, parameters: Vec<Parameter<'a>>, returns: TypeText<'a>, body: Block<'a> },
-    TypeAlias { name: Cow<'a, str>, generics: &'static str, body: TypeBody<'a> },
+    Function {
+        name: Name<'a>,
+        parameters: Vec<Parameter<'a>>,
+        returns: TypeText<'a>,
+        body: Block<'a>,
+    },
+    TypeAlias {
+        name: Cow<'a, str>,
+        generics: &'static str,
+        body: TypeBody<'a>,
+    },
+    /// Luau source printed as it is.
     Verbatim(Cow<'a, str>),
     Blank,
+    /// Where `Emitter::hoist` puts a scope's hoisted locals; prints nothing.
     Slot(u32),
 }
 
+/// Builds the tree. It takes `&self`, so nested builds such as
+/// `ast.add(ast.number(1), ast.fixed("X"))` borrow it once each; `finish` gives the arena to
+/// the printer.
 #[derive(Debug, Default)]
 pub struct Ast<'a> {
     exprs: RefCell<Vec<Expr<'a>>>,
@@ -156,6 +187,7 @@ pub struct Ast<'a> {
     symbol_ids: RefCell<HashMap<String, u32>>,
 }
 
+/// The finished expressions, lists, table entries, functions and symbols.
 #[derive(Debug, Default)]
 pub struct Arena<'a> {
     pub exprs: Vec<Expr<'a>>,
@@ -190,6 +222,7 @@ impl<'a> Ast<'a> {
         }
     }
 
+    /// The name `text`, kept once however often it is asked for.
     pub fn symbol(&self, text: String) -> Name<'a> {
         if let Some(id) = self.symbol_ids.borrow().get(&text) {
             return Name::Symbol(*id);
@@ -205,6 +238,31 @@ impl<'a> Ast<'a> {
         self.exprs.borrow()[id.0 as usize].clone()
     }
 
+    /// The arguments of a call, as `Expr::Call` and `Expr::Method` hold them.
+    pub fn arguments(&self, range: &Range<u32>) -> Vec<ExprId> {
+        self.lists.borrow()[range.start as usize..range.end as usize].to_vec()
+    }
+
+    /// The entries of a table, as `Expr::Table` holds them.
+    pub fn table_entries(&self, range: &Range<u32>) -> Vec<Entry<'a>> {
+        self.entries.borrow()[range.start as usize..range.end as usize].to_vec()
+    }
+
+    /// The function `Expr::Function` names.
+    pub fn function_at(&self, index: u32) -> Function<'a> {
+        self.functions.borrow()[index as usize].clone()
+    }
+
+    /// A name as it is printed, for messages.
+    pub fn name_text(&self, name: Name<'a>) -> String {
+        match name {
+            Name::Fixed(text) => text.to_string(),
+            Name::Symbol(id) => self.symbols.borrow()[id as usize].clone(),
+            Name::Temp(letter, number) => format!("{letter}{number}"),
+        }
+    }
+
+    /// Makes every use of `id` print as `expr`.
     pub fn replace(&self, id: ExprId, expr: Expr<'a>) {
         self.exprs.borrow_mut()[id.0 as usize] = expr;
     }
@@ -243,6 +301,7 @@ impl<'a> Ast<'a> {
         self.push(Expr::Call(callee, arguments))
     }
 
+    /// A call of a global or builtin by name.
     pub fn invoke(&self, global: &'a str, arguments: impl IntoIterator<Item = ExprId>) -> ExprId {
         let callee = self.fixed(global);
         self.call(callee, arguments)
@@ -333,13 +392,13 @@ impl<'a> Ast<'a> {
         self.push(Expr::Cast(inner, ty.into()))
     }
 
-    pub fn table(&self, entries: impl IntoIterator<Item = Entry<'a>>, multiline: bool) -> ExprId {
+    pub fn table(&self, entries: impl IntoIterator<Item = Entry<'a>>, style: TableStyle) -> ExprId {
         let mut table = self.entries.borrow_mut();
         let start = table.len() as u32;
         table.extend(entries);
         let range = start..table.len() as u32;
         drop(table);
-        self.push(Expr::Table(range, multiline))
+        self.push(Expr::Table(range, style))
     }
 
     pub fn function(
@@ -355,6 +414,7 @@ impl<'a> Ast<'a> {
         self.push(Expr::Function(index))
     }
 
+    /// `base - offset`, written `base + x` for a negative offset and `base` for zero.
     pub fn minus(&self, base: ExprId, offset: f64) -> ExprId {
         if offset == 0.0 {
             base
@@ -367,6 +427,7 @@ impl<'a> Ast<'a> {
         }
     }
 
+    /// The terms added left to right; 0 for none.
     pub fn sum(&self, terms: impl IntoIterator<Item = ExprId>) -> ExprId {
         terms.into_iter().reduce(|total, term| self.add(total, term)).unwrap_or_else(|| self.number(0))
     }
@@ -380,14 +441,17 @@ pub fn assign<'a>(target: ExprId, value: ExprId) -> Stmt<'a> {
     Stmt::Assign(vec![target], vec![value])
 }
 
+/// `if condition then body end`.
 pub fn when<'a>(condition: ExprId, body: Block<'a>) -> Stmt<'a> {
     Stmt::If(vec![(condition, body)], None)
 }
 
+/// `target += by`.
 pub fn increase<'a>(target: ExprId, by: ExprId) -> Stmt<'a> {
     Stmt::Compound(target, BinOp::Add, by)
 }
 
+/// `target -= by`.
 pub fn decrease<'a>(target: ExprId, by: ExprId) -> Stmt<'a> {
     Stmt::Compound(target, BinOp::Sub, by)
 }

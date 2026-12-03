@@ -1,13 +1,18 @@
 //! Bit widths, quantization steps and event id codes.
 
+/// The bits that hold every number in `0..=max`; at least one.
 pub fn bits_for(max: u64) -> u32 {
     (64 - max.leading_zeros()).max(1)
 }
 
+/// How many `step`s span `min..max`, rounded up. A range of whole steps gains none from
+/// rounding error.
 pub fn float_steps(min: f64, max: f64, step: f64) -> u64 {
     ((max - min) / step - 1e-9).ceil() as u64
 }
 
+/// How many steps each of a rotation's three sent quaternion components is split into, for
+/// an error of at most `degrees`: `2^bits - 2`, for 4 to 16 bits.
 pub fn rotation_steps(degrees: f64) -> u32 {
     let radians = degrees.to_radians();
     let needed = (3.0 * std::f64::consts::SQRT_2 / radians).ceil() as u64 + 1;
@@ -15,6 +20,8 @@ pub fn rotation_steps(degrees: f64) -> u32 {
     (1 << bits) - 2
 }
 
+/// Event ids as a truncated binary code. There are `events + 1` symbols, 0 ending a frame:
+/// the first `short` take `bits - 1` bits and the rest `bits`, so no code space is wasted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IdCodes {
     pub bits: u32,
@@ -31,10 +38,12 @@ impl IdCodes {
         IdCodes { bits, short: ((1u64 << bits) - symbols) as u32 }
     }
 
+    /// The bits a reader takes first: a short code, or all but the top bit of a long one.
     pub fn first_bits(self) -> u32 {
         if self.short > 0 { self.bits - 1 } else { self.bits }
     }
 
+    /// A symbol's code and its width. The low bits of a long code are never a short code.
     pub fn code(self, symbol: u32) -> (u32, u32) {
         if self.short == 0 {
             return (symbol, self.bits);
@@ -47,6 +56,7 @@ impl IdCodes {
     }
 }
 
+/// The low `bits` bits set, at most 32 of them.
 pub fn mask(bits: u32) -> u64 {
     if bits >= 32 { u64::from(u32::MAX) } else { (1 << bits) - 1 }
 }

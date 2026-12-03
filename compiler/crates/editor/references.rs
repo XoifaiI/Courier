@@ -1,0 +1,234 @@
+//! Where names are declared and used, across the files of a unit: go to definition, find
+//! references and rename. A field name stands for itself alone; any other name is followed to
+//! its declaration and every type that uses it.
+
+use courier_compiler::Error;
+use courier_compiler::Span;
+use courier_compiler::schema::{parse_unit, tokenize, tokenize_file};
+use lsp_types::{
+    AnnotatedTextEdit, DocumentChanges, GotoDefinitionResponse, Location, OneOf,
+    OptionalVersionedTextDocumentIdentifier, Position, TextDocumentEdit, TextEdit, Uri, WorkspaceEdit,
+};
+
+use crate::declarations::{declarations, declared_kind, enclosing_field, is_field_name};
+use crate::source::{lsp_range, name_at, span_at, token_at, tokenize_unit};
+
+const NOT_RENAMEABLE: &str = "only a field or an enum, struct, union, event or function of this folder can be renamed";
+
+/// Go to definition in a lone file.
+pub fn definition(text: &str, uri: &Uri, position: Position) -> Option<GotoDefinitionResponse> {
+    definition_unit(&[("", text)], std::slice::from_ref(uri), 0, position)
+}
+
+/// Where the name at `position` is declared, in whichever file of the unit declares it. `uris`
+/// holds each file's URI, in the order of `files`.
+pub fn definition_unit(
+    files: &[(&str, &str)],
+    uris: &[Uri],
+    current: usize,
+    position: Position,
+) -> Option<GotoDefinitionResponse> {
+    let text = files.get(current)?.1;
+    let tokens = tokenize(text).ok()?;
+    let index = token_at(&tokens, span_at(text, position))?;
+    let name = tokens[index].0.word()?;
+    let (file, span) = tokenize_unit(files).iter().enumerate().find_map(|(file, tokens)| {
+        let declaration = declarations(tokens).into_iter().find(|declaration| declaration.name == name)?;
+        Some((file, declaration.span))
+    })?;
+    let location = Location { uri: uris.get(file)?.clone(), range: lsp_range(files[file].1, span, name.len() as u32) };
+    Some(GotoDefinitionResponse::Scalar(location))
+}
+
+/// Where a name appears: the index of its file in the unit, and its span there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Occurrence {
+    file: usize,
+    span: Span,
+}
+
+/// A name and every place a rename of it changes.
+struct RenameTargets<'s> {
+    name: &'s str,
+    occurrences: Vec<Occurrence>,
+}
+
+/// Every place in the unit that declares `name` or uses it as a type, leaving out field names.
+fn type_occurrences(files: &[(&str, &str)], name: &str) -> Vec<Occurrence> {
+    let mut occurrences = Vec::new();
+    for (file, tokens) in tokenize_unit(files).iter().enumerate() {
+        for (index, (token, span)) in tokens.iter().enumerate() {
+            if token.word() != Some(name) {
+                continue;
+            }
+            let is_declaration = declared_kind(tokens, index).is_some();
+            let is_type = !is_field_name(tokens, index) && enclosing_field(tokens, index).is_some();
+            if is_declaration || is_type {
+                occurrences.push(Occurrence { file, span: *span });
+            }
+        }
+    }
+    occurrences
+}
+
+/// The name at `position` and the places that change with it. A field name is only the place it
+/// is. Any other name must be at a declaration or a type a field uses, and then every such place
+/// in the unit is given.
+fn rename_targets<'s>(files: &[(&str, &'s str)], current: usize, position: Position) -> Option<RenameTargets<'s>> {
+    let (_, text) = files.get(current)?;
+    let tokens = tokenize_file(text, current as u32).ok()?;
+    let index = name_at(text, &tokens, position)?;
+    let (token, span) = tokens[index];
+    let name = token.word()?;
+    let here = Occurrence { file: current, span };
+    if is_field_name(&tokens, index) {
+        return Some(RenameTargets { name, occurrences: vec![here] });
+    }
+    let occurrences = type_occurrences(files, name);
+    occurrences.contains(&here).then_some(RenameTargets { name, occurrences })
+}
+
+/// Every place the name at `position` appears, as a rename would change it. `uris` holds each
+/// file's URI, in the order of `files`.
+pub fn references_unit(files: &[(&str, &str)], uris: &[Uri], current: usize, position: Position) -> Vec<Location> {
+    let Some(targets) = rename_targets(files, current, position) else { return Vec::new() };
+    let length = targets.name.len() as u32;
+    targets
+        .occurrences
+        .into_iter()
+        .filter_map(|occurrence| {
+            let uri = uris.get(occurrence.file)?.clone();
+            Some(Location { uri, range: lsp_range(files[occurrence.file].1, occurrence.span, length) })
+        })
+        .collect()
+}
+
+/// Whether `name` can be given to a field or declaration: a letter, then letters, digits and `_`,
+/// all ASCII.
+fn is_valid_name(name: &str) -> bool {
+    name.bytes().next().is_some_and(|byte| byte.is_ascii_alphabetic())
+        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+/// What renaming the name at `position` to `new_name` changes: every place `references_unit`
+/// gives. `uris` holds each file's URI, in the order of `files`.
+///
+/// # Errors
+///
+/// A message for the user when the name is not one that can be renamed, `new_name` is not a
+/// valid name, or the unit parses now but would not after the rename.
+pub fn rename_unit(
+    files: &[(&str, &str)],
+    uris: &[Uri],
+    current: usize,
+    position: Position,
+    new_name: &str,
+) -> Result<WorkspaceEdit, String> {
+    let targets = rename_targets(files, current, position).ok_or(NOT_RENAMEABLE)?;
+    // A field name comes back from `rename_targets` as its one place, in this file.
+    let is_one_place_here = targets.occurrences.len() == 1 && targets.occurrences[0].file == current;
+    let is_declared = tokenize_unit(files)
+        .iter()
+        .any(|tokens| declarations(tokens).iter().any(|declaration| declaration.name == targets.name));
+    if !is_declared && !is_one_place_here {
+        return Err(NOT_RENAMEABLE.to_string());
+    }
+    if !is_valid_name(new_name) {
+        return Err(format!("\"{new_name}\" is not a name; use letters, digits and _, starting with a letter"));
+    }
+    check_rename_parses(files, &targets, new_name)?;
+    Ok(rename_edit(files, uris, &targets, new_name))
+}
+
+/// Refuses a rename that would stop a unit that parses now from parsing.
+fn check_rename_parses(files: &[(&str, &str)], targets: &RenameTargets, new_name: &str) -> Result<(), String> {
+    if parse_unit(files).is_err() {
+        return Ok(());
+    }
+    let renamed: Vec<(&str, String)> = files
+        .iter()
+        .enumerate()
+        .map(|(file, (file_name, text))| {
+            let spans: Vec<Span> = targets
+                .occurrences
+                .iter()
+                .filter(|occurrence| occurrence.file == file)
+                .map(|occurrence| occurrence.span)
+                .collect();
+            (*file_name, replace_spans(text, &spans, targets.name.len(), new_name))
+        })
+        .collect();
+    let renamed_files: Vec<(&str, &str)> =
+        renamed.iter().map(|(file_name, text)| (*file_name, text.as_str())).collect();
+    let Err(error) = parse_unit(&renamed_files) else { return Ok(()) };
+    let problem = match error {
+        Error::Schema(_, problem) => problem.to_string(),
+        other @ (Error::Layout { .. } | Error::TooManyLocals { .. } | Error::FunctionTooLarge { .. }) => {
+            other.to_string()
+        }
+    };
+    Err(format!("renaming \"{}\" to \"{new_name}\" would break the schema: {problem}", targets.name))
+}
+
+/// `text` with the `old_len` bytes at each span replaced by `new_text`.
+fn replace_spans(text: &str, spans: &[Span], old_len: usize, new_text: &str) -> String {
+    let line_starts: Vec<usize> =
+        std::iter::once(0).chain(text.match_indices('\n').map(|(index, _)| index + 1)).collect();
+    let mut offsets: Vec<usize> = spans
+        .iter()
+        .filter_map(|span| line_starts.get(span.line as usize - 1).map(|start| start + span.column as usize - 1))
+        .collect();
+    offsets.sort_unstable();
+    let mut replaced = text.to_string();
+    // From the end, so each replacement leaves the offsets before it where they were.
+    for offset in offsets.into_iter().rev() {
+        replaced.replace_range(offset..offset + old_len, new_text);
+    }
+    replaced
+}
+
+fn rename_edit(files: &[(&str, &str)], uris: &[Uri], targets: &RenameTargets, new_name: &str) -> WorkspaceEdit {
+    let length = targets.name.len() as u32;
+    let mut documents: Vec<TextDocumentEdit> = Vec::new();
+    for (file, uri) in uris.iter().enumerate().take(files.len()) {
+        let edits: Vec<OneOf<TextEdit, AnnotatedTextEdit>> = targets
+            .occurrences
+            .iter()
+            .filter(|occurrence| occurrence.file == file)
+            .map(|occurrence| {
+                let range = lsp_range(files[file].1, occurrence.span, length);
+                OneOf::Left(TextEdit { range, new_text: new_name.to_string() })
+            })
+            .collect();
+        if !edits.is_empty() {
+            let text_document = OptionalVersionedTextDocumentIdentifier { uri: uri.clone(), version: None };
+            documents.push(TextDocumentEdit { text_document, edits });
+        }
+    }
+    WorkspaceEdit { document_changes: Some(DocumentChanges::Edits(documents)), ..WorkspaceEdit::default() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renaming_a_type_follows_it_across_files() {
+        let files = [
+            ("A.courier", "event Hit from Server { W: Weapon, L: Weapon[..2] }"),
+            ("B.courier", "enum Weapon { Sword, Bow }\nunion U { Weapon, Other { Weapon: u8 } }"),
+        ];
+        let uris: Vec<Uri> = ["file:///a.courier", "file:///b.courier"].map(|uri| uri.parse().expect("a uri")).to_vec();
+        assert_eq!(references_unit(&files, &uris, 1, Position::new(0, 6)).len(), 3);
+        let counts = |edit: WorkspaceEdit| match edit.document_changes {
+            Some(DocumentChanges::Edits(documents)) => documents.iter().map(|document| document.edits.len()).collect(),
+            _ => Vec::new(),
+        };
+        let rename = |position: Position, new_name: &str| rename_unit(&files, &uris, 0, position, new_name);
+        assert_eq!(counts(rename(Position::new(0, 28), "Arm").expect("a valid rename")), [2, 1]);
+        assert!(rename(Position::new(0, 28), "Hit").is_err());
+        assert!(rename(Position::new(0, 28), "1x").is_err());
+        assert_eq!(counts(rename(Position::new(0, 24), "Main").expect("a field rename")), [1]);
+        assert!(rename_unit(&files, &uris, 1, Position::new(0, 16), "X").is_err());
+    }
+}

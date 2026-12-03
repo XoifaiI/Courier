@@ -1,0 +1,5 @@
+-- Functions become a request and a reply; unreliable events use the other stream.
+function Buy from Client { Item: u16, Amount: u8 } -> { Granted: bool, Balance: u32 }
+function Ping from Server {} -> {}
+event Note from Server unreliable { Text: string(..30) }
+event Move from Client unreliable { To: vector(-1000..1000, 0.1) }

@@ -1,0 +1,14 @@
+-- Instances and handles in every position they can take.
+struct Holder { Part: Instance(BasePart), Label: string(..10) }
+
+event Instances from Server {
+	Any: Instance,
+	Part: Instance(BasePart),
+	Handle: Handle,
+	Maybe: Instance?,
+	List: Instance[..5],
+	Holders: Holder[..3],
+	Named: map(string(..10), Instance, ..4),
+}
+
+event Pointed from Client { Target: Instance, Handles: Handle[..3] }

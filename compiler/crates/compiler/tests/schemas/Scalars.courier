@@ -1,0 +1,30 @@
+-- Every scalar type, in a head that is not byte aligned.
+enum Small { A, B, C }
+enum Large { V1, V2, V3, V4, V5, V6, V7, V8, V9, V10 }
+
+event Scalars from Server {
+	Flag: bool,
+	Octet: u8,
+	Short: u16,
+	Word: u32,
+	Signed: i8,
+	WideSigned: i32,
+	Odd: u7,
+	Range: int(-50..1050),
+	Tiny: int(0..2),
+	Quantized: float(-10..10, 0.01),
+	Single: f32,
+	Double: f64,
+	Position: vector(-100..100, 0.05),
+	Real: vector,
+	Turn: rotation(1),
+	Pose: cframe(-500..500, 0.01, 0.5),
+	Few: Small,
+	Many: Large,
+	MaybeFew: Small?,
+	MaybeMany: Large?,
+	MaybeOctet: u8?,
+}
+
+event Empty from Server {}
+event Answer from Client { Flag: bool, Value: u16 }

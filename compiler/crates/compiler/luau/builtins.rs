@@ -1,4 +1,4 @@
-//! The Luau globals generated code calls, and which ones native code inlines.
+//! The Luau globals generated code calls.
 
 pub const BAND: &str = "bit32.band";
 pub const BOR: &str = "bit32.bor";
@@ -43,8 +43,3 @@ pub const REQUIRE: &str = "require";
 pub const VECTOR3_NEW: &str = "Vector3.new";
 pub const VECTOR3_ZERO: &str = "Vector3.zero";
 pub const CFRAME_NEW: &str = "CFrame.new";
-
-pub const FAST: [&str; 23] = [
-    BAND, BOR, BTEST, COUNTLZ, COUNTRZ, EXTRACT, LSHIFT, RSHIFT, READU8, READU16, READU32, WRITEU8, WRITEU16, WRITEU32,
-    READF32, WRITEF32, READVEC, WRITEVEC, ABS, FLOOR, MAX, MIN, ROUND,
-];

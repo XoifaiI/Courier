@@ -1,52 +1,94 @@
 //! The layout's data: each message as nodes of leaves and tails, flattened into shared lists.
+//!
+//! A node is one message, list item, map key or value, optional value or union variant. Its
+//! leaves are numbers at fixed bit positions in its head; its tails are values whose size is
+//! known only once sent, and follow the head in order. A shape says how a node's leaves and
+//! tails make up the Luau value, and a path names where each one is found in it.
 
 use std::ops::Range;
 
 use super::numbers::IdCodes;
 use super::packing::Chunk;
+use crate::ids::id;
 use crate::schema::{EnumId, Role, Side, UnionId};
 
-macro_rules! id {
-    ($($id:ident),*) => {$(
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-        pub struct $id(pub u32);
-
-        impl $id {
-            pub fn index(self) -> usize {
-                self.0 as usize
-            }
-        }
-    )*};
+id! {
+    /// A node in `Layout::nodes`.
+    NodeId,
+    /// A path in `Layout::paths`.
+    PathId,
+    /// A shape in `Layout::shapes`.
+    ShapeId,
+    /// A group in `Layout::groups`.
+    GroupId,
 }
 
-id!(NodeId, PathId, ShapeId, GroupId);
-
+/// A leaf's index within its node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LeafSlot(pub u32);
 
+/// A tail's index within its node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TailSlot(pub u32);
 
+/// How a value becomes the whole number a leaf stores.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Codec {
     Bool,
-    Int { min: i64, span: u64, wraps: bool },
-    Float { min: f64, step: f64, steps: u64 },
+    /// Stored as `value - min`, at most `span`. A sized int such as `u8` wraps when out of
+    /// range; a ranged one is clamped.
+    Int {
+        min: i64,
+        span: u64,
+        wraps: bool,
+    },
+    /// Stored as the number of `step`s above `min`, at most `steps`.
+    Float {
+        min: f64,
+        step: f64,
+        steps: u64,
+    },
     F32,
-    F64 { high: bool },
-    Enum { id: EnumId, optional: bool },
+    /// One of a double's two words: the low word, or the high one.
+    F64 {
+        high: bool,
+    },
+    /// Stored as the value's index; an optional enum keeps 0 for nil.
+    Enum {
+        id: EnumId,
+        optional: bool,
+    },
 }
 
+/// What a leaf stores.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LeafKind {
     Value(Codec),
+    /// Whether an optional value is there.
     Presence,
-    Count { min: u32 },
-    Tag { union: UnionId, optional: bool },
-    Rotation { part: u8, steps: u32 },
-    Group { group: GroupId, part: u8 },
+    /// A list's count, less `min`.
+    Count {
+        min: u32,
+    },
+    /// Which variant a union value is; an optional union keeps 0 for nil.
+    Tag {
+        union: UnionId,
+        optional: bool,
+    },
+    /// Part 0 is which quaternion component is left out; parts 1 to 3 are the other three,
+    /// each in `0..=steps`.
+    Rotation {
+        part: u8,
+        steps: u32,
+    },
+    /// A group's low word (part 0) or the bits above it (part 1).
+    Group {
+        group: GroupId,
+        part: u8,
+    },
 }
 
+/// Where a packed leaf sits in its group's number: its value times `place`, below `base`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Digit {
     pub group: GroupId,
@@ -54,50 +96,128 @@ pub struct Digit {
     pub base: u64,
 }
 
+/// Leaves whose ranges waste bits, packed as the digits of one number (see `packing`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Group {
+    /// The product of the members' bases: the number is below it.
     pub product: u64,
     pub bits: u32,
+    /// The leaf holding the number's low 32 bits.
     pub low: LeafSlot,
+    /// The leaf holding the bits above them, if there are any.
     pub high: Option<LeafSlot>,
     pub members: Vec<LeafSlot>,
 }
 
+/// A whole number at a fixed bit position in its node's head.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Leaf {
     pub kind: LeafKind,
     pub bits: u32,
+    /// The bit it starts at, from the start of the node's head.
     pub position: u32,
+    /// The largest value a writer stores, when `bits` could hold more: a reader refuses more.
     pub check_max: Option<u64>,
     pub path: PathId,
+    /// Set when the leaf is packed into a group; it then has no bits of its own.
     pub digit: Option<Digit>,
 }
 
 impl Leaf {
+    /// Whether the leaf is a single bit that is true or false.
     pub fn is_flag(&self) -> bool {
         matches!(self.kind, LeafKind::Presence | LeafKind::Value(Codec::Bool))
     }
 
+    /// Whether the leaf has bits of its own, rather than being a digit of a group.
     pub fn is_placed(&self) -> bool {
         self.digit.is_none()
     }
 }
 
+/// How many items an array, map, string or buffer holds, and where that number is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Count {
+    /// Always this many; nothing is sent.
     Fixed(u32),
+    /// Kept in the head as `leaf`, offset by `min`.
     Head { leaf: LeafSlot, min: u32, max: u32 },
+    /// Written before the items as an Exp-Golomb code of order `k`: short for small counts.
     Coded { k: u32, max: Option<u32> },
 }
 
+impl Count {
+    pub fn max(self) -> Option<u32> {
+        match self {
+            Count::Fixed(fixed) => Some(fixed),
+            Count::Head { max, .. } => Some(max),
+            Count::Coded { max, .. } => max,
+        }
+    }
+}
+
+/// Bools in a list are packed eight to a byte once the list can hold this many.
+pub const BOOLS_PER_BYTE: u32 = 8;
+
+/// What a `Tail::Bytes` holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BytesKind {
+    Text,
+    Buffer,
+}
+
+/// What a `Tail::Instance` holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstanceKind<'a> {
+    /// An Instance, of `class` when the schema names one.
+    Instance { class: Option<&'a str> },
+    /// An `InstanceHandle`.
+    Handle,
+}
+
+/// A value whose size is known only once sent. A node's tails follow its head in order.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Tail<'a> {
-    Optional { path: PathId, present: LeafSlot, node: NodeId },
-    Array { path: PathId, count: Count, element: NodeId, chunk: Option<Chunk>, padded: bool },
-    Map { path: PathId, count: Count, key: NodeId, value: NodeId },
-    Bytes { path: PathId, count: Count, buffer: bool },
-    Instance { path: PathId, class: Option<&'a str>, handle: bool },
-    Union { path: PathId, union: UnionId, tag: LeafSlot, variants: Range<u32>, optional: bool },
+    /// The value's node, sent when the `present` leaf is set.
+    Optional {
+        path: PathId,
+        present: LeafSlot,
+        node: NodeId,
+    },
+    /// `count` items of `element`. A list of one small leaf may be sent in chunks; a padded
+    /// list starts on a byte, so its items can be copied a byte at a time.
+    Array {
+        path: PathId,
+        count: Count,
+        element: NodeId,
+        chunk: Option<Chunk>,
+        padded: bool,
+    },
+    Map {
+        path: PathId,
+        count: Count,
+        key: NodeId,
+        value: NodeId,
+    },
+    /// A string or a buffer; the bytes go at the back of the stream.
+    Bytes {
+        path: PathId,
+        count: Count,
+        kind: BytesKind,
+    },
+    /// An Instance or a handle to one; sent beside the buffer, taking no bits.
+    Instance {
+        path: PathId,
+        kind: InstanceKind<'a>,
+    },
+    /// The variant's node, out of `variants`, that the `tag` leaf names.
+    Union {
+        path: PathId,
+        union: UnionId,
+        tag: LeafSlot,
+        variants: Range<u32>,
+        optional: bool,
+    },
 }
 
 impl Tail<'_> {
@@ -113,11 +233,18 @@ impl Tail<'_> {
     }
 }
 
+/// How a node's leaves and tails make up its Luau value.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Shape {
     Leaf(LeafSlot),
     Vector([LeafSlot; 3]),
-    Rotation { parts: [LeafSlot; 4], position: Option<[LeafSlot; 3]>, steps: u32 },
+    /// A rotation, or a CFrame when it has a position.
+    Rotation {
+        parts: [LeafSlot; 4],
+        position: Option<[LeafSlot; 3]>,
+        steps: u32,
+    },
+    /// A table of the fields in this range of `Layout::shape_fields`.
     Struct(Range<u32>),
     Tail(TailSlot),
 }
@@ -128,6 +255,7 @@ pub struct ShapeField<'a> {
     pub shape: ShapeId,
 }
 
+/// Where a value is found: a field of its parent, or a node's own value when it has no field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Path<'a> {
     pub parent: Option<PathId>,
@@ -139,30 +267,40 @@ pub struct Node {
     pub leaves: Range<u32>,
     pub tails: Range<u32>,
     pub groups: Range<u32>,
+    /// The head's bits, the event id before it included.
     pub bits: u32,
+    /// The fewest bits the node takes in all, tails included.
     pub min_bits: u32,
     pub shape: ShapeId,
+    /// The path of the node's own value, that its leaves' and tails' paths start from.
     pub base: PathId,
 }
 
 impl Node {
+    /// The 32-bit words its head spans.
     pub fn words(&self) -> u32 {
         self.bits.div_ceil(32)
     }
 }
 
+/// One event of a direction.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EventLayout {
+    /// Its index in `Schema::events`.
     pub event: usize,
+    /// Its number among its direction's events, from 1; 0 ends a frame.
     pub id: u32,
+    /// The id as sent, `code_bits` wide (see `IdCodes`).
     pub code: u32,
     pub code_bits: u32,
+    /// Its head starts on a byte, after the id; see `MAX_UNALIGNED_ITEMS`.
     pub aligned: bool,
     pub reliable: bool,
     pub role: Role,
     pub node: NodeId,
 }
 
+/// The events one side sends.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Direction {
     pub from: Side,
@@ -170,6 +308,8 @@ pub struct Direction {
     pub events: Vec<EventLayout>,
 }
 
+/// Every node, leaf, tail, shape and path of a schema's events. Nodes hold ranges of the
+/// shared lists.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Layout<'a> {
     pub nodes: Vec<Node>,
@@ -188,10 +328,16 @@ impl<'a> Layout<'a> {
         &self.nodes[id.index()]
     }
 
+    /// Whether the node is a single bool and nothing else.
     pub fn is_bare_bool(&self, node: NodeId) -> bool {
         matches!(self.leaves(node), [leaf] if matches!(leaf.kind, LeafKind::Value(Codec::Bool)) && leaf.is_placed())
             && matches!(self.shape(self.node(node).shape), Shape::Leaf(_))
             && self.tails(node).is_empty()
+    }
+
+    /// Whether a list of `element` with this count packs its bools a byte at a time.
+    pub fn packs_bools(&self, count: Count, element: NodeId) -> bool {
+        self.is_bare_bool(element) && !matches!(count, Count::Fixed(fixed) if fixed < BOOLS_PER_BYTE)
     }
 
     pub fn leaves(&self, node: NodeId) -> &[Leaf] {
@@ -237,10 +383,13 @@ impl<'a> Layout<'a> {
         &self.variants[range.start as usize..range.end as usize]
     }
 
+    /// Every event, with its direction.
     pub fn events(&self) -> impl Iterator<Item = (&Direction, &EventLayout)> {
         self.directions.iter().flat_map(|direction| direction.events.iter().map(move |event| (direction, event)))
     }
 
+    /// The node's vectors of three f32 axes that sit side by side from a byte, so a vector
+    /// can be read or written with one buffer call.
     pub fn byte_vectors(&self, node: NodeId) -> Vec<[LeafSlot; 3]> {
         let mut out = Vec::new();
         self.collect_byte_vectors(node, self.node(node).shape, &mut out);
@@ -270,6 +419,7 @@ impl<'a> Layout<'a> {
         }
     }
 
+    /// Whether any tail of the node, or of a node inside it, is `found`.
     pub fn any_tail(&self, node: NodeId, found: &impl Fn(&Tail) -> bool) -> bool {
         self.tails(node).iter().any(|tail| {
             found(tail)
@@ -284,6 +434,7 @@ impl<'a> Layout<'a> {
         })
     }
 
+    /// Whether any leaf of the node, or of a node inside it, is `found`.
     pub fn any_leaf(&self, node: NodeId, found: &impl Fn(&Leaf) -> bool) -> bool {
         self.leaves(node).iter().any(found)
             || self.tails(node).iter().any(|tail| match tail {

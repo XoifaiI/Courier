@@ -1,27 +1,36 @@
 //! `courier lsp`, the language server the VS Code extension runs. Each file is read with the
 //! other schemas of its folder, open ones as the editor holds them, and errors are published to
 //! whichever file of the folder they are in. Saving a schema compiles its folder, as `courier`
-//! would, unless the editor turned that off.
+//! would, unless the editor turned that off with the `compileOnSave` initialization option.
 
 use std::collections::HashMap;
-use std::error::Error;
 use std::path::{Path, PathBuf};
 
-use courier_compiler::codegen::Mode;
 use courier_editor::{
     completions_unit, definition_unit, diagnose_unit, hover_unit, inlay_hints, references_unit, rename_unit, symbols,
 };
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, Response};
+use lsp_types::request::{
+    Completion, DocumentSymbolRequest, GotoDefinition, HoverRequest, InlayHintRequest, References,
+};
 use lsp_types::{
-    CompletionOptions, DocumentSymbolResponse, HoverProviderCapability, LogMessageParams, MessageType, OneOf,
-    PublishDiagnosticsParams, SaveOptions, ServerCapabilities, ShowMessageParams, TextDocumentSyncCapability,
-    TextDocumentSyncKind, TextDocumentSyncOptions, TextDocumentSyncSaveOptions, Uri,
+    CompletionOptions, CompletionResponse, DocumentSymbolResponse, HoverProviderCapability, LogMessageParams,
+    MessageType, OneOf, PublishDiagnosticsParams, SaveOptions, ServerCapabilities, ShowMessageParams,
+    TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions, TextDocumentSyncSaveOptions, Uri,
 };
 
-use crate::{Command, Error as Build, compile, schemas_in};
+use crate::command::default_options;
+use crate::error::Error;
+use crate::generate::compile;
+use crate::schemas::{file_name, file_names, is_schema, schemas_in};
 
+type ServerError = Box<dyn std::error::Error + Send + Sync>;
+
+/// The text of each open document, by its URI as the editor sent it.
 type Documents = HashMap<String, String>;
 
+/// A file with the other schemas of its folder, in file name order, as the editor functions take
+/// them. `uris` holds each file's URI, and `current` is the index of the file asked about.
 struct Unit {
     files: Vec<(String, String)>,
     uris: Vec<Uri>,
@@ -34,9 +43,38 @@ impl Unit {
     }
 }
 
-pub fn serve() -> Result<(), Box<dyn Error + Send + Sync>> {
-    let (connection, threads) = Connection::stdio();
-    let capabilities = ServerCapabilities {
+/// Runs the server on stdin and stdout until the editor shuts it down.
+pub fn serve() -> Result<(), ServerError> {
+    let (connection, io_threads) = Connection::stdio();
+    let initialize_params = connection.initialize(serde_json::to_value(capabilities())?)?;
+    let compile_on_save = initialize_params
+        .pointer("/initializationOptions/compileOnSave")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let mut documents = Documents::new();
+    for message in &connection.receiver {
+        match message {
+            Message::Request(request) => {
+                if connection.handle_shutdown(&request)? {
+                    break;
+                }
+                connection.sender.send(Message::Response(answer(&documents, request)))?;
+            }
+            Message::Notification(notification) => {
+                if compile_on_save && notification.method == "textDocument/didSave" {
+                    compile_saved(&connection, &notification)?;
+                }
+                sync_documents(&connection, &mut documents, notification)?;
+            }
+            Message::Response(_) => {}
+        }
+    }
+    drop(io_threads);
+    Ok(())
+}
+
+fn capabilities() -> ServerCapabilities {
+    ServerCapabilities {
         text_document_sync: Some(TextDocumentSyncCapability::Options(TextDocumentSyncOptions {
             open_close: Some(true),
             change: Some(TextDocumentSyncKind::FULL),
@@ -54,58 +92,65 @@ pub fn serve() -> Result<(), Box<dyn Error + Send + Sync>> {
             ..CompletionOptions::default()
         }),
         ..ServerCapabilities::default()
-    };
-    let started = connection.initialize(serde_json::to_value(capabilities)?)?;
-    let compile_on_save =
-        started.pointer("/initializationOptions/compileOnSave").and_then(serde_json::Value::as_bool).unwrap_or(true);
-    let mut documents = Documents::new();
-    for message in &connection.receiver {
-        match message {
-            Message::Request(request) => {
-                if connection.handle_shutdown(&request)? {
-                    break;
-                }
-                connection.sender.send(Message::Response(answer(&documents, request)))?;
-            }
-            Message::Notification(notification) => {
-                if notification.method == "textDocument/didSave" && compile_on_save {
-                    let saved: Option<lsp_types::DidSaveTextDocumentParams> =
-                        serde_json::from_value(notification.params.clone()).ok();
-                    if let Some(said) = saved.and_then(|saved| build(saved.text_document.uri.as_str())) {
-                        connection.sender.send(Message::Notification(said))?;
-                    }
-                }
-                let Some(uri) = update(&mut documents, notification) else { continue };
-                let unit = unit(&documents, &uri);
-                for (diagnostics, uri) in diagnose_unit(&unit.files()).into_iter().zip(unit.uris) {
-                    let params = PublishDiagnosticsParams { uri, diagnostics, version: None };
-                    let published = Notification::new("textDocument/publishDiagnostics".into(), params);
-                    connection.sender.send(Message::Notification(published))?;
-                }
-            }
-            Message::Response(_) => {}
-        }
     }
-    drop(threads);
+}
+
+/// Compiles the folder of the document a `didSave` notification names, and tells the editor how it
+/// went when there is something to tell (`compile_report`).
+fn compile_saved(connection: &Connection, notification: &Notification) -> Result<(), ServerError> {
+    let saved: Option<lsp_types::DidSaveTextDocumentParams> = serde_json::from_value(notification.params.clone()).ok();
+    if let Some(report) = saved.and_then(|saved| compile_report(saved.text_document.uri.as_str())) {
+        connection.sender.send(Message::Notification(report))?;
+    }
     Ok(())
 }
 
-fn build(uri: &str) -> Option<Notification> {
-    let folder = path_of(uri)?.parent()?.to_path_buf();
+/// Keeps `documents` in step with the editor, and publishes the errors of the changed document's
+/// folder.
+fn sync_documents(
+    connection: &Connection,
+    documents: &mut Documents,
+    notification: Notification,
+) -> Result<(), ServerError> {
+    let Some(uri) = update_documents(documents, notification) else { return Ok(()) };
+    let unit = unit_of(documents, &uri);
+    for (diagnostics, uri) in diagnose_unit(&unit.files()).into_iter().zip(unit.uris) {
+        let params = PublishDiagnosticsParams { uri, diagnostics, version: None };
+        let published = Notification::new("textDocument/publishDiagnostics".into(), params);
+        connection.sender.send(Message::Notification(published))?;
+    }
+    Ok(())
+}
+
+/// Compiles the folder of the schema at `uri` as plain `courier` would, and returns the message
+/// to show: a log line when it compiled, a warning when it did not. Nothing when the folder holds
+/// no schema, or when the schema has an error the editor already shows.
+fn compile_report(uri: &str) -> Option<Notification> {
+    let folder = path_from_uri(uri)?.parent()?.to_path_buf();
     let schemas = schemas_in(&folder);
     if schemas.is_empty() {
         return None;
     }
-    let command = Command { mode: Mode::Api, runtime: None, input: None, output: None, watch: false };
-    let (method, params) = match compile(&command, &schemas, &folder) {
+    let (method, params) = match compile(&default_options(), &schemas, &folder) {
         Ok(()) => {
-            let message = format!("compiled {} into {}", crate::names(&schemas), folder.display());
+            let message = format!("compiled {} into {}", file_names(&schemas), folder.display());
             ("window/logMessage", serde_json::to_value(LogMessageParams { typ: MessageType::INFO, message }).ok()?)
         }
-        Err(Build::Schema { .. } | Build::Compile { problem: courier_compiler::Error::Layout { .. }, .. }) => {
+        // `diagnose_unit` reports these as diagnostics.
+        Err(Error::Schema { .. } | Error::Compile { problem: courier_compiler::Error::Layout { .. }, .. }) => {
             return None;
         }
-        Err(problem) => {
+        Err(
+            problem @ (Error::Usage
+            | Error::NoExtension
+            | Error::NoEditor
+            | Error::Read { .. }
+            | Error::Compile { .. }
+            | Error::Write { .. }
+            | Error::NotOurs { .. }
+            | Error::NoSchemas(_)
+            | Error::NothingToCompile),
+        ) => {
             let message = format!("Courier: {problem}");
             ("window/showMessage", serde_json::to_value(ShowMessageParams { typ: MessageType::WARNING, message }).ok()?)
         }
@@ -113,33 +158,37 @@ fn build(uri: &str) -> Option<Notification> {
     Some(Notification::new(method.into(), params))
 }
 
-fn decode(text: &str) -> String {
+/// `text` with each `%` and two hex digits replaced by the byte they name.
+fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
-        let hex = bytes.get(index + 1..index + 3).and_then(|pair| std::str::from_utf8(pair).ok());
-        match (bytes[index], hex.and_then(|pair| u8::from_str_radix(pair, 16).ok())) {
+        let hex_digits = bytes.get(index + 1..index + 3).and_then(|pair| std::str::from_utf8(pair).ok());
+        match (bytes[index], hex_digits.and_then(|pair| u8::from_str_radix(pair, 16).ok())) {
             (b'%', Some(byte)) => {
-                out.push(byte);
+                decoded.push(byte);
                 index += 3;
             }
             (byte, _) => {
-                out.push(byte);
+                decoded.push(byte);
                 index += 1;
             }
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
-fn path_of(uri: &str) -> Option<PathBuf> {
-    let path = decode(uri.strip_prefix("file://")?);
-    let windows = path.as_bytes().get(2) == Some(&b':') && path.starts_with('/');
-    Some(PathBuf::from(if windows { &path[1..] } else { &path }))
+/// The path of a `file://` URI. Nothing for any other scheme.
+fn path_from_uri(uri: &str) -> Option<PathBuf> {
+    let path = percent_decode(uri.strip_prefix("file://")?);
+    // A Windows path comes as `/e:/src`, and the path starts at the drive letter, without the `/`.
+    let has_drive_letter = path.as_bytes().get(2) == Some(&b':') && path.starts_with('/');
+    Some(PathBuf::from(if has_drive_letter { &path[1..] } else { &path }))
 }
 
-fn uri_of(path: &Path) -> Option<Uri> {
+/// The `file://` URI of `path`, with every byte but letters, digits and `-._~/` percent encoded.
+fn uri_from_path(path: &Path) -> Option<Uri> {
     let text = path.to_string_lossy().replace('\\', "/");
     let mut encoded = String::from(if text.starts_with('/') { "file://" } else { "file:///" });
     for byte in text.bytes() {
@@ -151,51 +200,65 @@ fn uri_of(path: &Path) -> Option<Uri> {
     encoded.parse().ok()
 }
 
-fn unit(documents: &Documents, uri: &Uri) -> Unit {
-    let alone = || Unit {
+/// The document at `uri` with nothing beside it.
+fn lone_unit(documents: &Documents, uri: &Uri) -> Unit {
+    Unit {
         files: vec![(String::new(), documents.get(uri.as_str()).cloned().unwrap_or_default())],
         uris: vec![uri.clone()],
         current: 0,
-    };
-    let Some(path) = path_of(uri.as_str()) else { return alone() };
-    let Some(folder) = path.parent() else { return alone() };
-    let mut open: HashMap<PathBuf, (&String, &String)> = HashMap::new();
-    for (key, text) in documents {
-        if let Some(open_path) = path_of(key) {
-            open.insert(open_path, (key, text));
-        }
-    }
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(folder)
-        .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
-        .unwrap_or_default();
-    paths.extend(open.keys().cloned());
-    paths.retain(|candidate| {
-        candidate.parent() == Some(folder) && candidate.extension().is_some_and(|extension| extension == "courier")
-    });
-    if !paths.contains(&path) {
-        paths.push(path.clone());
-    }
-    paths.sort_by_key(|candidate| candidate.file_name().map(|name| name.to_os_string()));
-    paths.dedup();
-    let mut files = Vec::new();
-    let mut uris = Vec::new();
-    for candidate in &paths {
-        let (found, text) = match open.get(candidate) {
-            Some((key, text)) => (key.parse().ok(), (*text).clone()),
-            None => (uri_of(candidate), std::fs::read_to_string(candidate).unwrap_or_default()),
-        };
-        let Some(found) = found else { continue };
-        let name = candidate.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-        files.push((name, text));
-        uris.push(found);
-    }
-    match paths.iter().position(|candidate| *candidate == path) {
-        Some(current) if files.len() == paths.len() => Unit { files, uris, current },
-        _ => alone(),
     }
 }
 
-fn update(documents: &mut Documents, notification: Notification) -> Option<Uri> {
+/// The schemas in the folder of `path`, on disk or open in the editor, with `path` among them,
+/// sorted by file name.
+fn folder_schema_paths(path: &Path, folder: &Path, open_paths: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(folder)
+        .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+        .unwrap_or_default();
+    paths.extend(open_paths);
+    paths.retain(|candidate| candidate.parent() == Some(folder) && is_schema(candidate));
+    if !paths.contains(&path.to_path_buf()) {
+        paths.push(path.to_path_buf());
+    }
+    paths.sort_by_key(|candidate| candidate.file_name().map(|name| name.to_os_string()));
+    paths.dedup();
+    paths
+}
+
+/// The document at `uri` with the other schemas of its folder. An open schema is read as the
+/// editor holds it and the rest from disk; a file that cannot be read is empty. When the folder
+/// cannot be found, or a file in it has no URI, the document is read alone.
+fn unit_of(documents: &Documents, uri: &Uri) -> Unit {
+    let Some(path) = path_from_uri(uri.as_str()) else { return lone_unit(documents, uri) };
+    let Some(folder) = path.parent() else { return lone_unit(documents, uri) };
+    // Each open document's path, to its URI as the editor sent it and its text.
+    let mut open: HashMap<PathBuf, (&String, &String)> = HashMap::new();
+    for (open_uri, text) in documents {
+        if let Some(open_path) = path_from_uri(open_uri) {
+            open.insert(open_path, (open_uri, text));
+        }
+    }
+    let paths = folder_schema_paths(&path, folder, open.keys().cloned());
+    let mut files = Vec::new();
+    let mut uris = Vec::new();
+    for candidate in &paths {
+        let (candidate_uri, text) = match open.get(candidate) {
+            Some((open_uri, text)) => (open_uri.parse().ok(), (*text).clone()),
+            None => (uri_from_path(candidate), std::fs::read_to_string(candidate).unwrap_or_default()),
+        };
+        let Some(candidate_uri) = candidate_uri else { continue };
+        files.push((file_name(candidate), text));
+        uris.push(candidate_uri);
+    }
+    match paths.iter().position(|candidate| *candidate == path) {
+        Some(current) if files.len() == paths.len() => Unit { files, uris, current },
+        _ => lone_unit(documents, uri),
+    }
+}
+
+/// Applies an open, change or close to `documents`, and returns the URI it was for. Nothing for
+/// any other notification.
+fn update_documents(documents: &mut Documents, notification: Notification) -> Option<Uri> {
     let params = notification.params;
     match notification.method.as_str() {
         "textDocument/didOpen" => {
@@ -204,6 +267,7 @@ fn update(documents: &mut Documents, notification: Notification) -> Option<Uri> 
             Some(opened.text_document.uri)
         }
         "textDocument/didChange" => {
+            // The server asks for full syncs, so the last change holds the whole text.
             let changed: lsp_types::DidChangeTextDocumentParams = serde_json::from_value(params).ok()?;
             let text = changed.content_changes.into_iter().next_back()?.text;
             documents.insert(changed.text_document.uri.as_str().to_string(), text);
@@ -218,60 +282,64 @@ fn update(documents: &mut Documents, notification: Notification) -> Option<Uri> 
     }
 }
 
+/// The JSON result of request `R`, or nothing when its parameters do not parse.
+fn reply<R: lsp_types::request::Request>(
+    params: serde_json::Value,
+    handle: impl FnOnce(R::Params) -> R::Result,
+) -> Option<serde_json::Value> {
+    let params: R::Params = serde_json::from_value(params).ok()?;
+    serde_json::to_value(handle(params)).ok()
+}
+
+/// The response to `request`. A request whose parameters do not parse gets a null result, except
+/// rename, which says why it failed.
 fn answer(documents: &Documents, request: Request) -> Response {
     let id = request.id.clone();
     let params = request.params;
     let result = match request.method.as_str() {
-        "textDocument/hover" => serde_json::from_value::<lsp_types::HoverParams>(params).ok().and_then(|params| {
+        "textDocument/hover" => reply::<HoverRequest>(params, |params| {
             let place = params.text_document_position_params;
-            let unit = unit(documents, &place.text_document.uri);
-            serde_json::to_value(hover_unit(&unit.files(), unit.current, place.position)).ok()
+            let unit = unit_of(documents, &place.text_document.uri);
+            hover_unit(&unit.files(), unit.current, place.position)
         }),
-        "textDocument/definition" => {
-            serde_json::from_value::<lsp_types::GotoDefinitionParams>(params).ok().and_then(|params| {
-                let place = params.text_document_position_params;
-                let unit = unit(documents, &place.text_document.uri);
-                serde_json::to_value(definition_unit(&unit.files(), &unit.uris, unit.current, place.position)).ok()
-            })
-        }
-        "textDocument/completion" => {
-            serde_json::from_value::<lsp_types::CompletionParams>(params).ok().and_then(|params| {
-                let place = params.text_document_position;
-                let unit = unit(documents, &place.text_document.uri);
-                serde_json::to_value(completions_unit(&unit.files(), unit.current, place.position)).ok()
-            })
-        }
-        "textDocument/inlayHint" => {
-            serde_json::from_value::<lsp_types::InlayHintParams>(params).ok().and_then(|params| {
-                let unit = unit(documents, &params.text_document.uri);
-                serde_json::to_value(inlay_hints(&unit.files(), unit.current)).ok()
-            })
-        }
-        "textDocument/references" => {
-            serde_json::from_value::<lsp_types::ReferenceParams>(params).ok().and_then(|params| {
-                let place = params.text_document_position;
-                let unit = unit(documents, &place.text_document.uri);
-                serde_json::to_value(references_unit(&unit.files(), &unit.uris, unit.current, place.position)).ok()
-            })
-        }
+        "textDocument/definition" => reply::<GotoDefinition>(params, |params| {
+            let place = params.text_document_position_params;
+            let unit = unit_of(documents, &place.text_document.uri);
+            definition_unit(&unit.files(), &unit.uris, unit.current, place.position)
+        }),
+        "textDocument/completion" => reply::<Completion>(params, |params| {
+            let place = params.text_document_position;
+            let unit = unit_of(documents, &place.text_document.uri);
+            Some(CompletionResponse::Array(completions_unit(&unit.files(), unit.current, place.position)))
+        }),
+        "textDocument/inlayHint" => reply::<InlayHintRequest>(params, |params| {
+            let unit = unit_of(documents, &params.text_document.uri);
+            Some(inlay_hints(&unit.files(), unit.current))
+        }),
+        "textDocument/references" => reply::<References>(params, |params| {
+            let place = params.text_document_position;
+            let unit = unit_of(documents, &place.text_document.uri);
+            Some(references_unit(&unit.files(), &unit.uris, unit.current, place.position))
+        }),
         "textDocument/rename" => {
             let Ok(params) = serde_json::from_value::<lsp_types::RenameParams>(params) else {
                 return Response::new_err(id, ErrorCode::InvalidParams as i32, "bad rename request".into());
             };
             let place = params.text_document_position;
-            let unit = unit(documents, &place.text_document.uri);
+            let unit = unit_of(documents, &place.text_document.uri);
             match rename_unit(&unit.files(), &unit.uris, unit.current, place.position, &params.new_name) {
                 Ok(edit) => serde_json::to_value(edit).ok(),
                 Err(problem) => return Response::new_err(id, ErrorCode::InvalidRequest as i32, problem),
             }
         }
-        "textDocument/documentSymbol" => {
-            serde_json::from_value::<lsp_types::DocumentSymbolParams>(params).ok().and_then(|params| {
-                let text = documents.get(params.text_document.uri.as_str())?;
-                serde_json::to_value(DocumentSymbolResponse::Nested(symbols(text))).ok()
-            })
+        "textDocument/documentSymbol" => reply::<DocumentSymbolRequest>(params, |params| {
+            let text = documents.get(params.text_document.uri.as_str())?;
+            Some(DocumentSymbolResponse::Nested(symbols(text)))
+        }),
+        _ => {
+            let message = format!("{} is not supported", request.method);
+            return Response::new_err(id, ErrorCode::MethodNotFound as i32, message);
         }
-        _ => return Response::new_err(id, -32601, format!("{} is not supported", request.method)),
     };
     Response::new_ok(id, result.unwrap_or(serde_json::Value::Null))
 }
@@ -282,11 +350,11 @@ mod tests {
 
     #[test]
     fn uris_and_paths_turn_into_each_other() {
-        let path = path_of("file:///e%3A/src/Net/My%20Game.courier").expect("a file uri");
+        let path = path_from_uri("file:///e%3A/src/Net/My%20Game.courier").expect("a file uri");
         assert_eq!(path, PathBuf::from("e:/src/Net/My Game.courier"));
-        let uri = uri_of(&path).expect("a path");
+        let uri = uri_from_path(&path).expect("a path");
         assert_eq!(uri.as_str(), "file:///e%3A/src/Net/My%20Game.courier");
-        assert_eq!(path_of("file:///home/me/Net.courier"), Some(PathBuf::from("/home/me/Net.courier")));
-        assert_eq!(path_of("untitled:Untitled-1"), None);
+        assert_eq!(path_from_uri("file:///home/me/Net.courier"), Some(PathBuf::from("/home/me/Net.courier")));
+        assert_eq!(path_from_uri("untitled:Untitled-1"), None);
     }
 }

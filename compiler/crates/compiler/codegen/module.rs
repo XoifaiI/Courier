@@ -1,17 +1,18 @@
-//! Puts a whole module together, runtime pieces included.
+//! Puts a whole module together: the declarations, the runtime pieces the schema needs, every
+//! writer and reader, and the exports.
 //!
-//! A stream is one buffer: a 20 byte header, message bits from the front and string bytes from
-//! the back.
+//! In `Mode::Codec` that is one file with no runtime to require. In `Mode::Api` it is
+//! `Implementation.luau` beside an `init.luau` that holds the public types.
 
 use super::api::{api, bindings, middleware_types};
 use super::declarations::{alias, declarations, schema_types};
 use super::emitter::Emitter;
-use super::reader::{Reader, map_power};
-use super::writer::{writer, writer_name};
+use super::message::{Reader, chunk_tables, map_power, writer, writer_name};
 use crate::Error;
-use crate::layout::{Chunk, Codec, Count, Layout, LeafKind, Tail};
+use crate::layout::{BytesKind, Codec, Count, Layout, LeafKind, Tail};
 use crate::luau::builtins::REQUIRE;
-use crate::luau::{Ast, Entry, ExprId, Name, Stmt, TypeBody, local, print};
+use crate::luau::limits::{self, MAX_LOCALS, Oversized, Usage};
+use crate::luau::{Ast, Entry, ExprId, Name, Stmt, TableStyle, TypeBody, local, print};
 use crate::schema::{Role, Schema, Side};
 
 const RUNTIME: &str = include_str!("templates/runtime.luau");
@@ -25,21 +26,45 @@ const ROTATION: &str = include_str!("templates/rotation.luau");
 const FLOATS: &str = include_str!("templates/floats.luau");
 const MAPS: &str = include_str!("templates/maps.luau");
 
-const MAX_LOCALS: usize = 200;
-
+/// Luau's type checker is slow on very large code, so a module longer than this, or with a
+/// function longer than `MAX_CHECKED_FUNCTION`, is marked `--!nocheck`.
 const MAX_CHECKED_LINES: usize = 10_000;
-
 const MAX_CHECKED_FUNCTION: usize = 1_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
+    /// Plain write and read functions with handler tables, in one file.
     Codec,
+    /// An `API` table with an object per event (`Fire`, `On`, `AddMiddleware`) and per
+    /// function (`Invoke`), on top of the Courier runtime.
     Api,
 }
 
+/// Where a module keeps its writer and reader functions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Storage {
+    /// Each in a local of its own, called directly.
+    Locals,
+    /// In the `WRITERS` and `READERS` tables, for a module whose functions would be more
+    /// locals than Luau allows.
+    Tables,
+}
+
+/// The file of an `Api` module being written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiFile {
+    /// `init.luau`: the public types, in front of the implementation.
+    Init,
+    /// `Implementation.luau`.
+    Implementation,
+}
+
+/// Where an `Api` module finds the Courier runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Runtime {
+    /// Beside the module.
     Bundled,
+    /// The value of this Luau expression.
     Expression(String),
 }
 
@@ -49,12 +74,15 @@ pub struct Options {
     pub runtime: Runtime,
 }
 
+/// A generated file. Its path is relative to the module's folder; empty for a module that is
+/// one file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct File {
     pub path: &'static str,
     pub text: String,
 }
 
+/// The Luau files of a laid out schema.
 pub fn generate(schema: &Schema, layout: &Layout, options: &Options) -> Result<Vec<File>, Error> {
     let (implementation, api_type) = implementation(schema, layout, options)?;
     let Some(api_type) = api_type else {
@@ -74,7 +102,8 @@ fn uses_tail(layout: &Layout, found: impl Fn(&Tail) -> bool + Copy) -> bool {
     layout.events().any(|(_, event)| layout.any_tail(event.node, &found))
 }
 
-pub fn broadcasts(layout: &Layout, schema: &Schema) -> bool {
+/// Whether the server sends any message with tails, which `Broadcast` must handle.
+fn broadcasts(layout: &Layout, schema: &Schema) -> bool {
     layout.events().any(|(direction, event)| {
         direction.from == Side::Server
             && schema.events[event.event].role == Role::Message
@@ -82,9 +111,22 @@ pub fn broadcasts(layout: &Layout, schema: &Schema) -> bool {
     })
 }
 
+/// The runtime pieces the schema uses, from `templates/`.
 fn runtime<'a>(layout: &Layout, schema: &Schema, mode: Mode) -> Vec<Stmt<'a>> {
     let max_words = layout.events().map(|(_, event)| layout.node(event.node).words()).max().unwrap_or(0);
     let max_id_bits = layout.directions.iter().map(|direction| direction.ids.bits).max().unwrap_or(1);
+    let text = RUNTIME
+        .replace("@WRITERS@", &writers(layout, schema, mode))
+        .replace("@GAP@", &(32 + 7 + max_id_bits).to_string())
+        .replace("@READ_PAD@", &(max_words.max(2) * 4 + 8).to_string());
+    let mut out = vec![Stmt::Verbatim(text.into())];
+    out.extend(helpers(layout));
+    out.push(Stmt::Blank);
+    out
+}
+
+/// The runtime's functions that write a message to a stream: only those the module calls.
+fn writers(layout: &Layout, schema: &Schema, mode: Mode) -> String {
     let broadcast = mode == Mode::Api && broadcasts(layout, schema);
     let append = mode == Mode::Codec || broadcast;
     let mut writers = String::new();
@@ -110,11 +152,13 @@ fn runtime<'a>(layout: &Layout, schema: &Schema, mode: Mode) -> Vec<Stmt<'a>> {
             "local function Append(Stream: Stream, From: Stream)\n\tAppendTo(Stream, From, buffer.len(From))\nend\n\n",
         );
     }
-    let text = RUNTIME
-        .replace("@WRITERS@", &writers)
-        .replace("@GAP@", &(32 + 7 + max_id_bits).to_string())
-        .replace("@READ_PAD@", &(max_words.max(2) * 4 + 8).to_string());
-    let mut out = vec![Stmt::Verbatim(text.into())];
+    writers
+}
+
+/// The helpers the module's messages need beyond the runtime: for instances, coded counts,
+/// strings, rotations, floats and maps.
+fn helpers<'a>(layout: &Layout) -> Vec<Stmt<'a>> {
+    let mut out = Vec::new();
     if uses_tail(layout, |tail| matches!(tail, Tail::Instance { .. })) {
         out.push(Stmt::Verbatim(INSTANCES.into()));
     }
@@ -130,7 +174,7 @@ fn runtime<'a>(layout: &Layout, schema: &Schema, mode: Mode) -> Vec<Stmt<'a>> {
         out.push(Stmt::Blank);
         out.push(Stmt::Verbatim(CODED.into()));
     }
-    if uses_tail(layout, |tail| matches!(tail, Tail::Bytes { buffer: false, .. })) {
+    if uses_tail(layout, |tail| matches!(tail, Tail::Bytes { kind: BytesKind::Text, .. })) {
         out.push(Stmt::Blank);
         out.push(Stmt::Verbatim("local STRING_SCRATCH: { string } = {}".into()));
     }
@@ -143,133 +187,99 @@ fn runtime<'a>(layout: &Layout, schema: &Schema, mode: Mode) -> Vec<Stmt<'a>> {
         out.push(Stmt::Verbatim(FLOATS.into()));
     }
     let power = layout.tails.iter().filter_map(|tail| match tail {
-        Tail::Map { count, .. } => Some(map_power(count)),
-        _ => None,
+        Tail::Map { count, .. } => Some(map_power(*count)),
+        Tail::Optional { .. }
+        | Tail::Array { .. }
+        | Tail::Bytes { .. }
+        | Tail::Instance { .. }
+        | Tail::Union { .. } => None,
     });
     if let Some(power) = power.max().filter(|power| *power > 0) {
         out.push(Stmt::Blank);
         out.push(Stmt::Verbatim(MAPS.replace("@MAP_POWER@", &power.to_string()).into()));
     }
-    out.push(Stmt::Blank);
     out
 }
 
-fn entry<'a>(b: &Ast<'a>, key: &'static str) -> Entry<'a> {
-    Entry { key: Some(key.into()), value: b.fixed(key) }
+fn entry<'a>(ast: &Ast<'a>, key: &'static str) -> Entry<'a> {
+    Entry { key: Some(key.into()), value: ast.fixed(key) }
 }
 
-fn codec_exports<'a>(e: &Emitter<'_, 'a>, spill: bool) -> Stmt<'a> {
-    let b = e.b;
-    let writers = if spill {
-        b.fixed("WRITERS")
-    } else {
-        let entries: Vec<Entry> = e
-            .layout
-            .events()
-            .map(|(_, event)| Entry {
-                key: Some(e.schema.events[event.event].name.as_ref().into()),
-                value: b.name(writer_name(e, event)),
-            })
-            .collect();
-        b.table(entries, true)
+fn codec_exports<'a>(emitter: &Emitter<'_, 'a>, storage: Storage) -> Stmt<'a> {
+    let ast = emitter.ast;
+    let writers = match storage {
+        Storage::Tables => ast.fixed("WRITERS"),
+        Storage::Locals => {
+            let entries: Vec<Entry> = emitter
+                .layout
+                .events()
+                .map(|(_, event)| Entry {
+                    key: Some(emitter.schema.events[event.event].name.as_ref().into()),
+                    value: ast.name(writer_name(emitter, event)),
+                })
+                .collect();
+            ast.table(entries, TableStyle::EntryPerLine)
+        }
     };
     let entries = vec![
-        entry(b, "NewStream"),
-        entry(b, "SetOnFull"),
-        entry(b, "IsEmpty"),
-        entry(b, "Finish"),
-        entry(b, "Append"),
+        entry(ast, "NewStream"),
+        entry(ast, "SetOnFull"),
+        entry(ast, "IsEmpty"),
+        entry(ast, "Finish"),
+        entry(ast, "Append"),
         Entry { key: Some("Write".into()), value: writers },
-        entry(b, "ReadOnServer"),
-        entry(b, "ReadOnClient"),
-        Entry { key: Some("ServerHandlers".into()), value: b.fixed("SERVER_HANDLERS") },
-        Entry { key: Some("ClientHandlers".into()), value: b.fixed("CLIENT_HANDLERS") },
+        entry(ast, "ReadOnServer"),
+        entry(ast, "ReadOnClient"),
+        Entry { key: Some("ServerHandlers".into()), value: ast.fixed("SERVER_HANDLERS") },
+        Entry { key: Some("ClientHandlers".into()), value: ast.fixed("CLIENT_HANDLERS") },
     ];
-    Stmt::Return(vec![b.table(entries, true)])
+    Stmt::Return(vec![ast.table(entries, TableStyle::EntryPerLine)])
 }
 
-fn bind<'a>(b: &Ast<'a>) -> Stmt<'a> {
+fn bind<'a>(ast: &Ast<'a>) -> Stmt<'a> {
     let codec =
-        ["NewStream", "SetOnFull", "IsEmpty", "Finish", "ReadOnServer", "ReadOnClient"].map(|key| entry(b, key));
-    Stmt::Call(b.invoke("Courier.Bind", [b.table(codec, true)]))
+        ["NewStream", "SetOnFull", "IsEmpty", "Finish", "ReadOnServer", "ReadOnClient"].map(|key| entry(ast, key));
+    Stmt::Call(ast.invoke("Courier.Bind", [ast.table(codec, TableStyle::EntryPerLine)]))
 }
 
-fn into_field<'a>(b: &Ast<'a>, function: Stmt<'a>, target: ExprId) -> Stmt<'a> {
+/// `function Name(...)` as `target = function(...)`, for a module that keeps its functions in
+/// tables (`Storage::Tables`).
+fn into_field<'a>(ast: &Ast<'a>, function: Stmt<'a>, target: ExprId) -> Stmt<'a> {
     let Stmt::Function { parameters, returns, body, .. } = function else {
         panic!("only functions become fields");
     };
-    Stmt::Assign(vec![target], vec![b.function(parameters, returns, body)])
+    Stmt::Assign(vec![target], vec![ast.function(parameters, returns, body)])
 }
 
-fn top_level_locals(statements: &[Stmt]) -> usize {
-    statements
-        .iter()
-        .map(|statement| match statement {
-            Stmt::Local(..) | Stmt::Function { .. } => 1,
-            Stmt::Locals(names, ..) => names.len(),
-            Stmt::Declare(names) => names.len(),
-            Stmt::Verbatim(text) => text.lines().filter(|line| line.starts_with("local ")).count(),
-            _ => 0,
-        })
-        .sum()
-}
-
-fn require_runtime<'a>(b: &Ast<'a>, options: &'a Options, front: bool) -> Stmt<'a> {
-    let path = match &options.runtime {
-        Runtime::Bundled if front => b.string("@self/Courier"),
-        Runtime::Bundled => b.string("./Courier"),
-        Runtime::Expression(expression) => b.fixed(expression),
+fn require_runtime<'a>(ast: &Ast<'a>, options: &'a Options, file: ApiFile) -> Stmt<'a> {
+    let path = match (&options.runtime, file) {
+        (Runtime::Bundled, ApiFile::Init) => ast.string("@self/Courier"),
+        (Runtime::Bundled, ApiFile::Implementation) => ast.string("./Courier"),
+        (Runtime::Expression(expression), _) => ast.fixed(expression),
     };
-    local(Name::Fixed("Courier"), b.invoke(REQUIRE, [path]))
+    local(Name::Fixed("Courier"), ast.invoke(REQUIRE, [path]))
 }
 
-fn chunk_tables<'a>(e: &Emitter<'_, 'a>) -> Vec<Stmt<'a>> {
-    let b = e.b;
-    let mut chunks: Vec<Chunk> = e
-        .layout
-        .tails
-        .iter()
-        .filter_map(|tail| match tail {
-            Tail::Array { chunk, .. } => *chunk,
-            _ => None,
-        })
-        .collect();
-    chunks.sort_by_key(|chunk| chunk.base);
-    chunks.dedup();
-    let mut out: Vec<Stmt<'a>> = chunks
-        .into_iter()
-        .map(|chunk| {
-            let entries: Vec<Entry> =
-                (0..chunk.size).map(|count| Entry { key: None, value: b.number(chunk.partial_bits(count)) }).collect();
-            let table = b.table(entries, false);
-            Stmt::Local(b.symbol(super::writer::chunk_table(chunk)), Some("{ number }".into()), Some(table))
-        })
-        .collect();
-    if !out.is_empty() {
-        out.push(Stmt::Blank);
-    }
-    out
-}
-
-fn runtime_types<'a>(e: &Emitter<'_, 'a>, front: bool) -> Vec<Stmt<'a>> {
+fn runtime_types<'a>(emitter: &Emitter<'_, 'a>, file: ApiFile) -> Vec<Stmt<'a>> {
     let mut out = vec![alias("Future", "<T...>", TypeBody::Inline("Courier.Future<T...>".into())), Stmt::Blank];
-    out.extend(middleware_types(e, front));
+    out.extend(middleware_types(emitter, file));
     out
 }
 
 fn front<'a>(schema: &'a Schema<'a>, layout: &Layout<'a>, options: &'a Options, api_type: Stmt<'a>) -> String {
-    let b = Ast::default();
-    let e = Emitter::new(schema, layout, &b);
-    let mut out = vec![Stmt::Verbatim("--!strict\n".into()), Stmt::Blank, require_runtime(&b, options, true)];
-    let implementation = b.invoke(REQUIRE, [b.string("@self/Implementation")]);
+    let ast = Ast::default();
+    let emitter = Emitter::new(schema, layout, &ast);
+    let mut out =
+        vec![Stmt::Verbatim("--!strict\n".into()), Stmt::Blank, require_runtime(&ast, options, ApiFile::Init)];
+    let implementation = ast.invoke(REQUIRE, [ast.string("@self/Implementation")]);
     out.push(local(Name::Fixed("Implementation"), implementation));
     out.push(Stmt::Blank);
-    out.extend(runtime_types(&e, true));
+    out.extend(runtime_types(&emitter, ApiFile::Init));
     out.extend(schema_types(schema));
     out.push(api_type);
     out.push(Stmt::Blank);
-    out.push(Stmt::Return(vec![b.cast(b.cast(b.fixed("Implementation"), "any"), "Api")]));
-    print(&b.finish(), &out)
+    out.push(Stmt::Return(vec![ast.cast(ast.cast(ast.fixed("Implementation"), "any"), "Api")]));
+    print(&ast.finish(), &out)
 }
 
 fn implementation<'a>(
@@ -277,17 +287,16 @@ fn implementation<'a>(
     layout: &Layout<'a>,
     options: &'a Options,
 ) -> Result<(String, Option<Stmt<'a>>), Error> {
-    let b = Ast::default();
-    let e = Emitter::new(schema, layout, &b);
-    let (mut out, mut api_type) = assemble(&e, options, false);
-    if top_level_locals(&out) >= MAX_LOCALS {
-        (out, api_type) = assemble(&e, options, true);
+    let ast = Ast::default();
+    let emitter = Emitter::new(schema, layout, &ast);
+    let (mut out, mut api_type) = assemble(&emitter, options, Storage::Locals);
+    if !Usage::of(&ast, &[], &out).fits() {
+        (out, api_type) = assemble(&emitter, options, Storage::Tables);
     }
-    let needed = top_level_locals(&out);
-    if needed >= MAX_LOCALS {
-        return Err(Error::TooManyLocals { needed });
+    if let Some(oversized) = limits::check(&ast, &out).into_iter().next() {
+        return Err(too_large(oversized));
     }
-    let text = print(&b.finish(), &out);
+    let text = print(&ast.finish(), &out);
     let lines = text.bytes().filter(|&byte| byte == b'\n').count();
     if lines > MAX_CHECKED_LINES || longest_function(&text) > MAX_CHECKED_FUNCTION {
         return Ok((text.replacen("--!strict", "--!nocheck", 1), api_type));
@@ -295,54 +304,82 @@ fn implementation<'a>(
     Ok((text, api_type))
 }
 
-fn assemble<'a>(e: &Emitter<'_, 'a>, options: &'a Options, spill: bool) -> (Vec<Stmt<'a>>, Option<Stmt<'a>>) {
-    let (mode, b) = (options.mode, e.b);
+/// The error for a function over Luau's limits. The module's own top level is over them only
+/// when it has too many locals even with its functions in tables.
+fn too_large(oversized: Oversized) -> Error {
+    let Usage { locals, registers, .. } = oversized.usage;
+    match oversized.function {
+        None if locals > MAX_LOCALS => Error::TooManyLocals { needed: locals as usize },
+        None => Error::FunctionTooLarge { function: "at the module's top level".into(), locals, registers },
+        Some(function) => Error::FunctionTooLarge { function, locals, registers },
+    }
+}
+
+/// The module's statements, and in `Api` mode the `Api` type for `init.luau`.
+fn assemble<'a>(
+    emitter: &Emitter<'_, 'a>,
+    options: &'a Options,
+    storage: Storage,
+) -> (Vec<Stmt<'a>>, Option<Stmt<'a>>) {
+    let (mode, ast) = (options.mode, emitter.ast);
     let mut out = vec![Stmt::Verbatim("--!strict\n--!native\n--!optimize 2\n".into()), Stmt::Blank];
     if mode == Mode::Api {
-        out.push(require_runtime(b, options, false));
+        out.push(require_runtime(ast, options, ApiFile::Implementation));
         out.push(Stmt::Blank);
-        out.extend(runtime_types(e, false));
+        out.extend(runtime_types(emitter, ApiFile::Implementation));
     }
-    out.extend(declarations(e, mode));
-    out.extend(runtime(e.layout, e.schema, mode));
-    out.extend(chunk_tables(e));
-    if spill {
-        out.push(Stmt::Local(Name::Fixed("READERS"), Some("{ [string]: any }".into()), Some(b.table([], false))));
+    out.extend(declarations(emitter, mode));
+    out.extend(runtime(emitter.layout, emitter.schema, mode));
+    out.extend(chunk_tables(emitter));
+    if storage == Storage::Tables {
+        out.push(Stmt::Local(
+            Name::Fixed("READERS"),
+            Some("{ [string]: any }".into()),
+            Some(ast.table([], TableStyle::OneLine)),
+        ));
         if mode == Mode::Codec {
-            out.push(Stmt::Local(Name::Fixed("WRITERS"), Some("{ [string]: any }".into()), Some(b.table([], false))));
+            out.push(Stmt::Local(
+                Name::Fixed("WRITERS"),
+                Some("{ [string]: any }".into()),
+                Some(ast.table([], TableStyle::OneLine)),
+            ));
         }
         out.push(Stmt::Blank);
     }
-    let field = |function, target| into_field(b, function, target);
+    let field = |function, target| into_field(ast, function, target);
     if mode == Mode::Api {
-        out.extend(bindings(e));
+        out.extend(bindings(emitter));
     } else {
-        for (_, event) in e.layout.events() {
-            let written = writer(e, event, spill);
-            let name: &'a str = &e.schema.events[event.event].name;
-            out.push(if spill { field(written, b.field(b.fixed("WRITERS"), name)) } else { written });
+        for (_, event) in emitter.layout.events() {
+            let written = writer(emitter, event, storage);
+            let name: &'a str = &emitter.schema.events[event.event].name;
+            out.push(match storage {
+                Storage::Tables => field(written, ast.field(ast.fixed("WRITERS"), name)),
+                Storage::Locals => written,
+            });
             out.push(Stmt::Blank);
         }
     }
-    for direction in &e.layout.directions {
-        out.extend(Reader::new(e, direction.from, mode, spill).readers(direction, field));
+    for direction in &emitter.layout.directions {
+        out.extend(Reader::new(emitter, direction.from, mode, storage).readers(direction, field));
     }
     match mode {
         Mode::Codec => {
-            out.push(codec_exports(e, spill));
+            out.push(codec_exports(emitter, storage));
             (out, None)
         }
         Mode::Api => {
-            let (alias, table) = api(e);
+            let (alias, table) = api(emitter);
             out.extend([alias.clone(), Stmt::Blank]);
             out.extend(table);
-            out.extend([Stmt::Blank, bind(b), Stmt::Blank]);
-            out.push(Stmt::Return(vec![b.fixed("API")]));
+            out.extend([Stmt::Blank, bind(ast), Stmt::Blank]);
+            out.push(Stmt::Return(vec![ast.fixed("API")]));
             (out, Some(alias))
         }
     }
 }
 
+/// The most lines of any function in printed Luau, found by indentation.
 fn longest_function(text: &str) -> usize {
     let mut open: Vec<(usize, usize)> = Vec::new();
     let mut longest = 0;
