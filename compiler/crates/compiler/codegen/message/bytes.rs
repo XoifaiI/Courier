@@ -3,6 +3,7 @@
 
 use super::read::{ReadContext, Reader};
 use super::write::Writer;
+use crate::codegen::pieces::Piece;
 use crate::layout::{BytesKind, Count, PathId};
 use crate::luau::builtins::{COPY, CREATE, READSTRING, RSHIFT, WRITESTRING};
 use crate::luau::{Block, ExprId, Name, Stmt, assign, decrease, local, when};
@@ -46,7 +47,10 @@ impl<'a> Writer<'_, '_, 'a> {
     /// few bytes past the cursor, and must not touch the strings.
     pub(super) fn limit_at_top(&self) -> Block<'a> {
         let ast = self.emitter.ast;
-        vec![assign(ast.fixed("Limit"), ast.sub(ast.mul(ast.fixed("Top"), ast.number(8)), ast.fixed("GAP")))]
+        vec![assign(
+            ast.fixed("Limit"),
+            ast.sub(ast.mul(ast.fixed("Top"), ast.number(8)), self.emitter.piece(Piece::Gap)),
+        )]
     }
 
     /// Copies the string or buffer at `path` to `Top`.

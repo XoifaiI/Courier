@@ -7,11 +7,11 @@
 use super::numbers::{IdCodes, bits_for, float_steps, mask, rotation_steps};
 use super::packing::{Chunk, group_bits, groups};
 use super::types::{
-    BytesKind, Codec, Count, Digit, Direction, EventLayout, Group, GroupId, InstanceKind, Layout, Leaf, LeafKind,
-    LeafSlot, Node, NodeId, Path, PathId, Shape, ShapeField, ShapeId, Tail, TailSlot,
+    BytesKind, Channel, Codec, Count, Digit, EventLayout, Group, GroupId, InstanceKind, Layout, Leaf, LeafKind,
+    LeafSlot, Node, NodeId, Path, PathId, Remote, Shape, ShapeField, ShapeId, Tail, TailSlot,
 };
 use crate::error::{Error, LayoutError};
-use crate::schema::{Bounds, Field, Schema, Side, Type, TypeId, UnionId};
+use crate::schema::{Bounds, Event, Field, Schema, Side, Type, TypeId, UnionId};
 
 /// The Exp-Golomb order of a coded count: strings and buffers tend to be longer than lists.
 const BYTES_K: u32 = 3;
@@ -25,32 +25,10 @@ const MAX_UNALIGNED_ITEMS: u32 = 64;
 pub fn layout<'a>(schema: &'a Schema) -> Result<Layout<'a>, Error> {
     let mut builder = Builder::new(schema);
     for from in Side::BOTH {
-        let events: Vec<usize> = (0..schema.events.len()).filter(|index| schema.events[*index].from == from).collect();
-        let ids = IdCodes::new(events.len() as u64);
-        let mut laid = Vec::with_capacity(events.len());
-        for (position, &index) in events.iter().enumerate() {
-            let event = &schema.events[index];
-            let (code, code_bits) = ids.code(position as u32 + 1);
-            let aligned = event.fields.iter().any(|field| holds_long_list(schema, field.ty));
-            builder.trail.push(&event.name);
-            builder.aligned = aligned;
-            let base = builder.path(None, None);
-            // An aligned event's id goes before the padding, not in its head.
-            let offset = if aligned { 0 } else { code_bits };
-            let node = builder.node(offset, base, |builder, base| builder.fields(&event.fields, base))?;
-            builder.trail.pop();
-            laid.push(EventLayout {
-                event: index,
-                id: position as u32 + 1,
-                code,
-                code_bits,
-                aligned,
-                reliable: event.reliable,
-                role: event.role,
-                node,
-            });
+        for remote in Remote::BOTH {
+            let channel = builder.channel(from, remote)?;
+            builder.layout.channels.push(channel);
         }
-        builder.layout.directions.push(Direction { from, ids, events: laid });
     }
     Ok(builder.layout)
 }
@@ -169,6 +147,37 @@ impl<'a> Builder<'a> {
             trail: Vec::new(),
             aligned: false,
         }
+    }
+
+    /// Lays out the events `from` sends over `remote`, numbered among themselves.
+    fn channel(&mut self, from: Side, remote: Remote) -> Result<Channel, Error> {
+        let schema = self.schema;
+        let sent = |event: &Event| event.from == from && Remote::of(event) == remote;
+        let events: Vec<usize> = (0..schema.events.len()).filter(|index| sent(&schema.events[*index])).collect();
+        let ids = IdCodes::new(events.len() as u64);
+        let mut laid = Vec::with_capacity(events.len());
+        for (position, &index) in events.iter().enumerate() {
+            let event = &schema.events[index];
+            let (code, code_bits) = ids.code(position as u32 + 1);
+            let aligned = event.fields.iter().any(|field| holds_long_list(schema, field.ty));
+            self.trail.push(&event.name);
+            self.aligned = aligned;
+            let base = self.path(None, None);
+            // An aligned event's id goes before the padding, not in its head.
+            let offset = if aligned { 0 } else { code_bits };
+            let node = self.node(offset, base, |builder, base| builder.fields(&event.fields, base))?;
+            self.trail.pop();
+            laid.push(EventLayout {
+                event: index,
+                id: position as u32 + 1,
+                code,
+                code_bits,
+                aligned,
+                role: event.role,
+                node,
+            });
+        }
+        Ok(Channel { from, remote, ids, events: laid })
     }
 
     fn path(&mut self, parent: Option<PathId>, field: Option<&'a str>) -> PathId {
@@ -292,9 +301,10 @@ impl<'a> Builder<'a> {
                 Ok(Count::Head { leaf, min: bounds.min, max })
             }
             None => {
+                debug_assert_eq!(bounds.min, 0, "a count with no maximum has no minimum");
                 // The shortest code, for a count of 0.
                 self.current().min_bits += k + 1;
-                Ok(Count::Coded { k, max: None })
+                Ok(Count::Coded { k })
             }
         }
     }
@@ -512,18 +522,34 @@ mod tests {
     fn heads_pack_after_the_event_id() {
         let schema = parse("event A from Server { X: u18, F: bool, Y: u14 } event B from Server {}").expect("valid");
         let layout = layout(&schema).expect("lays out");
-        assert_eq!(layout.directions[0].ids, IdCodes { bits: 2, short: 1 });
-        let node = layout.directions[0].events[0].node;
+        assert_eq!(layout.channels[0].ids, IdCodes { bits: 2, short: 1 });
+        let node = layout.channels[0].events[0].node;
         let positions: Vec<(u32, u32)> = layout.leaves(node).iter().map(|leaf| (leaf.position, leaf.bits)).collect();
         assert_eq!(positions, [(2, 18), (20, 1), (21, 14)]);
         assert_eq!(layout.node(node).bits, 35);
     }
 
     #[test]
+    fn each_remote_numbers_its_own_events() {
+        let source = "event A from Client { } event B from Client unreliable { } event C from Client { }";
+        let schema = parse(source).expect("valid");
+        let layout = layout(&schema).expect("lays out");
+        let numbered = |remote: Remote| {
+            let channel =
+                layout.channels.iter().find(|channel| channel.from == Side::Client && channel.remote == remote);
+            let channel = channel.expect("each side has both channels");
+            channel.events.iter().map(|event| (schema.events[event.event].name.as_ref(), event.id)).collect::<Vec<_>>()
+        };
+        assert_eq!(numbered(Remote::Reliable), [("A", 1), ("C", 2)]);
+        assert_eq!(numbered(Remote::Unreliable), [("B", 1)]);
+        assert_eq!(layout.channels.len(), 4, "both remotes of both sides, even with no events");
+    }
+
+    #[test]
     fn nil_folds_into_enum_and_union_tags() {
         let schema = parse("enum E { A, B, C } union U { P, Q } event A from Server { E: E?, U: U? }").expect("valid");
         let layout = layout(&schema).expect("lays out");
-        let node = layout.directions[0].events[0].node;
+        let node = layout.channels[0].events[0].node;
         let bits: Vec<u32> = layout.leaves(node).iter().map(|leaf| leaf.bits).collect();
         assert_eq!(bits, [2, 2]);
         assert!(matches!(layout.leaves(node)[0].kind, LeafKind::Value(Codec::Enum { optional: true, .. })));
@@ -533,7 +559,7 @@ mod tests {
     fn counts_are_fixed_in_the_head_or_coded() {
         let schema = parse("event A from Server { F: u8[3], H: u8[2..9], C: u8[] }").expect("valid");
         let layout = layout(&schema).expect("lays out");
-        let node = layout.directions[0].events[0].node;
+        let node = layout.channels[0].events[0].node;
         let counts: Vec<Count> = layout
             .tails(node)
             .iter()
@@ -544,13 +570,9 @@ mod tests {
             .collect();
         assert_eq!(
             counts,
-            [
-                Count::Fixed(3),
-                Count::Head { leaf: LeafSlot(0), min: 2, max: 9 },
-                Count::Coded { k: ARRAY_K, max: None }
-            ]
+            [Count::Fixed(3), Count::Head { leaf: LeafSlot(0), min: 2, max: 9 }, Count::Coded { k: ARRAY_K }]
         );
-        assert!(layout.directions[0].events[0].aligned);
+        assert!(layout.channels[0].events[0].aligned);
         assert_eq!(layout.node(node).min_bits, 3 + 24 + 3);
     }
 
@@ -558,7 +580,7 @@ mod tests {
     fn doubles_take_two_words_and_maps_a_tail() {
         let schema = parse("event A from Server { D: f64, M: map(u8, bool, ..4) }").expect("valid");
         let layout = layout(&schema).expect("lays out");
-        let node = layout.directions[0].events[0].node;
+        let node = layout.channels[0].events[0].node;
         let bits: Vec<u32> = layout.leaves(node).iter().map(|leaf| leaf.bits).collect();
         assert_eq!(bits, [32, 32, 3]);
         assert!(matches!(layout.tails(node)[0], Tail::Map { count: Count::Head { min: 0, max: 4, .. }, .. }));
@@ -568,7 +590,7 @@ mod tests {
     fn optional_paths_share_the_inner_node_base() {
         let schema = parse("struct P { X: u8 } event A from Server { O: P? }").expect("valid");
         let layout = layout(&schema).expect("lays out");
-        let node = layout.directions[0].events[0].node;
+        let node = layout.channels[0].events[0].node;
         let Tail::Optional { path, node: inner, .. } = layout.tails(node)[0] else { panic!("an optional") };
         assert_eq!(layout.node(inner).base, path);
         assert_eq!(layout.leaves(inner)[0].path, PathId(path.0 + 1));

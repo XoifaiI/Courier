@@ -1,9 +1,14 @@
 //! Runs the generated Luau. Each schema in `tests/schemas` is compiled in codec mode and handed
 //! to `round_trip/harness.luau`, which writes random messages, reads them back and compares,
-//! then feeds the readers damaged frames and checks that nothing invalid reaches a handler.
+//! then feeds the readers damaged frames and checks that nothing invalid reaches a handler. The
+//! harness runs twice, interpreted and as native code, since the two can differ.
+//!
+//! Every file of both modes is also compiled to native code for x64 and ARM, which fails if
+//! any function cannot be: Luau would quietly run it interpreted instead.
 //!
 //! The harness needs a Luau interpreter: the `LUAU` environment variable names one, or `luau`
-//! must be on `PATH`. `COURIER_SEED` and `COURIER_ROUNDS` repeat or lengthen a run.
+//! must be on `PATH`. The native compile needs `luau-compile`, named by `LUAU_COMPILE` or found
+//! on `PATH`. `COURIER_SEED` and `COURIER_ROUNDS` repeat or lengthen a run.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -21,6 +26,29 @@ const DEFAULT_ROUNDS: u32 = 300;
 fn luau() -> PathBuf {
     env::var_os("LUAU").map_or_else(|| PathBuf::from("luau"), PathBuf::from)
 }
+
+fn luau_compile() -> PathBuf {
+    env::var_os("LUAU_COMPILE").map_or_else(|| PathBuf::from("luau-compile"), PathBuf::from)
+}
+
+/// How the harness runs the generated code.
+#[derive(Debug, Clone, Copy)]
+enum Execution {
+    Interpreted,
+    Native,
+}
+
+impl Execution {
+    fn flags(self) -> &'static [&'static str] {
+        match self {
+            Execution::Interpreted => &[],
+            Execution::Native => &["--codegen", "-O2"],
+        }
+    }
+}
+
+/// The machines native code is compiled for.
+const TARGETS: [&str; 2] = ["x64_ms", "a64"];
 
 fn setting<T: std::str::FromStr>(name: &str, default: T) -> T {
     match env::var(name) {
@@ -117,9 +145,10 @@ fn events(schema: &Schema) -> String {
         .iter()
         .map(|event| {
             format!(
-                "{{ Name = \"{}\", FromClient = {}, Fields = {} }}",
+                "{{ Name = \"{}\", FromClient = {}, Reliable = {}, Fields = {} }}",
                 event.name,
                 event.from == Side::Client,
+                event.reliable,
                 fields(schema, &event.fields)
             )
         })
@@ -147,70 +176,202 @@ fn driver(name: &str, schema: &Schema, generated: &str) -> String {
     )
 }
 
-fn round_trip(name: &str) {
+fn load(name: &str) -> String {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("schemas");
-    let source = fs::read_to_string(folder.join(format!("{name}.courier"))).expect("the test schema exists");
+    fs::read_to_string(folder.join(format!("{name}.courier"))).expect("the test schema exists")
+}
+
+/// Round trips a schema both ways and checks that all its generated code compiles natively.
+fn check(name: &str, source: &str) {
     let file_name = format!("{name}.courier");
-    let schema = parse_unit(&[(file_name.as_str(), source.as_str())]).expect("the test schema parses");
+    let schema = parse_unit(&[(file_name.as_str(), source)]).expect("the test schema parses");
     let options = Options { mode: Mode::Codec, runtime: Runtime::Bundled };
     let files = compile_schema(&schema, &options).expect("the test schema compiles");
     let [generated] = files.as_slice() else { panic!("codec mode writes one file") };
+    for execution in [Execution::Interpreted, Execution::Native] {
+        round_trip(name, &schema, &generated.text, execution);
+    }
+    for mode in [Mode::Codec, Mode::Api] {
+        let options = Options { mode, runtime: Runtime::Bundled };
+        for file in compile_schema(&schema, &options).expect("the test schema compiles") {
+            compiles_natively(name, mode, file.path, &file.text);
+        }
+    }
+}
 
+fn round_trip(name: &str, schema: &Schema, generated: &str, execution: Execution) {
     let script = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("round_trip_{name}.luau"));
-    fs::write(&script, driver(name, &schema, &generated.text)).expect("the driver script is written");
-    let output = Command::new(luau()).arg(&script).output().unwrap_or_else(|problem| {
+    fs::write(&script, driver(name, schema, generated)).expect("the driver script is written");
+    let output = Command::new(luau()).args(execution.flags()).arg(&script).output().unwrap_or_else(|problem| {
         panic!("could not run luau ({problem}); set LUAU to a Luau interpreter or put luau on PATH")
     });
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success() && stdout.contains(&format!("ok {name}")),
-        "the round trip of {name} failed; rerun with the same COURIER_SEED to repeat it, script at {}\n{stdout}\n{stderr}",
+        "the {execution:?} round trip of {name} failed; rerun with the same COURIER_SEED to repeat it, script at {}\n{stdout}\n{stderr}",
         script.display()
     );
 }
 
+/// Compiles one generated file to native code for each target, and fails if any function was
+/// left to the interpreter or the register allocator gave up.
+fn compiles_natively(name: &str, mode: Mode, path: &str, text: &str) {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("native_{name}_{mode:?}"));
+    fs::create_dir_all(&folder).expect("the native folder is created");
+    let file_name = if path.is_empty() { "Codec.luau" } else { path };
+    let file = folder.join(file_name);
+    fs::write(&file, text).expect("the generated file is written");
+    for target in TARGETS {
+        let stats = folder.join(format!("{file_name}.{target}.json"));
+        let output = Command::new(luau_compile())
+            .args(["--record-stats=function", "--codegennull", "-O2", "-t1"])
+            .args(["--vector-lib=Vector3", "--vector-ctor=new", "--vector-type=Vector3"])
+            .arg(format!("--target={target}"))
+            .arg(format!("--stats-file={}", stats.display()))
+            .arg(&file)
+            .output()
+            .unwrap_or_else(|problem| {
+                panic!("could not run luau-compile ({problem}); set LUAU_COMPILE or put luau-compile on PATH")
+            });
+        let where_ = format!("{name} ({mode:?}) {file_name} for {target}");
+        assert!(output.status.success(), "{where_} does not compile:\n{}", String::from_utf8_lossy(&output.stderr));
+        let text = fs::read_to_string(&stats).expect("luau-compile writes its stats");
+        let all: serde_json::Value = serde_json::from_str(&text).expect("the stats are JSON");
+        let lower = &all.as_object().and_then(|files| files.values().next()).expect("stats for the file")["lowerStats"];
+        for problem in ["skippedFunctions", "regAllocErrors", "loweringErrors"] {
+            let count = lower[problem].as_u64().expect("a count in the stats");
+            assert_eq!(count, 0, "{where_}: {problem} is {count}; stats at {}", stats.display());
+        }
+    }
+}
+
+/// How many events `hundreds` generates.
+const HUNDREDS: u32 = 300;
+
+/// A schema of `count` small events, enough for each mode to keep its functions in tables.
+fn hundreds_of_events(count: u32) -> String {
+    (1..=count)
+        .map(|index| {
+            let side = if index % 2 == 0 { "Client" } else { "Server" };
+            format!(
+                "event Message{index} from {side} {{ Value: u{}, Text: string(..{}) }}\n",
+                index % 20 + 1,
+                index % 7 + 1
+            )
+        })
+        .collect()
+}
+
 #[test]
 fn scalars() {
-    round_trip("Scalars");
+    check("Scalars", &load("Scalars"));
 }
 
 #[test]
 fn unions() {
-    round_trip("Unions");
+    check("Unions", &load("Unions"));
 }
 
 #[test]
 fn arrays() {
-    round_trip("Arrays");
+    check("Arrays", &load("Arrays"));
 }
 
 #[test]
 fn maps() {
-    round_trip("Maps");
+    check("Maps", &load("Maps"));
 }
 
 #[test]
 fn instances() {
-    round_trip("Instances");
+    check("Instances", &load("Instances"));
 }
 
 #[test]
 fn functions() {
-    round_trip("Functions");
+    check("Functions", &load("Functions"));
 }
 
 #[test]
 fn wide() {
-    round_trip("Wide");
+    check("Wide", &load("Wide"));
 }
 
 #[test]
 fn many() {
-    round_trip("Many");
+    check("Many", &load("Many"));
 }
 
 #[test]
 fn bench() {
-    round_trip("Bench");
+    check("Bench", &load("Bench"));
+}
+
+#[test]
+fn hundreds() {
+    let source = hundreds_of_events(HUNDREDS);
+    let schema = parse_unit(&[("Hundreds.courier", source.as_str())]).expect("the generated schema parses");
+    let options = Options { mode: Mode::Api, runtime: Runtime::Bundled };
+    let files = compile_schema(&schema, &options).expect("the generated schema compiles");
+    assert!(
+        files.iter().any(|file| file.text.contains("READERS.")),
+        "{HUNDREDS} events should be enough for the API to keep its functions in tables"
+    );
+    check("Hundreds", &source);
+}
+
+/// Declarations whose names differ only in case each keep their own generated tables.
+const NAMES_BY_CASE: &str = "
+enum AB { One, Two }
+enum aB { Three, Four }
+enum Large { L1, L2, L3, L4, L5, L6, L7, L8, L9 }
+enum lARGE { M1, M2, M3, M4, M5, M6, M7, M8, M9 }
+union Uv { U1, U2, U3, U4, U5, U6, U7, U8, U9 { Value: u8 } }
+union uV { V1, V2, V3, V4, V5, V6, V7, V8, V9 { Other: u8 } }
+event Ping from Client { First: AB, Second: aB, Third: Large, Fourth: lARGE, Fifth: Uv, Sixth: uV }
+";
+
+#[test]
+fn names_differing_only_in_case() {
+    check("NamesByCase", NAMES_BY_CASE);
+}
+
+/// Fields named after what the generated code itself uses: its runtime functions, its fixed
+/// locals, a temporary's shape, an enum's table and Luau's libraries.
+const FIELDS_NAMED_LIKE_THE_RUNTIME: &str = "
+enum Weapon { Sword, Bow }
+event Clash from Server {
+    Overflow: u8, AppendTo: u8, Broadcast: u8, AppendBits: u8, Peek: u8, Full: u8,
+    PackCFrame: cframe(-500..500, 0.01, 0.5), UnpackRotation: u8, StreamInstances: u8, NewHandle: u8, Part: Instance,
+    Stream: u8, Cursor: u8, S12: u8, W0: u8, Weapon_NAMES: u8, EMPTY_HANDLE: u8,
+    bit32: u8, buffer: u8, math: u8, error: u8, Kind: Weapon, Items: u32[], Text: string,
+}
+event Back from Client {
+    Sender: u8, Source: u8, Frame: u8, Received: u8, ByteCursor: u8, Instances: u8, Valid: u8,
+    ReadReliableOnServer: u8, WriteCoded: u8, ReadCoded: u8, Items: u16[], Text: string,
+}
+";
+
+#[test]
+fn fields_named_like_the_runtime() {
+    check("FieldsNamedLikeTheRuntime", FIELDS_NAMED_LIKE_THE_RUNTIME);
+}
+
+/// Events named so their writers and readers are spelled like the runtime's functions, the
+/// frame readers, or another declaration's table: `ReliableOnServer` reads as
+/// `ReadReliableOnServer`, and `A_NAMES` as `ReadA_NAMES`, the names of the enum `ReadA`.
+const EVENTS_NAMED_LIKE_THE_RUNTIME: &str = "
+enum ReadA { One, Two }
+union WriteB { U1, U2, U3, U4, U5, U6, U7, U8, U9 { Value: u8 } }
+event Coded from Client { Items: u8[], Kind: ReadA }
+event ReliableOnServer from Client { Value: u8, Items: u16[] }
+event UnreliableOnClient from Server unreliable { Value: u8, Items: u16[] }
+event A_NAMES from Server { Kind: ReadA, Items: u8[] }
+event B_INDEX from Client { Choice: WriteB, Items: u8[] }
+";
+
+#[test]
+fn events_named_like_the_runtime() {
+    check("EventsNamedLikeTheRuntime", EVENTS_NAMED_LIKE_THE_RUNTIME);
 }

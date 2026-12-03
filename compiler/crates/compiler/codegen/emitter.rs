@@ -1,11 +1,14 @@
 //! What one module's generation shares, and the state of the function being generated.
 //!
+//! The module's state is which runtime pieces its code used (`pieces`).
+//!
 //! A function's state is its temporary names, which node values are bound to which Luau
 //! names, and every field read it emitted. When the function is done, `hoist` turns each
 //! field read repeated in one scope into a local, so `Item.Position.X` is looked up once.
 
 use std::cell::{Cell, RefCell};
 
+use super::pieces::{Piece, Pieces};
 use crate::layout::{Layout, PathId};
 use crate::luau::{Ast, Block, Expr, ExprId, Name, Stmt, local};
 use crate::schema::Schema;
@@ -39,6 +42,8 @@ pub struct Emitter<'e, 'a> {
     pub schema: &'a Schema<'a>,
     pub layout: &'e Layout<'a>,
     pub ast: &'e Ast<'a>,
+    pieces: Cell<Pieces>,
+    map_power: Cell<u32>,
     temporaries: Cell<u32>,
     bases: RefCell<Vec<(PathId, Base<'a>)>>,
     reads: RefCell<Vec<FieldRead>>,
@@ -52,6 +57,8 @@ impl<'e, 'a> Emitter<'e, 'a> {
             schema,
             layout,
             ast,
+            pieces: Cell::default(),
+            map_power: Cell::new(0),
             temporaries: Cell::new(0),
             bases: RefCell::default(),
             reads: RefCell::default(),
@@ -70,6 +77,29 @@ impl<'e, 'a> Emitter<'e, 'a> {
 
     pub fn fixed(&self, name: &'a str) -> ExprId {
         self.ast.fixed(name)
+    }
+
+    /// The runtime's `piece`, which the module now declares.
+    pub fn piece(&self, piece: Piece) -> ExprId {
+        self.pieces.set(self.pieces.get().with(piece));
+        self.ast.fixed(piece.name())
+    }
+
+    /// A call of the runtime's function `piece`.
+    pub fn call(&self, piece: Piece, arguments: impl IntoIterator<Item = ExprId>) -> ExprId {
+        self.ast.call(self.piece(piece), arguments)
+    }
+
+    /// `MAP_TEMPLATES`, made ready for tables of up to `2^power` entries.
+    pub fn map_templates(&self, power: u32) -> ExprId {
+        self.map_power.set(self.map_power.get().max(power));
+        self.piece(Piece::MapTemplates)
+    }
+
+    /// The runtime pieces the module's code used so far, and the largest power of two its
+    /// maps' tables are made ready for.
+    pub fn used(&self) -> (Pieces, u32) {
+        (self.pieces.get(), self.map_power.get())
     }
 
     pub fn begin_function(&self) {
@@ -100,7 +130,7 @@ impl<'e, 'a> Emitter<'e, 'a> {
             panic!("path {path:?} is a node's value with nothing bound to it");
         };
         if let Some(Base::Parameters) = self.base(parent) {
-            return self.ast.fixed(field);
+            return self.ast.name(Name::Field(field));
         }
         let object = self.read(parent);
         let expr = self.ast.field(object, field);

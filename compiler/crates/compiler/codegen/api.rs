@@ -6,8 +6,9 @@ use super::luau_types::{
 };
 use super::message::{handlers_table, writer, writer_name};
 use super::module::{ApiFile, Mode, Storage};
-use crate::layout::EventLayout;
-use crate::luau::builtins::{ERROR, LEN};
+use super::pieces::Piece;
+use crate::layout::{EventLayout, Remote};
+use crate::luau::builtins::ERROR;
 use crate::luau::{Block, Entry, ExprId, Name, Parameter, Stmt, TableStyle, TypeBody, assign, local, when};
 use crate::schema::{CALL_ID, ERROR_REASON, Field, FunctionId, RESULT_ERROR, RESULT_OK, Role, Side, UNION_TAG};
 
@@ -26,19 +27,6 @@ const PICK_CALL: &str = concat!(
     "\terror(\"Call takes an event's name in quotes\")\n",
     "end\n",
 );
-
-/// The stream an event's messages go out on.
-#[derive(Debug, Clone, Copy)]
-enum Channel {
-    Reliable,
-    Unreliable,
-}
-
-impl Channel {
-    fn of(event: &EventLayout) -> Channel {
-        if event.reliable { Channel::Reliable } else { Channel::Unreliable }
-    }
-}
 
 /// The players a server method fires an event to.
 #[derive(Debug, Clone, Copy)]
@@ -110,7 +98,7 @@ impl<'a> Api<'_, '_, 'a> {
     }
 
     fn names(&self, fields: &'a [Field<'a>]) -> Vec<ExprId> {
-        fields.iter().map(|field| self.emitter.ast.fixed(&field.name)).collect()
+        fields.iter().map(|field| self.emitter.ast.name(Name::Field(&field.name))).collect()
     }
 
     fn write_call(&self, event: &EventLayout, stream: ExprId, arguments: Vec<ExprId>) -> Stmt<'a> {
@@ -141,27 +129,32 @@ impl<'a> Api<'_, '_, 'a> {
         when(wrong, vec![self.wrong_side(what, side)])
     }
 
-    /// The channel's index in a player's or the client's streams.
-    fn stream_index(&self, channel: Channel) -> ExprId {
-        let index = match channel {
-            Channel::Reliable => 1,
-            Channel::Unreliable => 2,
+    /// The remote the event's messages go out on.
+    fn remote(&self, event: &EventLayout) -> Remote {
+        Remote::of(&self.emitter.schema.events[event.event])
+    }
+
+    /// The remote's index in a player's or the client's streams.
+    fn stream_index(&self, remote: Remote) -> ExprId {
+        let index = match remote {
+            Remote::Reliable => 1,
+            Remote::Unreliable => 2,
         };
         self.emitter.ast.number(index)
     }
 
-    /// The client's stream for `channel`, as the local `Stream`; on the server there is none,
+    /// The client's stream for `remote`, as the local `Stream`; on the server there is none,
     /// and `what` raises.
-    fn client_stream(&self, what: &str, channel: Channel) -> Block<'a> {
+    fn client_stream(&self, what: &str, remote: Remote) -> Block<'a> {
         let ast = self.emitter.ast;
         vec![
-            local(Name::Fixed("Stream"), ast.index(ast.fixed("CLIENT_STREAMS"), self.stream_index(channel))),
+            local(Name::Fixed("Stream"), ast.index(ast.fixed("CLIENT_STREAMS"), self.stream_index(remote))),
             when(ast.eq(ast.fixed("Stream"), ast.nil()), vec![self.wrong_side(what, Side::Client)]),
         ]
     }
 
-    fn player_stream(&self, streams: ExprId, channel: Channel) -> ExprId {
-        self.emitter.ast.index(streams, self.stream_index(channel))
+    fn player_stream(&self, streams: ExprId, remote: Remote) -> ExprId {
+        self.emitter.ast.index(streams, self.stream_index(remote))
     }
 
     /// `On(Handler)`: sets the event's handler and returns a function that removes it.
@@ -192,29 +185,27 @@ impl<'a> Api<'_, '_, 'a> {
         Method::new("AddMiddleware", vec![Typed::new("Middleware", format!("(Call: {call}) -> ()"))], "() -> ()", body)
     }
 
-    /// `API.AddMiddleware`: adds a middleware to every event this side handles.
+    /// `API.AddMiddleware`: adds a middleware to every event `RECEIVED` names.
     fn add_everywhere(&self) -> ExprId {
         let ast = self.emitter.ast;
-        let adds = |from: Side| {
-            let entries: Vec<Entry> = received(self.emitter)
-                .filter(|event| self.emitter.schema.events[event.event].from == from)
-                .map(|event| {
-                    let record = ast.field(ast.fixed("EVENTS"), self.event_name(event));
-                    Entry { key: None, value: ast.method(record, "AddMiddleware", [ast.fixed("Middleware")]) }
-                })
-                .collect();
-            ast.table(entries, TableStyle::EntryPerLine)
-        };
-        let removers = ast.if_else(ast.fixed("IS_SERVER"), adds(Side::Client), adds(Side::Server));
+        let removers = ast.fixed("Removers");
         let index = ast.fixed("Index");
+        let event = ast.index(ast.fixed("EVENTS"), ast.fixed("Name"));
+        let added = ast.method(event, "AddMiddleware", [ast.fixed("Middleware")]);
+        let add = Stmt::ForIn(
+            vec![Name::Fixed("Index"), Name::Fixed("Name")],
+            vec![ast.fixed("RECEIVED")],
+            vec![assign(ast.index(removers, index), added)],
+        );
         let remove = Stmt::For(
             Name::Fixed("Index"),
             ast.number(1),
-            ast.length(ast.fixed("Removers")),
-            vec![Stmt::Call(ast.call(ast.index(ast.fixed("Removers"), index), []))],
+            ast.length(removers),
+            vec![Stmt::Call(ast.call(ast.index(removers, index), []))],
         );
         let body = vec![
-            Stmt::Local(Name::Fixed("Removers"), Some("{ () -> () }".into()), Some(removers)),
+            Stmt::Local(Name::Fixed("Removers"), Some("{ () -> () }".into()), Some(ast.table([], TableStyle::OneLine))),
+            add,
             Stmt::Return(vec![self.closure(Vec::new(), "", vec![remove])]),
         ];
         let parameters = vec![Parameter::new(Name::Fixed("Middleware"), "(Call: Calls) -> ()")];
@@ -230,7 +221,7 @@ impl<'a> Api<'_, '_, 'a> {
             return self.server_fires(event, typed);
         }
         let label = self.event_name(event);
-        let mut body = self.client_stream(&format!("{label}.Fire"), Channel::of(event));
+        let mut body = self.client_stream(&format!("{label}.Fire"), self.remote(event));
         body.push(self.write_call(event, ast.fixed("Stream"), self.names(&declared.fields)));
         vec![Method::new("Fire", typed, "", body)]
     }
@@ -257,7 +248,7 @@ impl<'a> Api<'_, '_, 'a> {
     /// Writes the event to the streams of `Streams`, a player's.
     fn write_to_streams(&self, event: &EventLayout) -> Stmt<'a> {
         let fields = &self.emitter.schema.events[event.event].fields;
-        let stream = self.player_stream(self.emitter.ast.fixed("Streams"), Channel::of(event));
+        let stream = self.player_stream(self.emitter.ast.fixed("Streams"), self.remote(event));
         self.write_call(event, stream, self.names(fields))
     }
 
@@ -287,13 +278,12 @@ impl<'a> Api<'_, '_, 'a> {
         }
         let each_write = self.each_player(audience, self.write_to_streams(event));
         body.push(when(self.is_few(audience), vec![each_write, Stmt::Return(Vec::new())]));
-        let kind = self.stream_index(Channel::of(event));
+        let kind = self.stream_index(self.remote(event));
         let first = ast.index(ast.index(ast.fixed("STREAM_LIST"), ast.number(1)), kind);
-        body.push(local(Name::Fixed("Scratch"), ast.invoke("Broadcast", [first])));
+        body.push(local(Name::Fixed("Scratch"), self.emitter.call(Piece::Broadcast, [first])));
         body.push(self.write_call(event, ast.fixed("Scratch"), self.names(&emitter.schema.events[event.event].fields)));
-        body.push(local(Name::Fixed("ScratchEnd"), ast.invoke(LEN, [ast.fixed("Scratch")])));
-        let stream = self.player_stream(ast.fixed("Streams"), Channel::of(event));
-        let append = Stmt::Call(ast.invoke("AppendTo", [stream, ast.fixed("Scratch"), ast.fixed("ScratchEnd")]));
+        let stream = self.player_stream(ast.fixed("Streams"), self.remote(event));
+        let append = Stmt::Call(self.emitter.call(Piece::AppendTo, [stream, ast.fixed("Scratch")]));
         body.push(self.each_player(audience, append));
         body
     }
@@ -345,7 +335,7 @@ impl<'a> Api<'_, '_, 'a> {
         let mut methods = self.fires(event);
         methods.push(self.on(event, &declared.name, receiver, handler));
         methods.push(self.add_middleware(event, &declared.name, receiver));
-        self.object(vec![writer(self.emitter, event, Storage::Locals)], methods)
+        self.object(vec![writer(self.emitter, event, Storage::Locals, Mode::Api)], methods)
     }
 
     /// The function that answers an invoke: the handler's results, or the error it raised,
@@ -360,12 +350,12 @@ impl<'a> Api<'_, '_, 'a> {
                     ast.index(ast.fixed("PLAYER_STREAMS"), ast.cast(ast.fixed("Peer"), "Player")),
                 ),
                 when(ast.eq(ast.fixed("Streams"), ast.nil()), vec![Stmt::Return(Vec::new())]),
-                local(Name::Fixed("Stream"), self.player_stream(ast.fixed("Streams"), Channel::Reliable)),
+                local(Name::Fixed("Stream"), self.player_stream(ast.fixed("Streams"), Remote::Reliable)),
             ],
             Side::Server => {
                 vec![local(
                     Name::Fixed("Stream"),
-                    ast.index(ast.fixed("CLIENT_STREAMS"), self.stream_index(Channel::Reliable)),
+                    ast.index(ast.fixed("CLIENT_STREAMS"), self.stream_index(Remote::Reliable)),
                 )]
             }
         };
@@ -376,11 +366,12 @@ impl<'a> Api<'_, '_, 'a> {
         };
         let mut succeeded = Vec::new();
         if !results.is_empty() {
-            let names = results.iter().map(|field| Name::Fixed(&field.name)).collect();
+            let names = results.iter().map(|field| Name::Field(&field.name)).collect();
             succeeded.push(Stmt::Locals(names, None, ast.vararg()));
         }
-        let fields =
-            results.iter().map(|field| Entry { key: Some(field.name.as_ref().into()), value: ast.fixed(&field.name) });
+        let fields = results
+            .iter()
+            .map(|field| Entry { key: Some(field.name.as_ref().into()), value: ast.name(Name::Field(&field.name)) });
         succeeded.push(self.write_call(
             reply,
             ast.fixed("Stream"),
@@ -417,7 +408,7 @@ impl<'a> Api<'_, '_, 'a> {
             self.closure(parameters, "", vec![self.write_call(request, stream, all)])
         };
         let (invoke_parameters, invoke_body) = if declared.from == Side::Client {
-            let mut body = self.client_stream(&format!("{label}.Invoke"), Channel::Reliable);
+            let mut body = self.client_stream(&format!("{label}.Invoke"), Remote::Reliable);
             let invoked = ast.invoke("INVOKE", [ast.nil(), send(ast.fixed("Stream"))]);
             body.push(Stmt::Return(vec![ast.cast(invoked, "any")]));
             (typed, body)
@@ -425,7 +416,7 @@ impl<'a> Api<'_, '_, 'a> {
             let mut all = vec![Typed::new("Recipient", "Player")];
             all.extend(typed);
             let stream =
-                self.player_stream(ast.index(ast.fixed("PLAYER_STREAMS"), ast.fixed("Recipient")), Channel::Reliable);
+                self.player_stream(ast.index(ast.fixed("PLAYER_STREAMS"), ast.fixed("Recipient")), Remote::Reliable);
             let invoked = ast.invoke("INVOKE", [ast.fixed("Recipient"), send(stream)]);
             let body = vec![
                 self.expect_side(&format!("{label}.Invoke"), Side::Server),
@@ -441,8 +432,8 @@ impl<'a> Api<'_, '_, 'a> {
             self.add_middleware(request, label, receiver),
         ];
         let prelude = vec![
-            writer(emitter, request, Storage::Locals),
-            writer(emitter, reply, Storage::Locals),
+            writer(emitter, request, Storage::Locals, Mode::Api),
+            writer(emitter, reply, Storage::Locals, Mode::Api),
             self.reply(request, reply, function),
         ];
         self.object(prelude, methods)
@@ -481,10 +472,11 @@ fn pack_and_unpack<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout) -> [ExprI
     let ast = emitter.ast;
     let fields = arguments(&emitter.schema.events[event.event]);
     let pack_parameters = fields.iter().map(|field| {
-        Parameter::new(Name::Fixed(&field.name), luau_type(emitter.schema, field.ty, Perspective::Receiver))
+        Parameter::new(Name::Field(&field.name), luau_type(emitter.schema, field.ty, Perspective::Receiver))
     });
-    let packed =
-        fields.iter().map(|field| Entry { key: Some(field.name.as_ref().into()), value: ast.fixed(&field.name) });
+    let packed = fields
+        .iter()
+        .map(|field| Entry { key: Some(field.name.as_ref().into()), value: ast.name(Name::Field(&field.name)) });
     let pack = ast.function(
         pack_parameters.collect(),
         String::new(),
@@ -502,7 +494,7 @@ pub fn bindings<'a>(emitter: &Emitter<'_, 'a>) -> Block<'a> {
     let from_runtime =
         |name: &'static str, field: &'static str| local(Name::Fixed(name), ast.field(ast.fixed("Courier"), field));
     let sends = |from: Side, role: fn(&Role) -> bool| {
-        emitter.layout.events().any(|(direction, event)| direction.from == from && role(&event.role))
+        emitter.layout.events().any(|(channel, event)| channel.from == from && role(&event.role))
     };
     let mut out = vec![from_runtime("IS_SERVER", "IsServer")];
     if sends(Side::Server, |_| true) {
@@ -526,8 +518,27 @@ pub fn bindings<'a>(emitter: &Emitter<'_, 'a>) -> Block<'a> {
         Entry { key: Some(name.into()), value: record }
     });
     out.push(local(Name::Fixed("EVENTS"), ast.table(events.collect::<Vec<_>>(), TableStyle::EntryPerLine)));
+    if received(emitter).next().is_some() {
+        out.push(local(Name::Fixed("RECEIVED"), received_here(emitter)));
+    }
     out.push(Stmt::Blank);
     out
+}
+
+/// The names of the events this side receives, which `API.AddMiddleware` adds to: those the
+/// other side sends. Names rather than the events themselves, as a list of constants is
+/// built with the least code.
+fn received_here<'a>(emitter: &Emitter<'_, 'a>) -> ExprId {
+    let ast = emitter.ast;
+    let sent_from = |side: Side| {
+        let entries: Vec<Entry> = received(emitter)
+            .map(|event| &emitter.schema.events[event.event])
+            .filter(|declared| declared.from == side)
+            .map(|declared| Entry { key: None, value: ast.string(declared.name.as_ref()) })
+            .collect();
+        ast.table(entries, TableStyle::EntryPerLine)
+    };
+    ast.if_else(ast.fixed("IS_SERVER"), sent_from(Side::Client), sent_from(Side::Server))
 }
 
 /// The `Api` type, and the statements that build the `API` table.

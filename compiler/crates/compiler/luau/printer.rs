@@ -3,6 +3,7 @@
 use std::fmt::Write as _;
 
 use super::ast::{Arena, Entry, Expr, ExprId, Name, Parameter, Stmt, TableStyle, TypeBody};
+use super::own_names::OwnNames;
 
 /// Precedences beside `BinOp::precedence`: a unary operator binds tighter than any binary
 /// one, an atom never needs parentheses, and an if-expression, cast or function binds
@@ -13,7 +14,8 @@ const LOOSEST: u8 = 0;
 
 /// Prints a block of statements as Luau source.
 pub fn print(arena: &Arena, block: &[Stmt]) -> String {
-    let mut printer = Printer { arena, out: String::with_capacity(block.len() * 48) };
+    let names = OwnNames::of(arena, block);
+    let mut printer = Printer { arena, names, out: String::with_capacity(block.len() * 48) };
     printer.block(block, 0);
     printer.out
 }
@@ -25,6 +27,7 @@ pub fn number(value: f64) -> String {
 
 struct Printer<'p, 'a> {
     arena: &'p Arena<'a>,
+    names: OwnNames<'a>,
     out: String,
 }
 
@@ -38,7 +41,8 @@ impl Printer<'_, '_> {
     fn name(&mut self, name: Name) {
         match name {
             Name::Fixed(text) => self.out.push_str(text),
-            Name::Symbol(id) => self.out.push_str(&self.arena.symbols[id as usize]),
+            Name::Field(field) => self.out.push_str(self.names.field(field)),
+            Name::Symbol(id) => self.out.push_str(self.names.symbol(id, &self.arena.symbols[id as usize])),
             Name::Temp(letter, number) => {
                 let _ = write!(self.out, "{letter}{number}");
             }
@@ -329,16 +333,7 @@ impl Printer<'_, '_> {
             Expr::Hex(value) => {
                 let _ = write!(self.out, "0x{value:X}");
             }
-            Expr::Str(text) => {
-                self.out.push('"');
-                for character in text.chars() {
-                    if matches!(character, '"' | '\\') {
-                        self.out.push('\\');
-                    }
-                    self.out.push(character);
-                }
-                self.out.push('"');
-            }
+            Expr::Str(text) => quote(&mut self.out, text),
             Expr::Nil => self.out.push_str("nil"),
             Expr::Bool(value) => self.out.push_str(if *value { "true" } else { "false" }),
             Expr::Vararg => self.out.push_str("..."),
@@ -411,17 +406,11 @@ impl Printer<'_, '_> {
     }
 
     fn table_entry_per_line(&mut self, entries: &[Entry], depth: usize) {
-        self.out.push_str(
-            "{
-",
-        );
+        self.out.push_str("{\n");
         for entry in entries {
             self.indent(depth + 1);
             self.entry(entry, depth);
-            self.out.push_str(
-                ",
-",
-            );
+            self.out.push_str(",\n");
         }
         self.indent(depth);
         self.out.push('}');
@@ -433,6 +422,26 @@ impl Printer<'_, '_> {
         }
         self.expr(entry.value, depth + 1);
     }
+}
+
+/// `text` as a Luau string literal on one line: quotes, backslashes and control characters
+/// are escaped. Other characters, UTF-8 included, are written as they are.
+fn quote(out: &mut String, text: &str) {
+    out.push('"');
+    for character in text.chars() {
+        match character {
+            '"' => out.push_str(r#"\""#),
+            '\\' => out.push_str(r"\\"),
+            '\n' => out.push_str(r"\n"),
+            '\r' => out.push_str(r"\r"),
+            '\t' => out.push_str(r"\t"),
+            control if control.is_ascii_control() => {
+                let _ = write!(out, r"\x{:02X}", u32::from(control));
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('"');
 }
 
 #[cfg(test)]
@@ -483,6 +492,12 @@ mod tests {
             text,
             "local T = {\n\tF = function(A: number)\n\t\treturn A\n\tend,\n}\nlocal X = (function(A: number)\n\treturn A\nend)()\n"
         );
+    }
+
+    #[test]
+    fn strings_escape_quotes_backslashes_and_control_characters() {
+        let text = printed(|ast| vec![local(Name::Fixed("S"), ast.string("a\"b\\c\n\r\t\0\u{1}\u{7F} é"))]);
+        assert_eq!(text, concat!(r#"local S = "a\"b\\c\n\r\t\x00\x01\x7F é""#, "\n"));
     }
 
     #[test]

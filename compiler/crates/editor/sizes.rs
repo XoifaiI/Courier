@@ -251,3 +251,88 @@ fn enum_text(schema: &Schema, name: &str, index: usize) -> String {
         if values.len() <= MAX_LISTED_ENUM_VALUES { format!(": {}", quoted_list(&values)) } else { String::new() };
     format!("**{name}**: {}{value_list}", type_text(&copy, ty))
 }
+
+#[cfg(test)]
+mod tests {
+    use courier_compiler::schema::parse;
+
+    use super::*;
+
+    const SCHEMA: &str = "enum Weapon { Sword, Bow, Axe }
+enum Many { M1, M2, M3, M4, M5, M6, M7, M8, M9 }
+struct Point { X: u8, Y: u8 }
+union Shape { Dot { Size: u8 }, Line }
+event Hit from Server { Damage: u8 }
+event Say from Client { Text: string, Loud: bool }
+event Types from Client {
+    Byte: u8, Flag: bool, Maybe: u8?, Upto: u8[..10], Four: u8[4], Any: u8[],
+    Fixed: string(4), One: string(1), Short: string(..30), Long: string, Kind: Weapon,
+}";
+
+    /// How the field `name` of the event `Types` is sent.
+    fn field_text(schema: &Schema, name: &str) -> String {
+        let types = schema.events.iter().find(|event| event.name == "Types").expect("the event Types");
+        let field = types.fields.iter().find(|field| field.name == name).expect("the field");
+        type_text(schema, field.ty)
+    }
+
+    #[test]
+    fn an_is_written_before_numbers_read_with_a_vowel_sound() {
+        for number in [8, 11, 18, 80, 800, 11_000, 18_000_000] {
+            assert_eq!(article(number), "an", "{number}");
+        }
+        for number in [1, 10, 110, 180, 1_100, 1_800] {
+            assert_eq!(article(number), "a", "{number}");
+        }
+    }
+
+    #[test]
+    fn each_type_says_how_it_is_sent() {
+        let schema = parse(SCHEMA).expect("the schema parses");
+        let expected = [
+            ("Byte", "8 bits"),
+            ("Flag", "1 bit"),
+            ("Maybe", "a presence bit; when present, 8 bits"),
+            ("Upto", "a list of up to 10: a 4 bit count, then 8 bits per item"),
+            ("Four", "a list of exactly 4: 8 bits per item"),
+            ("Any", "a list with no bound: a count of at least 3 bits, then 8 bits per item"),
+            ("Fixed", "exactly 4 bytes, in the byte section"),
+            ("One", "exactly 1 byte, in the byte section"),
+            ("Short", "a 5 bit length, then its bytes in the byte section"),
+            ("Long", "a length of at least 4 bits, then its bytes in the byte section"),
+            ("Kind", "2 bits, one of 3 names"),
+        ];
+        for (name, text) in expected {
+            assert_eq!(field_text(&schema, name), text, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_declaration_says_its_size_then_each_part() {
+        let schema = parse(SCHEMA).expect("the schema parses");
+        let text = |name| declaration_text(&schema, name).expect("a declaration");
+        assert_eq!(text("Point"), "**Point**: 16 bits\n- `X`: 8 bits\n- `Y`: 8 bits");
+        assert_eq!(
+            text("Shape"),
+            "**Shape**: a 1 bit variant tag, then the chosen variant's fields\n- `Dot`: 8 bits\n- `Line`: no fields"
+        );
+        assert_eq!(text("Weapon"), "**Weapon**: 2 bits, one of 3 names: `Sword`, `Bow` and `Axe`");
+        assert_eq!(text("Many"), "**Many**: 4 bits, one of 9 names", "only a short enum lists its names");
+        assert_eq!(declaration_text(&schema, "Hit"), None, "an event is not a declaration with a size");
+    }
+
+    #[test]
+    fn a_message_says_its_size_with_its_id_then_each_field() {
+        let schema = parse(SCHEMA).expect("the schema parses");
+        let layout = layout::layout(&schema).expect("the schema lays out");
+        let [hit] = message_layouts(&schema, &layout, "Hit")[..] else { panic!("one message") };
+        assert_eq!(
+            message_text(&schema, &layout, hit),
+            "**Hit**: 9 bits per message (1.1 bytes), the 1 bit id included\n- `Damage`: 8 bits"
+        );
+        let [say] = message_layouts(&schema, &layout, "Say")[..] else { panic!("one message") };
+        let text = message_text(&schema, &layout, say);
+        assert!(text.ends_with("; more with `Text`\n- `Text`: a length of at least 4 bits, then its bytes in the byte section\n- `Loud`: 1 bit"), "{text}");
+        assert!(text.starts_with("**Say**: at least "), "{text}");
+    }
+}

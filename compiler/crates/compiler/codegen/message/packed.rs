@@ -6,6 +6,7 @@ use super::arrays::Items;
 use super::values::Stores;
 use super::write::{Context, WriteLocals, Writer, number};
 use crate::codegen::emitter::Base;
+use crate::codegen::pieces::Piece;
 use crate::layout::{BytesKind, Count, MAX_ADDED_BITS, NodeId, Tail};
 use crate::luau::builtins::{STRING_LEN, STRING_SUB, TABLE_CONCAT, WRITESTRING};
 use crate::luau::{Block, ExprId, Name, Stmt, assign, decrease, increase, local, when};
@@ -110,7 +111,7 @@ impl<'a> Writer<'_, '_, 'a> {
         if let Strings::Gathered { slot, top, scratch } = packing.strings {
             out.push(local(slot, pieces));
             out.push(local(top, ast.fixed("Top")));
-            out.push(local(scratch, ast.fixed("STRING_SCRATCH")));
+            out.push(local(scratch, self.emitter.piece(Piece::StringScratch)));
             finish.push(self.write_joined(nodes, total, string_count, pieces, end, (top, scratch)));
         }
         if bits == 0 {

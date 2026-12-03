@@ -5,7 +5,7 @@ use super::HeadCheck;
 use std::ops::Range;
 
 use super::read::{ReadContext, Reader};
-use super::values::MAX_CHAIN;
+use super::values::is_matched_in_turn;
 use super::write::{Context, WriteLocals, Writer, number};
 use crate::codegen::emitter::Base;
 use crate::codegen::luau_types::union_index_table;
@@ -23,12 +23,16 @@ impl<'a> Writer<'_, '_, 'a> {
             let value = locals.unions[index].expect("a union tail has a union local");
             out.push(local(value, ast.cast(emitter.read(path), "any")));
             let declared = emitter.schema.union(union);
-            let tag_value = if declared.variants.len() > MAX_CHAIN {
-                let table = ast.name(ast.symbol(union_index_table(declared)));
-                let position = ast.index(table, ast.field(ast.name(value), UNION_TAG));
+            let message = format!(
+                "Courier: {} names a variant that union {} does not have",
+                self.place(context, path),
+                declared.name
+            );
+            let tag_value = if !is_matched_in_turn(declared.variants.len()) {
+                let key = ast.field(ast.name(value), UNION_TAG);
+                let position = self.look_up(union_index_table(ast, declared), key, u32::from(optional), message);
                 if optional {
-                    let missing = ast.eq(emitter.read(path), ast.nil());
-                    ast.if_else(missing, ast.number(0), ast.add(position, ast.number(1)))
+                    ast.if_else(ast.eq(emitter.read(path), ast.nil()), ast.number(0), position)
                 } else {
                     position
                 }
@@ -39,11 +43,6 @@ impl<'a> Writer<'_, '_, 'a> {
                     if optional { ast.if_else(ast.eq(ast.name(value), ast.nil()), ast.nil(), field) } else { field };
                 out.push(local(kind, read));
                 let names: Vec<&str> = declared.variants.iter().map(|variant| variant.name.as_ref()).collect();
-                let message = format!(
-                    "Courier: {} names a variant that union {} does not have",
-                    self.place(context, path),
-                    declared.name
-                );
                 let chain = self.chain(&names, ast.name(kind), u32::from(optional), message);
                 if optional { ast.if_else(ast.eq(ast.name(kind), ast.nil()), ast.number(0), chain) } else { chain }
             };

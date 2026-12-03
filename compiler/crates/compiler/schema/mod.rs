@@ -12,6 +12,6 @@ mod types;
 pub use built_in_type::{BuiltInType, SizedInt};
 pub use keyword::{DeclarationKind, Keyword};
 pub use lexer::{Token, tokenize, tokenize_file};
-pub use names::{LUAU_KEYWORDS, RESERVED_TYPES, is_luau_keyword, is_reserved_declaration, is_reserved_field};
+pub use names::{LUAU_KEYWORDS, RESERVED_TYPES, is_luau_keyword, is_reserved_declaration};
 pub use parser::{parse, parse_unit};
 pub use types::*;

@@ -19,7 +19,7 @@ fn ceil_log2(value: u32) -> u32 {
 }
 
 /// The largest template a map with this count uses, as a power of two; 0 for none.
-pub fn map_power(count: Count) -> u32 {
+fn map_power(count: Count) -> u32 {
     match count.max() {
         Some(max) if max <= 1 => 0,
         Some(max) => ceil_log2(max).min(MAP_POWER),
@@ -42,7 +42,7 @@ impl<'a> Writer<'_, '_, 'a> {
         let (min, max) = match count {
             Count::Fixed(fixed) => (fixed, Some(fixed)),
             Count::Head { min, max, .. } => (min, Some(max)),
-            Count::Coded { max, .. } => (0, max),
+            Count::Coded { .. } => (0, None),
         };
         let mut out = vec![
             Stmt::Local(total, Some("number".into()), Some(ast.number(0))),
@@ -154,7 +154,7 @@ impl<'a> Reader<'_, '_, 'a> {
         if power == 0 {
             return ast.table([], TableStyle::OneLine);
         }
-        let template = |index: ExprId| ast.invoke(TABLE_CLONE, [ast.index(ast.fixed("MAP_TEMPLATES"), index)]);
+        let template = |index: ExprId| ast.invoke(TABLE_CLONE, [ast.index(self.emitter.map_templates(power), index)]);
         if let Count::Fixed(fixed) = count {
             return template(ast.number(power.min(ceil_log2(fixed))));
         }

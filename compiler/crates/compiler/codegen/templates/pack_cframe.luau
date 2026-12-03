@@ -1,6 +1,3 @@
-local HALF_SQRT2 = 0.7071067811865476
-local SQRT2 = 1.4142135623730951
-
 local function PackCFrame(Value: CFrame, Steps: number): (number, number, number, number, number, number, number)
 	local PX, PY, PZ, R00, R01, R02, R10, R11, R12, R20, R21, R22 = Value:GetComponents()
 	local X, Y, Z, W
@@ -37,18 +34,4 @@ local function PackCFrame(Value: CFrame, Steps: number): (number, number, number
 		math.round(math.min(math.max(0, A * Scale + Offset), Steps)),
 		math.round(math.min(math.max(0, B * Scale + Offset), Steps)),
 		math.round(math.min(math.max(0, C * Scale + Offset), Steps))
-end
-
-local function UnpackRotation(Index: number, A: number, B: number, C: number, Steps: number): (number, number, number, number)
-	local Scale = SQRT2 / Steps
-	local P, Q, R = A * Scale - HALF_SQRT2, B * Scale - HALF_SQRT2, C * Scale - HALF_SQRT2
-	local D = math.sqrt(math.max(0, 1 - P * P - Q * Q - R * R))
-	if Index == 0 then
-		return D, P, Q, R
-	elseif Index == 1 then
-		return P, D, Q, R
-	elseif Index == 2 then
-		return P, Q, D, R
-	end
-	return P, Q, R, D
 end

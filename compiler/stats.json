@@ -1,0 +1,58 @@
+{
+    "C:/Users/Jack/AppData/Local/Temp/claude/s/431798920966/scratchpad/verify1/attr.luau": {
+        "lines": 12,
+        "bytecode": 443,
+        "bytecodeInstructionCount": 37,
+        "codegen": 597,
+        "readTime": 0.000067,
+        "miscTime": 0.000003,
+        "parseTime": 0.000051,
+        "compileTime": 0.000081,
+        "codegenTime": 0.000201,
+        "lowerStats": {
+            "totalFunctions": 3,
+            "skippedFunctions": 0,
+            "spillsToSlot": 0,
+            "spillsToRestore": 0,
+            "maxSpillSlotsUsed": 0,
+            "blocksPreOpt": 9,
+            "blocksPostOpt": 9,
+            "maxBlockInstructions": 2,
+            "regAllocErrors": 0,
+            "loweringErrors": 0,
+            "blockLinearizationStats": {
+                "constPropInstructionCount": 0,
+                "timeSeconds": 0.000001
+            },
+            "functions": [
+                {
+                    "name": "[anonymous]",
+                    "line": 4,
+                    "bcodeCount": 2,
+                    "irCount": 12,
+                    "asmCount": 22,
+                    "asmSize": 109,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "Y",
+                    "line": 5,
+                    "bcodeCount": 2,
+                    "irCount": 12,
+                    "asmCount": 22,
+                    "asmSize": 124,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "Z",
+                    "line": 8,
+                    "bcodeCount": 1,
+                    "irCount": 6,
+                    "asmCount": 18,
+                    "asmSize": 103,
+                    "bytecodeSummary": []
+                }
+            ]
+        }
+    }
+}

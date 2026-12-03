@@ -131,12 +131,23 @@ local Buffer = setmetatable({
 	end,
 }, { __index = buffer })
 
+-- The largest table the module has created since this was last reset: a reader must not let
+-- a frame make it allocate more than the frame could hold.
+local LargestCreate = 0
+local Table = setmetatable({
+	create = function(Count: number, Value: any)
+		LargestCreate = math.max(LargestCreate, Count)
+		return table.create(Count, Value)
+	end,
+}, { __index = table })
+
 local Environment = setmetatable({
 	Vector3 = Vector3,
 	CFrame = CFrame,
 	InstanceHandle = InstanceHandle,
 	typeof = Typeof,
 	buffer = Buffer,
+	table = Table,
 }, { __index = getfenv(1) })
 
 local Chunk, Problem = loadstring(GENERATED, "=" .. NAME)
@@ -253,6 +264,22 @@ local function GenerateKey(Type)
 	return Generate(Type)
 end
 
+-- Whether a value of this type is sent without bits: only instances, which travel beside the
+-- frame.
+function TakesNoBits(Type): boolean
+	if Type.Kind == "instance" or Type.Kind == "handle" then
+		return true
+	elseif Type.Kind == "struct" then
+		for _, Field in Type.Fields do
+			if not TakesNoBits(Field.Type) then
+				return false
+			end
+		end
+		return true
+	end
+	return false
+end
+
 function Generate(Type)
 	local Kind = Type.Kind
 	if Kind == "bool" then
@@ -291,7 +318,8 @@ function Generate(Type)
 		end
 		return Generate(Type.Inner)
 	elseif Kind == "array" then
-		local Count = Length(Type.Min, Type.Max, 40, 400)
+		local Long = Type.Max == nil and TakesNoBits(Type.Element) and Chance(0.05)
+		local Count = if Long then Between(1025, 1300) else Length(Type.Min, Type.Max, 40, 400)
 		local Items = table.create(Count)
 		for Index = 1, Count do
 			Items[Index] = Generate(Type.Element)
@@ -629,12 +657,27 @@ for _, Event in EVENTS do
 	end
 end
 
-local function Read(FromClient: boolean, Frame: buffer, Instances: { any }?): boolean
-	table.clear(Delivered)
-	if FromClient then
-		return Codec.ReadOnServer(Frame, SENDER, Instances)
+-- The events one side sends over one remote, and the codec's reader of that remote's frames.
+type Channel = { FromClient: boolean, Reliable: boolean, Events: { any }, Reader: (...any) -> boolean }
+
+local function NewChannel(FromClient: boolean, Reliable: boolean): Channel
+	local Kind = if Reliable then "Reliable" else "Unreliable"
+	local Reader = Codec[`Read{Kind}On{if FromClient then "Server" else "Client"}`]
+	local Events = {}
+	for _, Event in EVENTS do
+		if Event.FromClient == FromClient and Event.Reliable == Reliable then
+			table.insert(Events, Event)
+		end
 	end
-	return Codec.ReadOnClient(Frame, Instances)
+	return { FromClient = FromClient, Reliable = Reliable, Events = Events, Reader = Reader }
+end
+
+local function Read(Channel: Channel, Frame: buffer, Instances: { any }?): boolean
+	table.clear(Delivered)
+	if Channel.FromClient then
+		return Channel.Reader(Frame, SENDER, Instances)
+	end
+	return Channel.Reader(Frame, Instances)
 end
 
 -- The fields a handler received, without the sender the server is also given.
@@ -651,6 +694,18 @@ local function Write(Stream, Event)
 	end
 	Codec.Write[Event.Name](Stream, table.unpack(Values, 1, #Event.Fields))
 	return { Event = Event, Values = Values }
+end
+
+-- Calls Writer as code using the codec would. Errors a writer raises for its sender must
+-- blame the line of that call.
+local function Send(Writer, ...)
+	Writer(...)
+end
+local SEND_LINE = debug.info(Send, "l") + 1
+
+-- Whether Problem is a Courier error that blames the line in Send.
+local function BlamesSender(Problem: any): boolean
+	return string.find(tostring(Problem), `:{SEND_LINE}: Courier: `, 1, true) ~= nil
 end
 
 local function Fail(Round: number, Problem: string)
@@ -712,6 +767,9 @@ local function DamageInstances(Instances: { any }?): { any }?
 	if Instances == nil or Chance(0.5) then
 		return Instances
 	end
+	if Chance(0.3) then
+		return table.move(Instances, 1, math.random(0, #Instances), 1, {})
+	end
 	local Copy = table.clone(Instances)
 	for Index in Copy do
 		if Chance(0.3) then
@@ -721,17 +779,31 @@ local function DamageInstances(Instances: { any }?): { any }?
 	return Copy
 end
 
-local function CheckDamaged(Round: number, FromClient: boolean, Frame: buffer, Instances: { any }?)
-	local Damaged = Damage(Frame)
-	local Worked, Problem = pcall(Read, FromClient, Damaged, DamageInstances(Instances))
+-- Reads a frame a client could send to Channel's remote, which fails unless the reader refuses
+-- it or delivers only valid messages of Channel's own events. A remote no event goes over
+-- accepts only the empty frame an empty stream makes.
+local function CheckHostile(Round: number, Channel: Channel, Frame: buffer, Instances: { any }?)
+	LargestCreate = 0
+	local Worked, Problem = pcall(Read, Channel, Frame, Instances)
 	if not Worked then
 		Fail(Round, `a reader raised an error on a damaged frame instead of refusing it: {Problem}`)
 	end
+	if Problem and #Channel.Events == 0 and buffer.len(Frame) > 0 then
+		Fail(Round, `a remote no event goes over accepted a frame of {buffer.len(Frame)} bytes`)
+	end
+	local Holds = 8 * buffer.len(Frame) + #(Instances or {})
+	if LargestCreate > Holds then
+		Fail(Round, `a damaged frame of {buffer.len(Frame)} bytes made a reader create a table of {LargestCreate}`)
+	end
 	for _, Message in Delivered do
+		if Message.Event.Reliable ~= Channel.Reliable or Message.Event.FromClient ~= Channel.FromClient then
+			local Remote = if Channel.Reliable then "reliable" else "unreliable"
+			Fail(Round, `the {Remote} remote's reader delivered {Message.Event.Name}, which is not sent over it`)
+		end
 		local Arguments, First = ReceivedFields(Message)
 		for FieldIndex, Field in Message.Event.Fields do
 			local Path = `{Message.Event.Name}.{Field.Name}`
-			local Invalid = Valid(Field.Type, Arguments[First + FieldIndex - 1], Path, FromClient)
+			local Invalid = Valid(Field.Type, Arguments[First + FieldIndex - 1], Path, Channel.FromClient)
 			if Invalid then
 				Fail(Round, `from a damaged frame, {Invalid}`)
 			end
@@ -739,28 +811,199 @@ local function CheckDamaged(Round: number, FromClient: boolean, Frame: buffer, I
 	end
 end
 
-local function EventsFrom(FromClient: boolean)
+-- Values a writer must refuse
+
+-- Whether a value of this type can hold a name the schema lacks: an enum, or a union's tag.
+local function Spoilable(Type): boolean
+	local Kind = Type.Kind
+	if Kind == "enum" or Kind == "union" then
+		return true
+	elseif Kind == "struct" then
+		for _, Field in Type.Fields do
+			if Spoilable(Field.Type) then
+				return true
+			end
+		end
+		return false
+	elseif Kind == "optional" then
+		return Spoilable(Type.Inner)
+	elseif Kind == "array" then
+		return Spoilable(Type.Element)
+	elseif Kind == "map" then
+		return Spoilable(Type.Key) or Spoilable(Type.Value)
+	end
+	return false
+end
+
+-- The fields of Fields that can hold a name the schema lacks.
+local function SpoilableFields(Fields)
 	local Found = {}
-	for _, Event in EVENTS do
-		if Event.FromClient == FromClient then
-			table.insert(Found, Event)
+	for _, Field in Fields do
+		if Spoilable(Field.Type) then
+			table.insert(Found, Field)
 		end
 	end
 	return Found
 end
 
-local Sides = {}
+-- A copy of Value with one enum value or union tag somewhere in it replaced by one the schema
+-- lacks, and whether one was found: an empty array or map holds none.
+local function Spoil(Type, Value): (boolean, any)
+	local Kind = Type.Kind
+	if Kind == "enum" then
+		return true, Pick({ "NotAName", 1 })
+	elseif Kind == "union" then
+		local Copy = table.clone(Value)
+		for _, Variant in Type.Variants do
+			local Fields = SpoilableFields(Variant.Fields)
+			if Variant.Name == Value.Kind and #Fields > 0 and Chance(0.5) then
+				local Field = Pick(Fields)
+				local Found, Spoiled = Spoil(Field.Type, Value[Field.Name])
+				if Found then
+					Copy[Field.Name] = Spoiled
+					return true, Copy
+				end
+			end
+		end
+		Copy.Kind = "NotAVariant"
+		return true, Copy
+	elseif Kind == "struct" then
+		local Field = Pick(SpoilableFields(Type.Fields))
+		local Found, Spoiled = Spoil(Field.Type, Value[Field.Name])
+		local Copy = table.clone(Value)
+		Copy[Field.Name] = Spoiled
+		return Found, Copy
+	elseif Kind == "optional" then
+		return Spoil(Type.Inner, if Value == nil then Generate(Type.Inner) else Value)
+	elseif Kind == "array" then
+		if #Value == 0 then
+			return false, nil
+		end
+		local At = math.random(1, #Value)
+		local Found, Spoiled = Spoil(Type.Element, Value[At])
+		local Copy = table.clone(Value)
+		Copy[At] = Spoiled
+		return Found, Copy
+	elseif Kind == "map" then
+		local Key = next(Value)
+		if Key == nil then
+			return false, nil
+		end
+		local Copy = table.clone(Value)
+		if Spoilable(Type.Key) and (not Spoilable(Type.Value) or Chance(0.5)) then
+			local _, SpoiledKey = Spoil(Type.Key, Key)
+			Copy[Key] = nil
+			Copy[SpoiledKey] = Value[Key]
+			return true, Copy
+		end
+		local Found, Spoiled = Spoil(Type.Value, Value[Key])
+		Copy[Key] = Spoiled
+		return Found, Copy
+	end
+	error(`{Kind} holds no names`)
+end
+
+-- Writes one message with a name its schema lacks, and fails unless the writer refuses it with
+-- Courier's own error. False if the event had nowhere to put such a name this time.
+local function CheckSpoiled(Round: number, Event): boolean
+	local Fields = SpoilableFields(Event.Fields)
+	if #Fields == 0 then
+		return false
+	end
+	local Values = {}
+	local Target = Pick(Fields)
+	local Found, Spoiled = false, nil
+	for Index, Field in Event.Fields do
+		Values[Index] = Generate(Field.Type)
+		if Field == Target then
+			Found, Spoiled = Spoil(Field.Type, Values[Index])
+			Values[Index] = Spoiled
+		end
+	end
+	if not Found then
+		return false
+	end
+	local Stream = Codec.NewStream(STREAM_BYTES)
+	local Worked, Problem = pcall(Send, Codec.Write[Event.Name], Stream, table.unpack(Values, 1, #Event.Fields))
+	if Worked then
+		Fail(Round, `{Event.Name} wrote {Show(Spoiled)} into {Target.Name} instead of refusing it`)
+	end
+	if not BlamesSender(Problem) then
+		Fail(Round, `{Event.Name} refused a bad {Target.Name} without blaming the line that sent it: {Problem}`)
+	end
+	return true
+end
+
+-- Writes and appends messages to small streams until one cannot fit, and fails unless the
+-- error blames the line that sent it. With Handler set, a full stream is emptied, so only a
+-- message too big for an empty stream fails. How many writes failed.
+local function CheckFull(Events, Handler: ((any) -> ())?): number
+	Codec.SetOnFull(Handler :: any)
+	local Failed = 0
+	for _ = 1, 20 do
+		local Stream = Codec.NewStream(math.random(16, 256))
+		for _ = 1, 40 do
+			local Event = Pick(Events)
+			local Values = {}
+			for Index, Field in Event.Fields do
+				Values[Index] = Generate(Field.Type)
+			end
+			local Writer = Codec.Write[Event.Name]
+			local Worked, Problem
+			if Chance(0.2) then
+				local From = Codec.NewStream(STREAM_BYTES)
+				Writer(From, table.unpack(Values, 1, #Event.Fields))
+				Worked, Problem = pcall(Send, Codec.Append, Stream, From)
+			else
+				Worked, Problem = pcall(Send, Writer, Stream, table.unpack(Values, 1, #Event.Fields))
+			end
+			if not Worked then
+				if not BlamesSender(Problem) then
+					Fail(0, `a stream too small for {Event.Name} raised an error that does not blame its sender: {Problem}`)
+				end
+				Failed += 1
+				break
+			end
+		end
+	end
+	Codec.SetOnFull(nil :: any)
+	return Failed
+end
+
+local Channels: { Channel } = {}
+-- Each channel's twin: the same side's other remote.
+local Twins: { [Channel]: Channel } = {}
+-- Both remotes a client can send to, with events over them or not.
+local ServerRemotes: { Channel } = {}
 for _, FromClient in { false, true } do
-	local Events = EventsFrom(FromClient)
-	if #Events > 0 then
-		table.insert(Sides, { FromClient = FromClient, Events = Events })
+	local Reliable, Unreliable = NewChannel(FromClient, true), NewChannel(FromClient, false)
+	Twins[Reliable], Twins[Unreliable] = Unreliable, Reliable
+	for _, Channel in { Reliable, Unreliable } do
+		if #Channel.Events > 0 then
+			table.insert(Channels, Channel)
+		end
+		if FromClient then
+			table.insert(ServerRemotes, Channel)
+		end
 	end
 end
 
-local Messages, DamagedFrames = 0, 0
+local Messages, DamagedFrames, CrossedFrames, SpoiledWrites = 0, 0, 0, 0
+
+-- Random bytes, which a client may send to a remote even when no event goes over it.
+for _, Channel in ServerRemotes do
+	local Empty = Codec.NewStream(64)
+	if not Read(Channel, (Codec.Finish(Empty)), nil) then
+		Fail(0, "a reader refused the frame of an empty stream")
+	end
+	for _ = 1, 50 do
+		CheckHostile(0, Channel, buffer.fromstring(RandomBytes(math.random(0, 64))), nil)
+		DamagedFrames += 1
+	end
+end
 
 for Round = 1, ROUNDS do
-	local Side = Pick(Sides)
+	local Side = Pick(Channels)
 	local Stream = Codec.NewStream(STREAM_BYTES)
 	local Sent = {}
 	for _ = 1, math.random(1, 5) do
@@ -775,7 +1018,7 @@ for Round = 1, ROUNDS do
 	end
 	local Frame, Instances = Codec.Finish(Stream)
 
-	local Worked, Accepted = pcall(Read, Side.FromClient, Frame, Instances)
+	local Worked, Accepted = pcall(Read, Side, Frame, Instances)
 	if not Worked then
 		Fail(Round, `a reader raised an error on a good frame: {Accepted}`)
 	end
@@ -785,13 +1028,36 @@ for Round = 1, ROUNDS do
 	CheckDelivered(Round, Sent)
 	Messages += #Sent
 
+	if CheckSpoiled(Round, Pick(Side.Events)) then
+		SpoiledWrites += 1
+	end
+
 	-- Only the server defends itself: a client trusts what the server sends.
+	-- A client may also send a frame to the remote its events do not go over.
 	if Side.FromClient then
 		for _ = 1, 10 do
-			CheckDamaged(Round, Side.FromClient, Frame, Instances)
+			CheckHostile(Round, Side, Damage(Frame), DamageInstances(Instances))
 			DamagedFrames += 1
 		end
+		CheckHostile(Round, Twins[Side], Frame, Instances)
+		CrossedFrames += 1
 	end
 end
 
-print(`ok {NAME}: {Messages} messages round tripped, {DamagedFrames} damaged frames read safely`)
+local FullWrites = 0
+-- Emptying an empty stream cannot make room, so the handler is never given one.
+local EmptyStreamsHandled = 0
+for _, Side in Channels do
+	FullWrites += CheckFull(Side.Events, nil)
+	FullWrites += CheckFull(Side.Events, function(Stream)
+		if Codec.IsEmpty(Stream) then
+			EmptyStreamsHandled += 1
+		end
+		Codec.Finish(Stream)
+	end)
+end
+if EmptyStreamsHandled > 0 then
+	Fail(0, `the full handler was given an empty stream {EmptyStreamsHandled} times`)
+end
+
+print(`ok {NAME}: {Messages} messages round tripped, {DamagedFrames} damaged frames read safely, {CrossedFrames} frames sent to the other remote kept out, {SpoiledWrites} bad names refused, {FullWrites} full streams blamed their senders`)

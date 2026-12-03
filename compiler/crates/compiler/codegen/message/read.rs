@@ -6,6 +6,7 @@
 //! `ByteCursor`. Each kind of tail is read by the module named for it; `frame.rs` holds the
 //! loop that reads a whole frame.
 
+use crate::codegen::pieces::Piece;
 use std::cell::Cell;
 use std::ops::Range;
 
@@ -165,7 +166,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
                 };
                 let mut rotation: Vec<ExprId> = parts.iter().map(|part| leaves[part.0 as usize]).collect();
                 rotation.push(ast.number(*steps));
-                arguments.push(ast.invoke("UnpackRotation", rotation));
+                arguments.push(self.emitter.call(Piece::UnpackRotation, rotation));
                 ast.invoke(CFRAME_NEW, arguments)
             }
             Shape::Tail(slot) => tails[slot.0 as usize],
@@ -308,7 +309,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
                     body.push(local(high, self.extract(context, leaf)));
                     let refused = self.non_finite(context, leaf, ast.name(high)).expect("a double's high word");
                     body.push(when(refused, vec![self.refuse()]));
-                    body.push(assign(ast.name(*name), ast.invoke("BitsF64", [low, ast.name(high)])));
+                    body.push(assign(ast.name(*name), self.emitter.call(Piece::BitsF64, [low, ast.name(high)])));
                 }
                 None if leaf.is_placed() => add(&mut body, self.leaf_assign(context, leaf, *name)),
                 None => {}
@@ -402,5 +403,5 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
 }
 
 pub(super) fn reader_name<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout) -> Name<'a> {
-    emitter.ast.symbol(format!("Read{}", emitter.schema.events[event.event].name))
+    emitter.ast.symbol("reader", format!("Read{}", emitter.schema.events[event.event].name))
 }

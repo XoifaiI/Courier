@@ -10,7 +10,11 @@ use std::ops::Range;
 pub enum Name<'a> {
     /// Written as it is: `Cursor`, `buffer.readu32`.
     Fixed(&'a str),
-    /// A generated name kept in the arena, such as `WriteHit`.
+    /// The local holding a message's field, named after it unless the name is taken
+    /// (`OwnNames`).
+    Field(&'a str),
+    /// A name made up from a declaration's and kept in the arena, such as `WriteHit`, printed
+    /// as spelled unless the name is taken (`OwnNames`).
     Symbol(u32),
     /// A function's numbered temporary, such as `V3`.
     Temp(char, u32),
@@ -184,7 +188,7 @@ pub struct Ast<'a> {
     entries: RefCell<Vec<Entry<'a>>>,
     functions: RefCell<Vec<Function<'a>>>,
     symbols: RefCell<Vec<String>>,
-    symbol_ids: RefCell<HashMap<String, u32>>,
+    symbol_ids: RefCell<HashMap<(&'static str, String), u32>>,
 }
 
 /// The finished expressions, lists, table entries, functions and symbols.
@@ -212,6 +216,15 @@ impl<'a> Arena<'a> {
 }
 
 impl<'a> Ast<'a> {
+    /// Empties the tree for a fresh build, keeping the memory it has grown and the names it
+    /// holds. Every expression id it gave out is meaningless afterwards.
+    pub fn clear(&mut self) {
+        self.exprs.get_mut().clear();
+        self.lists.get_mut().clear();
+        self.entries.get_mut().clear();
+        self.functions.get_mut().clear();
+    }
+
     pub fn finish(self) -> Arena<'a> {
         Arena {
             exprs: self.exprs.into_inner(),
@@ -222,15 +235,17 @@ impl<'a> Ast<'a> {
         }
     }
 
-    /// The name `text`, kept once however often it is asked for.
-    pub fn symbol(&self, text: String) -> Name<'a> {
-        if let Some(id) = self.symbol_ids.borrow().get(&text) {
+    /// The name `text`, for what `kind` says it names, such as `"writer"`: kept once however
+    /// often it is asked for. Two kinds spelled alike are two names, printed apart.
+    pub fn symbol(&self, kind: &'static str, text: String) -> Name<'a> {
+        let key = (kind, text);
+        if let Some(id) = self.symbol_ids.borrow().get(&key) {
             return Name::Symbol(*id);
         }
         let mut symbols = self.symbols.borrow_mut();
         let id = symbols.len() as u32;
-        self.symbol_ids.borrow_mut().insert(text.clone(), id);
-        symbols.push(text);
+        symbols.push(key.1.clone());
+        self.symbol_ids.borrow_mut().insert(key, id);
         Name::Symbol(id)
     }
 
@@ -253,10 +268,10 @@ impl<'a> Ast<'a> {
         self.functions.borrow()[index as usize].clone()
     }
 
-    /// A name as it is printed, for messages.
+    /// A name as it is spelled, for messages: an own name may print otherwise (`OwnNames`).
     pub fn name_text(&self, name: Name<'a>) -> String {
         match name {
-            Name::Fixed(text) => text.to_string(),
+            Name::Fixed(text) | Name::Field(text) => text.to_string(),
             Name::Symbol(id) => self.symbols.borrow()[id as usize].clone(),
             Name::Temp(letter, number) => format!("{letter}{number}"),
         }
@@ -454,4 +469,22 @@ pub fn increase<'a>(target: ExprId, by: ExprId) -> Stmt<'a> {
 /// `target -= by`.
 pub fn decrease<'a>(target: ExprId, by: ExprId) -> Stmt<'a> {
     Stmt::Compound(target, BinOp::Sub, by)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clearing_starts_the_tree_again_and_keeps_its_names() {
+        let mut ast = Ast::default();
+        let kept = ast.symbol("test", "Kept".into());
+        ast.add(ast.number(1), ast.name(kept));
+        ast.clear();
+        assert_eq!(ast.number(3), ExprId(0), "the first expression after a clear is the first in the tree");
+        assert_eq!(ast.symbol("test", "Kept".into()), kept, "a name keeps its id across a clear");
+        let arena = ast.finish();
+        assert_eq!(arena.exprs, [Expr::Number(3.0)]);
+        assert_eq!(arena.symbols, ["Kept"]);
+    }
 }

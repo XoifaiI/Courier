@@ -2,12 +2,11 @@
 //! the handler tables.
 
 use super::emitter::Emitter;
-use super::luau_types::{Perspective, enum_table, handler_type, luau_type, union_index_table};
-use super::message::{MAX_CHAIN, handlers_table};
+use super::luau_types::{Perspective, enum_index_table, enum_names, handler_type, luau_type, union_index_table};
+use super::message::{handlers_table, is_matched_in_turn};
 use super::module::Mode;
-use crate::layout::Direction;
 use crate::luau::{Entry, Name, Stmt, TableStyle, TypeBody};
-use crate::schema::{Enum, Schema, Side, Struct, UNION_TAG, Union};
+use crate::schema::{Enum, Event, Schema, Side, Struct, UNION_TAG, Union};
 
 /// `type name<generics> = body`.
 pub fn alias<'a>(name: &'a str, generics: &'static str, body: TypeBody<'a>) -> Stmt<'a> {
@@ -70,67 +69,70 @@ pub fn declarations<'a>(emitter: &Emitter<'_, 'a>, mode: Mode) -> Vec<Stmt<'a>> 
     for declared in &schema.unions {
         out.extend(union_declarations(emitter, declared));
     }
-    for direction in &emitter.layout.directions {
-        out.extend(handler_declarations(emitter, direction, mode));
+    for from in Side::BOTH {
+        out.extend(handler_declarations(emitter, from, mode));
     }
     out
 }
 
-/// An enum's type, and its table from position to name and name to position.
+/// An enum's type, the array of its names that readers index, and, if it has too many names
+/// to match in turn, the table that writers look its names up in.
 fn enum_declarations<'a>(emitter: &Emitter<'_, 'a>, declared: &'a Enum<'a>) -> Vec<Stmt<'a>> {
     let ast = emitter.ast;
-    let mut entries: Vec<Entry> =
-        declared.values.iter().map(|value| Entry { key: None, value: ast.string(value.as_ref()) }).collect();
-    entries.extend(
-        declared
-            .values
-            .iter()
-            .enumerate()
-            .map(|(position, value)| Entry { key: Some(value.as_ref().into()), value: ast.number(position as f64) }),
-    );
-    let name = ast.symbol(enum_table(declared));
-    let table = ast.table(entries, TableStyle::EntryPerLine);
-    vec![enum_alias(declared), Stmt::Local(name, Some("{ [any]: any }".into()), Some(table)), Stmt::Blank]
-}
-
-/// A union's type and, if it has too many variants to match in turn, its table from
-/// variant name to position.
-fn union_declarations<'a>(emitter: &Emitter<'_, 'a>, declared: &'a Union<'a>) -> Vec<Stmt<'a>> {
-    let ast = emitter.ast;
-    let mut out = vec![union_alias(emitter.schema, declared)];
-    if declared.variants.len() > MAX_CHAIN {
-        let indices = declared.variants.iter().enumerate().map(|(position, variant)| Entry {
-            key: Some(variant.name.as_ref().into()),
-            value: ast.number(position as f64),
-        });
-        let name = ast.symbol(union_index_table(declared));
-        let table = ast.table(indices, TableStyle::EntryPerLine);
-        out.push(Stmt::Local(name, Some("{ [string]: number }".into()), Some(table)));
+    let names = declared.values.iter().map(|value| Entry { key: None, value: ast.string(value.as_ref()) });
+    let table = ast.table(names, TableStyle::EntryPerLine);
+    let array_type = format!("{{ {} }}", declared.name);
+    let mut out =
+        vec![enum_alias(declared), Stmt::Local(enum_names(ast, declared), Some(array_type.into()), Some(table))];
+    let values = declared.values.iter().map(|value| value.as_ref());
+    if !is_matched_in_turn(declared.values.len()) {
+        out.push(index_table(emitter, enum_index_table(ast, declared), values));
     }
     out.push(Stmt::Blank);
     out
 }
 
-/// The type of the handlers of the events one side receives, and their table.
-fn handler_declarations<'a>(emitter: &Emitter<'_, 'a>, direction: &Direction, mode: Mode) -> Vec<Stmt<'a>> {
+/// A union's type and, if it has too many variants to match in turn, the table that writers
+/// look its variant names up in.
+fn union_declarations<'a>(emitter: &Emitter<'_, 'a>, declared: &'a Union<'a>) -> Vec<Stmt<'a>> {
+    let mut out = vec![union_alias(emitter.schema, declared)];
+    if !is_matched_in_turn(declared.variants.len()) {
+        let names = declared.variants.iter().map(|variant| variant.name.as_ref());
+        out.push(index_table(emitter, union_index_table(emitter.ast, declared), names));
+    }
+    out.push(Stmt::Blank);
+    out
+}
+
+/// `local NAME: { [string]: number } = { First = 0, Second = 1, ... }`.
+fn index_table<'a>(emitter: &Emitter<'_, 'a>, name: Name<'a>, names: impl Iterator<Item = &'a str>) -> Stmt<'a> {
+    let ast = emitter.ast;
+    let entries =
+        names.enumerate().map(|(position, name)| Entry { key: Some(name.into()), value: ast.number(position as f64) });
+    let table = ast.table(entries, TableStyle::EntryPerLine);
+    Stmt::Local(name, Some("{ [string]: number }".into()), Some(table))
+}
+
+/// The type of the handlers of the events `from` sends, which the other side receives, and
+/// their table.
+fn handler_declarations<'a>(emitter: &Emitter<'_, 'a>, from: Side, mode: Mode) -> Vec<Stmt<'a>> {
     let schema = emitter.schema;
-    let type_name = match direction.from {
+    let type_name = match from {
         Side::Client => "ServerHandlers",
         Side::Server => "ClientHandlers",
     };
-    let handlers = direction
-        .events
+    let sent: Vec<&Event> = schema.events.iter().filter(|declared| declared.from == from).collect();
+    let handlers = sent
         .iter()
-        .filter_map(|event| {
-            let declared = &schema.events[event.event];
+        .filter_map(|declared| {
             let handler = handler_type(schema, declared, mode)?;
             Some((declared.name.as_ref().into(), format!("({handler})?").into()))
         })
         .collect();
     let mut out = vec![alias(type_name, "", TypeBody::Fields(handlers))];
-    if mode == Mode::Codec || !direction.events.is_empty() {
+    if mode == Mode::Codec || !sent.is_empty() {
         let table = emitter.ast.table([], TableStyle::OneLine);
-        out.push(Stmt::Local(Name::Fixed(handlers_table(direction.from)), Some(type_name.into()), Some(table)));
+        out.push(Stmt::Local(Name::Fixed(handlers_table(from)), Some(type_name.into()), Some(table)));
     }
     out.push(Stmt::Blank);
     out

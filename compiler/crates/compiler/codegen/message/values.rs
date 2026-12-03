@@ -1,19 +1,25 @@
 //! Single values: how each leaf's value becomes the number stored in the head, and back.
 
+use crate::codegen::pieces::Piece;
 use std::borrow::Cow;
 
 use super::read::{ReadContext, Reader};
 use super::whole::{Direct, is_raw_int};
 use super::write::{Context, WriteLocals, Writer, number};
-use crate::codegen::luau_types::enum_table;
+use crate::codegen::luau_types::{enum_index_table, enum_names};
 use crate::layout::{Codec, Layout, Leaf, LeafKind, NodeId, PathId, bits_for, mask};
-use crate::luau::builtins::{ABS, BAND, ERROR, MAX, MIN, ROUND};
+use crate::luau::builtins::{ABS, BAND, MAX, MIN, ROUND};
 use crate::luau::{Block, ExprId, Name, Stmt, assign, increase, local, when};
 use crate::schema::{EnumId, Schema};
 
 /// Enums and unions with at most this many names are matched by comparing names in turn;
 /// larger ones look the name up in a table.
-pub const MAX_CHAIN: usize = 8;
+const MAX_CHAIN: usize = 8;
+
+/// Whether `count` names are matched by comparing them in turn, rather than looked up.
+pub fn is_matched_in_turn(count: usize) -> bool {
+    count <= MAX_CHAIN
+}
 
 /// The smallest number that becomes infinity as an f32: halfway between the largest f32 and
 /// 2^128. A finite number below it in size rounds to a finite f32.
@@ -43,7 +49,7 @@ impl Stores<'static> {
 }
 
 pub(super) fn is_chained(schema: &Schema, id: EnumId) -> bool {
-    schema.enumeration(id).values.len() <= MAX_CHAIN
+    is_matched_in_turn(schema.enumeration(id).values.len())
 }
 
 /// For each leaf that is a cframe's position axis, its rotation's first slot and which axis it is.
@@ -121,7 +127,7 @@ impl<'a> Writer<'_, '_, 'a> {
             let LeafKind::Rotation { steps, .. } = leaves[rotation].kind else {
                 panic!("a rotation starts at its first part");
             };
-            let packed = ast.invoke("PackCFrame", [emitter.read(leaves[rotation].path), ast.number(steps)]);
+            let packed = self.emitter.call(Piece::PackCFrame, [emitter.read(leaves[rotation].path), ast.number(steps)]);
             let mut targets: Vec<(Name<'a>, Option<usize>)> = position.iter().map(|name| (*name, None)).collect();
             targets.extend((rotation..rotation + 4).map(|slot| (locals.leaves[slot], Some(slot))));
             self.unpack(&targets, packed, &locals.leaves, stores.predeclared)
@@ -204,12 +210,13 @@ impl<'a> Writer<'_, '_, 'a> {
                 self.finite_f32(context, ast.name(locals[slot]), leaf.path),
             ],
             Codec::F32 => vec![
-                self.bind(slot, locals, ast.invoke("F32Bits", [value]), stores.predeclared),
+                self.bind(slot, locals, self.emitter.call(Piece::F32Bits, [value]), stores.predeclared),
                 self.finite_bits(context, ast.name(locals[slot]), F32_EXPONENT, leaf.path),
             ],
             Codec::F64 { high: false } => {
                 let targets = [(locals[slot], Some(slot)), (locals[slot + 1], Some(slot + 1))];
-                let mut out = self.unpack(&targets, ast.invoke("F64Bits", [value]), locals, stores.predeclared);
+                let mut out =
+                    self.unpack(&targets, self.emitter.call(Piece::F64Bits, [value]), locals, stores.predeclared);
                 out.push(self.finite_bits(context, ast.name(locals[slot + 1]), F64_EXPONENT, leaf.path));
                 out
             }
@@ -237,22 +244,27 @@ impl<'a> Writer<'_, '_, 'a> {
 
     /// The index of an enum value, plus `offset`.
     fn enum_index(&self, context: Context, id: EnumId, value: ExprId, offset: u32, path: PathId) -> ExprId {
-        let ast = self.emitter.ast;
         let declared = self.emitter.schema.enumeration(id);
+        let message = format!("Courier: {} is not a name of enum {}", self.place(context, path), declared.name);
         if !is_chained(self.emitter.schema, id) {
-            let index = ast.index(ast.name(ast.symbol(enum_table(declared))), value);
-            return if offset == 0 { index } else { ast.add(index, ast.number(offset)) };
+            return self.look_up(enum_index_table(self.emitter.ast, declared), value, offset, message);
         }
         let names: Vec<&str> = declared.values.iter().map(|name| name.as_ref()).collect();
-        let message = format!("Courier: {} is not a name of enum {}", self.place(context, path), declared.name);
         self.chain(&names, value, offset, message)
+    }
+
+    /// `(table[key] or error(message)) + offset`: the index of a name in a large enum or union.
+    pub(super) fn look_up(&self, table: Name<'a>, key: ExprId, offset: u32, message: String) -> ExprId {
+        let ast = self.emitter.ast;
+        let found = ast.or(ast.index(ast.name(table), key), self.error(message));
+        if offset == 0 { found } else { ast.add(found, ast.number(offset)) }
     }
 
     /// `value == names[1] and offset + 1 or value == names[2] and ... or error(message)`,
     /// written as nested if-expressions.
     pub(super) fn chain(&self, names: &[&str], value: ExprId, offset: u32, message: String) -> ExprId {
         let ast = self.emitter.ast;
-        let mut out = ast.invoke(ERROR, [ast.string(message)]);
+        let mut out = self.error(message);
         for (index, name) in names.iter().enumerate().rev() {
             out = ast.if_else(ast.eq(value, ast.string((*name).to_string())), ast.number(offset + index as u32), out);
         }
@@ -285,15 +297,15 @@ impl<'a> Reader<'_, '_, 'a> {
             LeafKind::Value(Codec::Int { min, .. }) => ast.minus(stored, -(min as f64)),
             LeafKind::Value(Codec::Float { min, step, .. }) => ast.minus(ast.mul(stored, ast.number(step)), -min),
             LeafKind::Value(Codec::Enum { id, optional: false }) => {
-                ast.index(self.enum_table(id), ast.add(stored, ast.number(1)))
+                ast.index(self.enum_names(id), ast.add(stored, ast.number(1)))
             }
             LeafKind::Value(Codec::Enum { id, optional: true }) => {
                 let value =
-                    ast.if_else(ast.eq(stored, ast.number(0)), ast.nil(), ast.index(self.enum_table(id), stored));
+                    ast.if_else(ast.eq(stored, ast.number(0)), ast.nil(), ast.index(self.enum_names(id), stored));
                 ast.cast(value, format!("{}?", self.emitter.schema.enumeration(id).name))
             }
             LeafKind::Value(Codec::F32) if self.direct(context, leaf).is_some() => stored,
-            LeafKind::Value(Codec::F32) => ast.invoke("BitsF32", [stored]),
+            LeafKind::Value(Codec::F32) => self.emitter.call(Piece::BitsF32, [stored]),
             LeafKind::Tag { .. }
             | LeafKind::Rotation { .. }
             | LeafKind::Group { .. }
@@ -303,9 +315,9 @@ impl<'a> Reader<'_, '_, 'a> {
         }
     }
 
-    fn enum_table(&self, id: EnumId) -> ExprId {
+    fn enum_names(&self, id: EnumId) -> ExprId {
         let ast = self.emitter.ast;
-        ast.name(ast.symbol(enum_table(self.emitter.schema.enumeration(id))))
+        ast.name(enum_names(ast, self.emitter.schema.enumeration(id)))
     }
 
     /// The test that refuses a float leaf whose stored form is `stored`: NaN or infinity.

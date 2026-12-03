@@ -7,6 +7,7 @@
 use super::BITS_PAST_CURSOR;
 use super::read::{ReadLocals, Reader};
 use super::write::{Context, WriteLocals, Writer};
+use crate::codegen::pieces::Piece;
 use crate::layout::{BytesKind, Count, NodeId, PathId, Tail};
 use crate::luau::builtins::{
     BAND, COUNTLZ, COUNTRZ, EXTRACT, LEN, LSHIFT, MIN, READU8, READU32, RSHIFT, STRING_LEN, WRITEU32,
@@ -44,13 +45,9 @@ impl<'a> Writer<'_, '_, 'a> {
                         out.push(self.too_short(context, ast.name(sent), min, path, unit));
                     }
                 }
-                Count::Coded { max, .. } => {
+                Count::Coded { .. } => {
                     let sent = locals.counts[index].expect("a coded count has a local");
-                    let value = match max {
-                        Some(max) => ast.invoke(MIN, [total, ast.number(max)]),
-                        None => total,
-                    };
-                    out.push(local(sent, value));
+                    out.push(local(sent, total));
                 }
             }
         }
@@ -103,7 +100,7 @@ impl<'a> Writer<'_, '_, 'a> {
         ];
         let long = vec![assign(
             self.cursor(),
-            ast.invoke("WriteCoded", [self.stream(), self.cursor(), ast.name(value), ast.number(k)]),
+            self.emitter.call(Piece::WriteCoded, [self.stream(), self.cursor(), ast.name(value), ast.number(k)]),
         )];
         // `2 top - k + 1` bits fit in one write when they are at most `BITS_PAST_CURSOR`.
         let fits = ast.lt(ast.add(ast.name(top), ast.name(top)), ast.number(BITS_PAST_CURSOR + k));
@@ -120,10 +117,10 @@ impl<'a> Reader<'_, '_, 'a> {
     /// The count of a tail: a number, a head leaf's local, or a coded count read here.
     pub(super) fn count_read(&self, count: Count, locals: &ReadLocals<'a>, out: &mut Block<'a>) -> ExprId {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
-        let (k, max) = match count {
+        let k = match count {
             Count::Fixed(fixed) => return ast.number(fixed),
             Count::Head { leaf, .. } => return ast.name(locals.leaves[leaf.0 as usize]),
-            Count::Coded { k, max } => (k, max),
+            Count::Coded { k } => k,
         };
         let (value, window, zeros, top) = (emitter.temp('C'), emitter.temp('H'), emitter.temp('Z'), emitter.temp('N'));
         out.push(Stmt::Local(value, Some("number".into()), None));
@@ -136,7 +133,7 @@ impl<'a> Reader<'_, '_, 'a> {
         ];
         let long = vec![Stmt::Assign(
             vec![ast.name(value), self.cursor()],
-            vec![ast.invoke("ReadCoded", [self.source(), self.cursor(), ast.number(k)])],
+            vec![self.emitter.call(Piece::ReadCoded, [self.source(), self.cursor(), ast.number(k)])],
         )];
         // The zeros, the one and the `top` bits are all in the window.
         let fits = ast.binary(BinOp::Le, ast.add(ast.name(zeros), ast.name(top)), ast.number(BITS_PAST_CURSOR - 1));
@@ -147,12 +144,7 @@ impl<'a> Reader<'_, '_, 'a> {
             Stmt::If(vec![(fits, short)], Some(long)),
         ]));
         // ReadCoded returns a negative count for a code that runs past 32 bits.
-        let negative = ast.lt(ast.name(value), ast.number(0));
-        let refused = match max {
-            Some(max) => ast.or(negative, ast.gt(ast.name(value), ast.number(max))),
-            None => negative,
-        };
-        out.push(when(refused, vec![self.refuse()]));
+        out.push(when(ast.lt(ast.name(value), ast.number(0)), vec![self.refuse()]));
         ast.name(value)
     }
 }

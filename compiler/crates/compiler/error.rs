@@ -55,8 +55,6 @@ pub enum SchemaError {
     Repeated { kind: &'static str, name: String },
     #[error("field name \"{0}\" is a Luau keyword")]
     KeywordField(String),
-    #[error("field name \"{0}\" is reserved by the generated code")]
-    ReservedField(String),
     #[error("variant field \"{UNION_TAG}\" is reserved for the variant's name")]
     VariantTag,
     #[error("argument name \"{CALL_ID}\" is reserved for the call id")]

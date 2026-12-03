@@ -1,34 +1,4 @@
-local HEADER = 20
-local HEADER_BITS = 160
-local GAP = @GAP@
-local READ_PAD = @READ_PAD@
-local EMPTY = buffer.create(0)
-local READ_SCRATCH = buffer.create(1024)
-local STREAM_INSTANCES: { [Stream]: { any } } = setmetatable({}, { __mode = "k" }) :: any
-
-local OnFull: ((Stream: Stream) -> ())? = nil
-
-local function NewStream(Capacity: number): Stream
-	local End = HEADER + math.max(Capacity, 16) + 4
-	local Stream = buffer.create(End)
-	buffer.writeu32(Stream, 0, HEADER_BITS)
-	buffer.writeu32(Stream, 4, (End - 4) * 8)
-	buffer.writeu32(Stream, 8, End)
-	buffer.writeu32(Stream, 12, 0)
-	buffer.writeu32(Stream, 16, 0)
-	return Stream
-end
-
-
-local function SetOnFull(Handler: (Stream: Stream) -> ())
-	OnFull = Handler
-end
-
-local function IsEmpty(Stream: Stream): boolean
-	return buffer.readu32(Stream, 0) == HEADER_BITS and buffer.readu32(Stream, 8) == buffer.len(Stream)
-end
-
-@WRITERS@local function Finish(Stream: Stream): (buffer, { any }?)
+local function Finish(Stream: Stream): (buffer, { any }?)
 	local Bits = buffer.readu32(Stream, 0) - HEADER_BITS
 	local Top = buffer.readu32(Stream, 8)
 	local End = buffer.len(Stream)

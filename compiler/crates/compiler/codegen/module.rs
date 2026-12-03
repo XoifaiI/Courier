@@ -7,24 +7,14 @@
 use super::api::{api, bindings, middleware_types};
 use super::declarations::{alias, declarations, schema_types};
 use super::emitter::Emitter;
-use super::message::{Reader, chunk_tables, map_power, writer, writer_name};
+use super::message::{ChannelNames, Reader, chunk_tables, writer, writer_name};
+use super::pieces::{Numbers, Piece, declare};
 use crate::Error;
-use crate::layout::{BytesKind, Codec, Count, Layout, LeafKind, Tail};
+use crate::layout::{Layout, WIRE_FORMAT};
 use crate::luau::builtins::REQUIRE;
 use crate::luau::limits::{self, MAX_LOCALS, Oversized, Usage};
 use crate::luau::{Ast, Entry, ExprId, Name, Stmt, TableStyle, TypeBody, local, print};
-use crate::schema::{Role, Schema, Side};
-
-const RUNTIME: &str = include_str!("templates/runtime.luau");
-const FULL: &str = include_str!("templates/full.luau");
-const OVERFLOW: &str = include_str!("templates/overflow.luau");
-const BROADCAST: &str = include_str!("templates/broadcast.luau");
-const APPEND: &str = include_str!("templates/append.luau");
-const CODED: &str = include_str!("templates/coded.luau");
-const INSTANCES: &str = include_str!("templates/instances.luau");
-const ROTATION: &str = include_str!("templates/rotation.luau");
-const FLOATS: &str = include_str!("templates/floats.luau");
-const MAPS: &str = include_str!("templates/maps.luau");
+use crate::schema::Schema;
 
 /// Luau's type checker is slow on very large code, so a module longer than this, or with a
 /// function longer than `MAX_CHECKED_FUNCTION`, is marked `--!nocheck`.
@@ -38,6 +28,17 @@ pub enum Mode {
     /// An `API` table with an object per event (`Fire`, `On`, `AddMiddleware`) and per
     /// function (`Invoke`), on top of the Courier runtime.
     Api,
+}
+
+impl Mode {
+    /// How many levels up from a writer's `error` the code that sent the message is: the
+    /// caller of `Write*` in a codec, and the caller of `Fire` in the API.
+    pub fn sender_level(self) -> u32 {
+        match self {
+            Mode::Codec => 2,
+            Mode::Api => 3,
+        }
+    }
 }
 
 /// Where a module keeps its writer and reader functions.
@@ -94,116 +95,54 @@ pub fn generate(schema: &Schema, layout: &Layout, options: &Options) -> Result<V
     ])
 }
 
-fn uses(layout: &Layout, found: impl Fn(&LeafKind) -> bool + Copy) -> bool {
-    layout.events().any(|(_, event)| layout.any_leaf(event.node, &|leaf| found(&leaf.kind)))
-}
-
-fn uses_tail(layout: &Layout, found: impl Fn(&Tail) -> bool + Copy) -> bool {
-    layout.events().any(|(_, event)| layout.any_tail(event.node, &found))
-}
-
-/// Whether the server sends any message with tails, which `Broadcast` must handle.
-fn broadcasts(layout: &Layout, schema: &Schema) -> bool {
-    layout.events().any(|(direction, event)| {
-        direction.from == Side::Server
-            && schema.events[event.event].role == Role::Message
-            && !layout.tails(event.node).is_empty()
-    })
-}
-
-/// The runtime pieces the schema uses, from `templates/`.
-fn runtime<'a>(layout: &Layout, schema: &Schema, mode: Mode) -> Vec<Stmt<'a>> {
+/// The runtime pieces the module's code used, after all of it is made.
+fn runtime<'a>(emitter: &Emitter<'_, 'a>, mode: Mode) -> Vec<Stmt<'a>> {
+    let layout = emitter.layout;
     let max_words = layout.events().map(|(_, event)| layout.node(event.node).words()).max().unwrap_or(0);
-    let max_id_bits = layout.directions.iter().map(|direction| direction.ids.bits).max().unwrap_or(1);
-    let text = RUNTIME
-        .replace("@WRITERS@", &writers(layout, schema, mode))
-        .replace("@GAP@", &(32 + 7 + max_id_bits).to_string())
-        .replace("@READ_PAD@", &(max_words.max(2) * 4 + 8).to_string());
-    let mut out = vec![Stmt::Verbatim(text.into())];
-    out.extend(helpers(layout));
-    out.push(Stmt::Blank);
-    out
-}
-
-/// The runtime's functions that write a message to a stream: only those the module calls.
-fn writers(layout: &Layout, schema: &Schema, mode: Mode) -> String {
-    let broadcast = mode == Mode::Api && broadcasts(layout, schema);
-    let append = mode == Mode::Codec || broadcast;
-    let mut writers = String::new();
-    if append || layout.events().any(|(_, event)| layout.tails(event.node).is_empty()) {
-        writers.push_str(FULL);
-        writers.push('\n');
-    }
-    if broadcast {
-        writers.push_str(BROADCAST);
-        writers.push('\n');
-    }
-    if layout.events().any(|(_, event)| !layout.tails(event.node).is_empty()) {
-        let check = "\tif Stream == BROADCAST then\n\t\terror(`Courier: a message cannot fit a stream of {buffer.len(Stream) - HEADER - 4} bytes even when empty, so it is dropped`, 4)\n\tend\n";
-        writers.push_str(&OVERFLOW.replace("@BROADCAST@\n", if broadcast { check } else { "" }));
-        writers.push('\n');
-    }
-    if append {
-        writers.push_str(APPEND);
-        writers.push('\n');
-    }
-    if mode == Mode::Codec {
-        writers.push_str(
-            "local function Append(Stream: Stream, From: Stream)\n\tAppendTo(Stream, From, buffer.len(From))\nend\n\n",
-        );
-    }
-    writers
-}
-
-/// The helpers the module's messages need beyond the runtime: for instances, coded counts,
-/// strings, rotations, floats and maps.
-fn helpers<'a>(layout: &Layout) -> Vec<Stmt<'a>> {
-    let mut out = Vec::new();
-    if uses_tail(layout, |tail| matches!(tail, Tail::Instance { .. })) {
-        out.push(Stmt::Verbatim(INSTANCES.into()));
-    }
-    let coded = |tail: &Tail| {
-        matches!(
-            tail,
-            Tail::Array { count: Count::Coded { .. }, .. }
-                | Tail::Map { count: Count::Coded { .. }, .. }
-                | Tail::Bytes { count: Count::Coded { .. }, .. }
-        )
+    let max_id_bits = layout.channels.iter().map(|channel| channel.ids.bits).max().unwrap_or(1);
+    let (used, map_power) = emitter.used();
+    let numbers = Numbers {
+        gap: 32 + 7 + max_id_bits,
+        read_pad: max_words.max(2) * 4 + 8,
+        // A runtime function a writer calls is one level further from the sender.
+        sender: mode.sender_level() + 1,
+        map_power,
     };
-    if uses_tail(layout, coded) {
-        out.push(Stmt::Blank);
-        out.push(Stmt::Verbatim(CODED.into()));
-    }
-    if uses_tail(layout, |tail| matches!(tail, Tail::Bytes { kind: BytesKind::Text, .. })) {
-        out.push(Stmt::Blank);
-        out.push(Stmt::Verbatim("local STRING_SCRATCH: { string } = {}".into()));
-    }
-    if uses(layout, |kind| matches!(kind, LeafKind::Rotation { .. })) {
-        out.push(Stmt::Blank);
-        out.push(Stmt::Verbatim(ROTATION.into()));
-    }
-    if uses(layout, |kind| matches!(kind, LeafKind::Value(Codec::F32 | Codec::F64 { .. }))) {
-        out.push(Stmt::Blank);
-        out.push(Stmt::Verbatim(FLOATS.into()));
-    }
-    let power = layout.tails.iter().filter_map(|tail| match tail {
-        Tail::Map { count, .. } => Some(map_power(*count)),
-        Tail::Optional { .. }
-        | Tail::Array { .. }
-        | Tail::Bytes { .. }
-        | Tail::Instance { .. }
-        | Tail::Union { .. } => None,
-    });
-    if let Some(power) = power.max().filter(|power| *power > 0) {
-        out.push(Stmt::Blank);
-        out.push(Stmt::Verbatim(MAPS.replace("@MAP_POWER@", &power.to_string()).into()));
-    }
+    let mut out = declare(emitter.ast, used, &numbers);
+    out.push(Stmt::Blank);
     out
 }
 
 fn entry<'a>(ast: &Ast<'a>, key: &'static str) -> Entry<'a> {
     Entry { key: Some(key.into()), value: ast.fixed(key) }
 }
+
+/// The runtime's `piece`, under its own name.
+fn piece_entry<'a>(emitter: &Emitter<'_, 'a>, piece: Piece) -> Entry<'a> {
+    Entry { key: Some(piece.name().into()), value: emitter.piece(piece) }
+}
+
+/// `SchemaHash`: a number that differs, almost surely, between two schemas, two frame formats
+/// (`WIRE_FORMAT`) or two compiler versions, so a server and a client built apart find out
+/// when the schema binds rather than misread each other's frames. The runtime's `Bind`
+/// compares it.
+fn schema_hash(schema: &Schema) -> u32 {
+    // The format and the version hold no line break, so no two inputs make the same text.
+    let input = format!("{WIRE_FORMAT}\n{}\n{}", env!("CARGO_PKG_VERSION"), schema.text());
+    crc32fast::hash(input.as_bytes())
+}
+
+fn schema_hash_entry<'a>(emitter: &Emitter<'_, 'a>) -> Entry<'a> {
+    Entry { key: Some("SchemaHash".into()), value: emitter.ast.hex(schema_hash(emitter.schema).into()) }
+}
+
+/// Each channel's frame reader, under its own name.
+fn frame_readers<'a>(emitter: &Emitter<'_, 'a>) -> impl Iterator<Item = Entry<'a>> {
+    emitter.layout.channels.iter().map(|channel| entry(emitter.ast, ChannelNames::of(channel).reader))
+}
+
+/// The runtime functions a stream's owner calls itself.
+const STREAM_FUNCTIONS: [Piece; 4] = [Piece::NewStream, Piece::SetOnFull, Piece::IsEmpty, Piece::Finish];
 
 fn codec_exports<'a>(emitter: &Emitter<'_, 'a>, storage: Storage) -> Stmt<'a> {
     let ast = emitter.ast;
@@ -221,24 +160,26 @@ fn codec_exports<'a>(emitter: &Emitter<'_, 'a>, storage: Storage) -> Stmt<'a> {
             ast.table(entries, TableStyle::EntryPerLine)
         }
     };
-    let entries = vec![
-        entry(ast, "NewStream"),
-        entry(ast, "SetOnFull"),
-        entry(ast, "IsEmpty"),
-        entry(ast, "Finish"),
-        entry(ast, "Append"),
+    let mut entries: Vec<Entry> = STREAM_FUNCTIONS.map(|piece| piece_entry(emitter, piece)).into();
+    entries.extend([
+        // AppendTo stands in the sender's place, as a writer does, so it is exported itself.
+        Entry { key: Some("Append".into()), value: emitter.piece(Piece::AppendTo) },
         Entry { key: Some("Write".into()), value: writers },
-        entry(ast, "ReadOnServer"),
-        entry(ast, "ReadOnClient"),
+    ]);
+    entries.extend(frame_readers(emitter));
+    entries.extend([
         Entry { key: Some("ServerHandlers".into()), value: ast.fixed("SERVER_HANDLERS") },
         Entry { key: Some("ClientHandlers".into()), value: ast.fixed("CLIENT_HANDLERS") },
-    ];
+        schema_hash_entry(emitter),
+    ]);
     Stmt::Return(vec![ast.table(entries, TableStyle::EntryPerLine)])
 }
 
-fn bind<'a>(ast: &Ast<'a>) -> Stmt<'a> {
-    let codec =
-        ["NewStream", "SetOnFull", "IsEmpty", "Finish", "ReadOnServer", "ReadOnClient"].map(|key| entry(ast, key));
+fn bind<'a>(emitter: &Emitter<'_, 'a>) -> Stmt<'a> {
+    let ast = emitter.ast;
+    let mut codec: Vec<Entry> = STREAM_FUNCTIONS.map(|piece| piece_entry(emitter, piece)).into();
+    codec.extend(frame_readers(emitter));
+    codec.push(schema_hash_entry(emitter));
     Stmt::Call(ast.invoke("Courier.Bind", [ast.table(codec, TableStyle::EntryPerLine)]))
 }
 
@@ -287,11 +228,13 @@ fn implementation<'a>(
     layout: &Layout<'a>,
     options: &'a Options,
 ) -> Result<(String, Option<Stmt<'a>>), Error> {
-    let ast = Ast::default();
-    let emitter = Emitter::new(schema, layout, &ast);
-    let (mut out, mut api_type) = assemble(&emitter, options, Storage::Locals);
+    let mut ast = Ast::default();
+    let (mut out, mut api_type) = assemble(&Emitter::new(schema, layout, &ast), options, Storage::Locals);
+    // Functions kept in locals need room at the top level for all of them; failing that, they
+    // go into tables, built again in the same tree.
     if !Usage::of(&ast, &[], &out).fits() {
-        (out, api_type) = assemble(&emitter, options, Storage::Tables);
+        ast.clear();
+        (out, api_type) = assemble(&Emitter::new(schema, layout, &ast), options, Storage::Tables);
     }
     if let Some(oversized) = limits::check(&ast, &out).into_iter().next() {
         return Err(too_large(oversized));
@@ -329,8 +272,19 @@ fn assemble<'a>(
         out.extend(runtime_types(emitter, ApiFile::Implementation));
     }
     out.extend(declarations(emitter, mode));
-    out.extend(runtime(emitter.layout, emitter.schema, mode));
-    out.extend(chunk_tables(emitter));
+    let tables = chunk_tables(emitter);
+    let (code, api_type) = code(emitter, mode, storage);
+    // The runtime comes before the code that uses it, but is known only once the code is made.
+    out.extend(runtime(emitter, mode));
+    out.extend(tables);
+    out.extend(code);
+    (out, api_type)
+}
+
+/// The writers, the readers and the exports.
+fn code<'a>(emitter: &Emitter<'_, 'a>, mode: Mode, storage: Storage) -> (Vec<Stmt<'a>>, Option<Stmt<'a>>) {
+    let ast = emitter.ast;
+    let mut out = Vec::new();
     if storage == Storage::Tables {
         out.push(Stmt::Local(
             Name::Fixed("READERS"),
@@ -351,7 +305,7 @@ fn assemble<'a>(
         out.extend(bindings(emitter));
     } else {
         for (_, event) in emitter.layout.events() {
-            let written = writer(emitter, event, storage);
+            let written = writer(emitter, event, storage, mode);
             let name: &'a str = &emitter.schema.events[event.event].name;
             out.push(match storage {
                 Storage::Tables => field(written, ast.field(ast.fixed("WRITERS"), name)),
@@ -360,8 +314,8 @@ fn assemble<'a>(
             out.push(Stmt::Blank);
         }
     }
-    for direction in &emitter.layout.directions {
-        out.extend(Reader::new(emitter, direction.from, mode, storage).readers(direction, field));
+    for channel in &emitter.layout.channels {
+        out.extend(Reader::new(emitter, channel.from, mode, storage).readers(channel, field));
     }
     match mode {
         Mode::Codec => {
@@ -372,7 +326,7 @@ fn assemble<'a>(
             let (alias, table) = api(emitter);
             out.extend([alias.clone(), Stmt::Blank]);
             out.extend(table);
-            out.extend([Stmt::Blank, bind(ast), Stmt::Blank]);
+            out.extend([Stmt::Blank, bind(emitter), Stmt::Blank]);
             out.push(Stmt::Return(vec![ast.fixed("API")]));
             (out, Some(alias))
         }
@@ -401,7 +355,40 @@ fn longest_function(text: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::longest_function;
+    use super::{Mode, Options, Runtime, longest_function, schema_hash};
+    use crate::compile_schema;
+    use crate::schema::parse;
+
+    fn hash(source: &str) -> u32 {
+        schema_hash(&parse(source).expect("the schema parses"))
+    }
+
+    #[test]
+    fn the_schema_hash_follows_the_schema_not_its_spelling() {
+        let schema = "event Hit from Client { Damage: u8 }";
+        assert_eq!(hash(schema), hash("event   Hit from Client {\n\tDamage: u8,\n}"));
+        assert_ne!(hash(schema), hash("event Hit from Client { Damage: u16 }"));
+        assert_ne!(hash(schema), hash("event Hit from Client unreliable { Damage: u8 }"));
+        assert_ne!(hash(schema), hash("event Hit from Server { Damage: u8 }"));
+    }
+
+    #[test]
+    fn the_schema_hash_is_the_crc_of_format_version_and_schema() {
+        let schema = parse("event Hit from Client { Damage: u8 }").expect("the schema parses");
+        let input = format!("{}\n{}\n{}", crate::layout::WIRE_FORMAT, env!("CARGO_PKG_VERSION"), schema.text());
+        assert_eq!(schema_hash(&schema), crc32fast::hash(input.as_bytes()), "a new frame format changes the hash");
+    }
+
+    #[test]
+    fn both_modes_export_the_schema_hash() {
+        let schema = parse("event Hit from Client { Damage: u8 }").expect("the schema parses");
+        let expected = format!("SchemaHash = 0x{:X},", schema_hash(&schema));
+        for mode in [Mode::Codec, Mode::Api] {
+            let files = compile_schema(&schema, &Options { mode, runtime: Runtime::Bundled }).expect("it compiles");
+            let module = files.last().expect("a module has a file");
+            assert!(module.text.contains(&expected), "{mode:?} exports `{expected}`:\n{}", module.text);
+        }
+    }
 
     #[test]
     fn the_longest_function_counts_its_lines() {

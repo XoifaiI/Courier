@@ -156,3 +156,75 @@ pub(crate) fn field_type(schema: &Schema, tokens: &[(Token, Span)], index: usize
     let Some(NameUse::Field { owner, name }) = name_use(tokens, index) else { return None };
     owner_fields(schema, owner)?.iter().find(|field| field.name == name).map(|field| field.ty)
 }
+
+#[cfg(test)]
+mod tests {
+    use courier_compiler::schema::{Type, parse, tokenize};
+
+    use super::*;
+
+    const SCHEMA: &str = "struct Point { X: u8 }\nunion Shape { Dot { Size: u8 }, Line }\nevent Hit from Server { At: Point, Items: u8[..4] }\nfunction Ask from Client { Question: u8 } -> { Answer: u16 }";
+
+    /// The index of the `nth` token spelled `word`, from 0.
+    fn find(tokens: &[(Token, Span)], word: &str, nth: usize) -> usize {
+        let mut found = tokens.iter().enumerate().filter(|(_, (token, _))| token.word() == Some(word));
+        found.nth(nth).map(|(index, _)| index).expect("the word is in the schema")
+    }
+
+    #[test]
+    fn each_declaration_is_found_with_its_kind_and_where_its_name_starts() {
+        let tokens = tokenize(SCHEMA).expect("the schema tokenizes");
+        let found: Vec<(DeclarationKind, &str, u32, u32)> = declarations(&tokens)
+            .iter()
+            .map(|declared| (declared.kind, declared.name, declared.span.line, declared.span.column))
+            .collect();
+        let expected = [
+            (DeclarationKind::Struct, "Point", 1, 8),
+            (DeclarationKind::Union, "Shape", 2, 7),
+            (DeclarationKind::Event, "Hit", 3, 7),
+            (DeclarationKind::Function, "Ask", 4, 10),
+        ];
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn a_field_name_knows_what_declares_it() {
+        let tokens = tokenize(SCHEMA).expect("the schema tokenizes");
+        let use_of = |word: &str| name_use(&tokens, find(&tokens, word, 0));
+        assert_eq!(use_of("X"), Some(NameUse::Field { owner: FieldOwner::Struct("Point"), name: "X" }));
+        let size = FieldOwner::Variant { union: "Shape", variant: "Dot" };
+        assert_eq!(use_of("Size"), Some(NameUse::Field { owner: size, name: "Size" }));
+        assert_eq!(use_of("At"), Some(NameUse::Field { owner: FieldOwner::Event("Hit"), name: "At" }));
+        assert_eq!(use_of("Question"), Some(NameUse::Field { owner: FieldOwner::Arguments("Ask"), name: "Question" }));
+        assert_eq!(use_of("Answer"), Some(NameUse::Field { owner: FieldOwner::Results("Ask"), name: "Answer" }));
+    }
+
+    #[test]
+    fn a_declared_name_and_a_type_name_are_told_apart() {
+        let tokens = tokenize(SCHEMA).expect("the schema tokenizes");
+        let declared = name_use(&tokens, find(&tokens, "Point", 0));
+        assert_eq!(declared, Some(NameUse::Declaration { kind: DeclarationKind::Struct, name: "Point" }));
+        assert_eq!(name_use(&tokens, find(&tokens, "Point", 1)), Some(NameUse::Type("Point")));
+        assert_eq!(name_use(&tokens, find(&tokens, "Line", 0)), Some(NameUse::Type("Line")), "a variant has no `:`");
+    }
+
+    #[test]
+    fn a_token_in_a_fields_type_finds_the_field_but_not_past_a_brace() {
+        let tokens = tokenize(SCHEMA).expect("the schema tokenizes");
+        let bound = tokens.iter().position(|(token, _)| *token == Token::Number(4.0)).expect("the bound");
+        assert_eq!(enclosing_field(&tokens, bound), Some(find(&tokens, "Items", 0)));
+        let line = find(&tokens, "Line", 0);
+        assert_eq!(enclosing_field(&tokens, line), None, "the variant comes after the brace closing Dot");
+    }
+
+    #[test]
+    fn a_field_name_gives_its_type() {
+        let tokens = tokenize(SCHEMA).expect("the schema tokenizes");
+        let schema = parse(SCHEMA).expect("the schema parses");
+        let answer = field_type(&schema, &tokens, find(&tokens, "Answer", 0)).expect("a field's type");
+        assert!(matches!(schema.ty(answer), Type::Int { .. }), "{:?}", schema.ty(answer));
+        let reply = schema.functions[0].results[0].ty;
+        assert_eq!(answer, reply);
+        assert_eq!(field_type(&schema, &tokens, find(&tokens, "Hit", 0)), None, "an event's name is no field");
+    }
+}

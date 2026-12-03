@@ -10,7 +10,12 @@ use std::ops::Range;
 use super::numbers::IdCodes;
 use super::packing::Chunk;
 use crate::ids::id;
-use crate::schema::{EnumId, Role, Side, UnionId};
+use crate::schema::{EnumId, Event, Role, Side, UnionId};
+
+/// The version of the frame format (see the `layout` module's doc). Raise it with every change
+/// to what a frame holds or where; the schema hash covers it, so a server and a client built
+/// with two formats refuse each other when the schema binds.
+pub const WIRE_FORMAT: u32 = 1;
 
 id! {
     /// A node in `Layout::nodes`.
@@ -142,8 +147,9 @@ pub enum Count {
     Fixed(u32),
     /// Kept in the head as `leaf`, offset by `min`.
     Head { leaf: LeafSlot, min: u32, max: u32 },
-    /// Written before the items as an Exp-Golomb code of order `k`: short for small counts.
-    Coded { k: u32, max: Option<u32> },
+    /// Any count from 0, written before the items as an Exp-Golomb code of order `k`: short
+    /// for small counts.
+    Coded { k: u32 },
 }
 
 impl Count {
@@ -151,7 +157,7 @@ impl Count {
         match self {
             Count::Fixed(fixed) => Some(fixed),
             Count::Head { max, .. } => Some(max),
-            Count::Coded { max, .. } => max,
+            Count::Coded { .. } => None,
         }
     }
 }
@@ -283,27 +289,45 @@ impl Node {
     }
 }
 
-/// One event of a direction.
+/// One event of a channel.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EventLayout {
     /// Its index in `Schema::events`.
     pub event: usize,
-    /// Its number among its direction's events, from 1; 0 ends a frame.
+    /// Its number among its channel's events, from 1; 0 ends a frame.
     pub id: u32,
     /// The id as sent, `code_bits` wide (see `IdCodes`).
     pub code: u32,
     pub code_bits: u32,
     /// Its head starts on a byte, after the id; see `MAX_UNALIGNED_ITEMS`.
     pub aligned: bool,
-    pub reliable: bool,
     pub role: Role,
     pub node: NodeId,
 }
 
-/// The events one side sends.
+/// One of the two remotes each side sends over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Remote {
+    Reliable,
+    /// For events declared `unreliable`.
+    Unreliable,
+}
+
+impl Remote {
+    pub const BOTH: [Remote; 2] = [Remote::Reliable, Remote::Unreliable];
+
+    /// The remote an event is sent over.
+    pub fn of(event: &Event) -> Remote {
+        if event.reliable { Remote::Reliable } else { Remote::Unreliable }
+    }
+}
+
+/// The events one side sends over one remote. Each channel numbers its own events, so a frame
+/// read from one remote holds none of the other's.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Direction {
+pub struct Channel {
     pub from: Side,
+    pub remote: Remote,
     pub ids: IdCodes,
     pub events: Vec<EventLayout>,
 }
@@ -320,7 +344,7 @@ pub struct Layout<'a> {
     pub groups: Vec<Group>,
     pub paths: Vec<Path<'a>>,
     pub variants: Vec<NodeId>,
-    pub directions: Vec<Direction>,
+    pub channels: Vec<Channel>,
 }
 
 impl<'a> Layout<'a> {
@@ -384,8 +408,8 @@ impl<'a> Layout<'a> {
     }
 
     /// Every event, with its direction.
-    pub fn events(&self) -> impl Iterator<Item = (&Direction, &EventLayout)> {
-        self.directions.iter().flat_map(|direction| direction.events.iter().map(move |event| (direction, event)))
+    pub fn events(&self) -> impl Iterator<Item = (&Channel, &EventLayout)> {
+        self.channels.iter().flat_map(|channel| channel.events.iter().map(move |event| (channel, event)))
     }
 
     /// The node's vectors of three f32 axes that sit side by side from a byte, so a vector

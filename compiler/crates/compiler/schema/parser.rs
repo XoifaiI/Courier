@@ -36,7 +36,7 @@ use std::collections::HashMap;
 use super::built_in_type::{BuiltInType, SizedInt};
 use super::keyword::{DeclarationKind, Keyword};
 use super::lexer::{Token, tokenize_file};
-use super::names::{is_luau_keyword, is_reserved_declaration, is_reserved_field};
+use super::names::{is_luau_keyword, is_reserved_declaration};
 use super::types::{
     Bounds, CALL_ID, Declaration, Enum, EnumId, Event, Field, Function, MAX_SIZE, Role, Schema, Side, Struct, StructId,
     Type, TypeId, UNION_TAG, Union, UnionId, Variant, reply_event_name, result_union_name,
@@ -47,15 +47,6 @@ use crate::error::{Error, SchemaError, Span};
 type Parsed<T> = Result<T, (Span, SchemaError)>;
 
 /// Where a list of fields appears, which decides the names its fields may take.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FieldOwner {
-    /// A struct or a union variant.
-    Type,
-    /// An event, or a function's arguments or results. These fields also may not take a name
-    /// `is_reserved_field` refuses.
-    Message,
-}
-
 struct Parser<'s> {
     /// Every token of the unit, ending with one `End`.
     tokens: Vec<(Token<'s>, Span)>,
@@ -334,7 +325,7 @@ impl<'s> Parser<'s> {
         let (name, span) = self.expect_name("a struct name")?;
         let id = StructId(self.schema.structs.len() as u32);
         self.declare(Cow::Borrowed(name), span)?;
-        let fields = self.fields(FieldOwner::Type)?;
+        let fields = self.fields()?;
         if fields.is_empty() {
             return Err((span, SchemaError::EmptyStruct));
         }
@@ -354,7 +345,7 @@ impl<'s> Parser<'s> {
             if variants.iter().any(|existing| existing.name == variant) {
                 return Err((span, SchemaError::Repeated { kind: "variant", name: variant.to_string() }));
             }
-            let fields = if parser.at("{") { parser.fields(FieldOwner::Type)? } else { Vec::new() };
+            let fields = if parser.at("{") { parser.fields()? } else { Vec::new() };
             if fields.iter().any(|field| field.name == UNION_TAG) {
                 return Err((span, SchemaError::VariantTag));
             }
@@ -380,7 +371,7 @@ impl<'s> Parser<'s> {
             // Checked after parsing, since a field may name a type declared further on.
             self.unreliable_events.push((self.schema.events.len(), span));
         }
-        let fields = self.fields(FieldOwner::Message)?;
+        let fields = self.fields()?;
         self.schema.events.push(Event { name: Cow::Borrowed(name), from, reliable, role: Role::Message, fields });
         Ok(())
     }
@@ -393,12 +384,12 @@ impl<'s> Parser<'s> {
         self.declare(Cow::Owned(reply_event_name(name)), span)?;
         self.declare(Cow::Owned(result_union_name(name)), span)?;
         let from = self.sending_side()?;
-        let arguments = self.fields(FieldOwner::Message)?;
+        let arguments = self.fields()?;
         if arguments.iter().any(|field| field.name == CALL_ID) {
             return Err((span, SchemaError::CallIdArgument));
         }
         self.expect_symbol("->")?;
-        let results = self.fields(FieldOwner::Message)?;
+        let results = self.fields()?;
         self.schema.functions.push(Function { name: Cow::Borrowed(name), from, arguments, results });
         Ok(())
     }
@@ -416,7 +407,7 @@ impl<'s> Parser<'s> {
     }
 
     /// `{ Name: Type, ... }`, which may be empty.
-    fn fields(&mut self, owner: FieldOwner) -> Parsed<Vec<Field<'s>>> {
+    fn fields(&mut self) -> Parsed<Vec<Field<'s>>> {
         let mut fields: Vec<Field<'s>> = Vec::new();
         self.braced_list(|parser| {
             let (name, span) = parser.expect_name("a field name")?;
@@ -425,9 +416,6 @@ impl<'s> Parser<'s> {
             }
             if is_luau_keyword(name) {
                 return Err((span, SchemaError::KeywordField(name.to_string())));
-            }
-            if owner == FieldOwner::Message && is_reserved_field(name) {
-                return Err((span, SchemaError::ReservedField(name.to_string())));
             }
             parser.expect_symbol(":")?;
             let ty = parser.ty()?;
@@ -785,7 +773,7 @@ mod tests {
         assert!(matches!(error("event A from Server { X: u8?[] }"), SchemaError::OptionalElements));
         assert!(matches!(error("struct S { A: u8 } event A from Server { X: map(S, u8) }"), SchemaError::MapKey));
         assert!(matches!(error("event A from Server { X: map(u8, u8?) }"), SchemaError::OptionalMapValues));
-        assert!(matches!(error("event A from Server { Cursor: u8 }"), SchemaError::ReservedField(_)));
+        assert!(matches!(error("event A from Server { end: u8 }"), SchemaError::KeywordField(_)));
         assert!(matches!(error("enum E { A }"), SchemaError::TooFewValues));
         assert!(matches!(error("struct S { A: S }"), SchemaError::HoldsItself(_)));
         assert!(matches!(error("union U { A { B: U[] }, C }"), SchemaError::HoldsItself(_)));

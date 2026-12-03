@@ -5,15 +5,18 @@
 //! words with the event id, then each tail in order, and stores the cursors back in the
 //! header. Each kind of tail is written by the module named for it.
 
+use std::cell::OnceCell;
+
 use super::HeadCheck;
 use crate::codegen::emitter::{Base, Emitter};
 use crate::codegen::luau_types::{Perspective, fields_typed, parameters};
-use crate::codegen::module::Storage;
+use crate::codegen::module::{Mode, Storage};
+use crate::codegen::pieces::Piece;
 use crate::layout::{Count, EventLayout, NodeId, PathId, Tail};
 use crate::luau::builtins::{BAND, ERROR, READU32, WRITEU32};
 use crate::luau::{Block, ExprId, Name, Parameter, Stmt, assign, local, when};
 
-/// The header offsets of a stream, in bytes; the runtime template uses the same.
+/// The header offsets of a stream, in bytes; the runtime's templates use the same.
 pub(super) const HEADER_CURSOR: u32 = 0;
 pub(super) const HEADER_LIMIT: u32 = 4;
 pub(super) const HEADER_TOP: u32 = 8;
@@ -22,9 +25,14 @@ pub(super) const HEADER_MARK: u32 = 16;
 
 pub(super) struct Writer<'e, 'f, 'a> {
     pub(super) emitter: &'f Emitter<'e, 'a>,
+    /// What `Overflow` is called with: the stream, this writer and its arguments.
+    overflow_arguments: Vec<ExprId>,
     /// `Overflow(Stream, WriteX, ...)`: empties the full stream and calls the writer again.
-    overflow_call: ExprId,
+    /// Made when first needed, so a writer that cannot overflow does not use `Overflow`.
+    overflow_call: OnceCell<ExprId>,
     event: &'a str,
+    /// The level `error` blames: the code that sent the message.
+    sender_level: u32,
 }
 
 /// Where a node is being written.
@@ -104,8 +112,13 @@ impl<'a> Writer<'_, '_, 'a> {
     }
 
     pub(super) fn fail(&self, message: String) -> Stmt<'a> {
+        Stmt::Call(self.error(message))
+    }
+
+    /// `error(message, level)`, blaming the code that sent the message.
+    pub(super) fn error(&self, message: String) -> ExprId {
         let ast = self.emitter.ast;
-        Stmt::Call(ast.invoke(ERROR, [ast.string(message)]))
+        ast.invoke(ERROR, [ast.string(message), ast.number(self.sender_level)])
     }
 
     pub(super) fn stream(&self) -> ExprId {
@@ -128,7 +141,9 @@ impl<'a> Writer<'_, '_, 'a> {
 
     /// Returns what `Overflow` returns: the stream is full.
     pub(super) fn overflow(&self) -> Block<'a> {
-        vec![Stmt::Return(vec![self.overflow_call])]
+        let call =
+            self.overflow_call.get_or_init(|| self.emitter.call(Piece::Overflow, self.overflow_arguments.clone()));
+        vec![Stmt::Return(vec![*call])]
     }
 
     pub(super) fn header(&self, offset: u32) -> ExprId {
@@ -244,7 +259,7 @@ impl<'a> Writer<'_, '_, 'a> {
 
         if layout.tails(event.node).is_empty() {
             // A message with only a head has a known size, so the full handler runs first.
-            let full = ast.invoke("Full", [self.stream(), ast.number(bits), ast.number(0)]);
+            let full = self.emitter.call(Piece::Full, [self.stream(), ast.number(bits), ast.number(0)]);
             out.push(when(
                 ast.gt(ast.add(self.cursor(), ast.number(bits)), self.header(HEADER_LIMIT)),
                 vec![Stmt::Call(full), assign(self.cursor(), self.header(HEADER_CURSOR))],
@@ -257,8 +272,8 @@ impl<'a> Writer<'_, '_, 'a> {
         out.push(local(Name::Fixed("Limit"), self.header(HEADER_LIMIT)));
         out.push(self.room(Some(ast.number(bits))));
         if self.has_tail(event, |tail| matches!(tail, Tail::Instance { .. })) {
-            let listed = ast.index(ast.fixed("STREAM_INSTANCES"), self.stream());
-            let list = ast.or(listed, ast.invoke("StreamInstances", [self.stream()]));
+            let listed = ast.index(self.emitter.piece(Piece::StreamInstanceLists), self.stream());
+            let list = ast.or(listed, self.emitter.call(Piece::StreamInstances, [self.stream()]));
             out.push(local(Name::Fixed("Instances"), list));
             out.push(local(Name::Fixed("InstanceCount"), self.header(HEADER_INSTANCES)));
         }
@@ -272,7 +287,10 @@ impl<'a> Writer<'_, '_, 'a> {
         if event.aligned {
             // The mark tells Append where the first aligned message starts, so it can keep
             // the alignment when it copies this stream into another.
-            let mark = ast.sub(ast.add(ast.fixed("Start"), ast.number(event.code_bits + 1)), ast.fixed("HEADER_BITS"));
+            let mark = ast.sub(
+                ast.add(ast.fixed("Start"), ast.number(event.code_bits + 1)),
+                self.emitter.piece(Piece::HeaderBits),
+            );
             out.push(when(ast.eq(self.header(HEADER_MARK), ast.number(0)), vec![self.write_header(HEADER_MARK, mark)]));
         }
         if self.has_tail(event, |tail| matches!(tail, Tail::Instance { .. })) {
@@ -291,7 +309,7 @@ impl<'a> Writer<'_, '_, 'a> {
 }
 
 /// The writer function of `event`.
-pub fn writer<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout, storage: Storage) -> Stmt<'a> {
+pub fn writer<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout, storage: Storage, mode: Mode) -> Stmt<'a> {
     let ast = emitter.ast;
     emitter.begin_function();
     let declared = &emitter.schema.events[event.event];
@@ -304,18 +322,23 @@ pub fn writer<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout, storage: Stora
         Storage::Tables => ast.field(ast.fixed("WRITERS"), &declared.name),
         Storage::Locals => ast.name(writer_name(emitter, event)),
     };
-    let mut arguments = vec![ast.fixed("Stream"), callee];
-    arguments.extend(signature[1..].iter().map(|parameter| ast.name(parameter.name)));
-    let overflow_call = ast.invoke("Overflow", arguments);
+    let mut overflow_arguments = vec![ast.fixed("Stream"), callee];
+    overflow_arguments.extend(signature[1..].iter().map(|parameter| ast.name(parameter.name)));
 
-    let writer = Writer { emitter, overflow_call, event: &declared.name };
+    let writer = Writer {
+        emitter,
+        overflow_arguments,
+        overflow_call: OnceCell::new(),
+        event: &declared.name,
+        sender_level: mode.sender_level(),
+    };
     let mut body = emitter.scope(base, || writer.message_body(event));
     emitter.hoist(&mut body);
     Stmt::Function { name: writer_name(emitter, event), parameters: signature, returns: "()".into(), body }
 }
 
 pub fn writer_name<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout) -> Name<'a> {
-    emitter.ast.symbol(format!("Write{}", emitter.schema.events[event.event].name))
+    emitter.ast.symbol("writer", format!("Write{}", emitter.schema.events[event.event].name))
 }
 
 /// `local name: number = value`.

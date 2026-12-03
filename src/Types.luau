@@ -74,8 +74,11 @@ export type Schema = {
 	SetOnFull: (Handler: (Stream: Stream) -> ()) -> (),
 	IsEmpty: (Stream: Stream) -> boolean,
 	Finish: (Stream: Stream) -> (buffer, { any }?),
-	ReadOnServer: (Frame: buffer, Sender: Player, Received: { any }?) -> boolean,
-	ReadOnClient: (Frame: buffer, Received: { any }?) -> boolean,
+	ReadReliableOnServer: (Frame: buffer, Sender: Player, Received: { any }?) -> boolean,
+	ReadUnreliableOnServer: (Frame: buffer, Sender: Player, Received: { any }?) -> boolean,
+	ReadReliableOnClient: (Frame: buffer, Received: { any }?) -> boolean,
+	ReadUnreliableOnClient: (Frame: buffer, Received: { any }?) -> boolean,
+	SchemaHash: number,
 }
 
 export type Config = {

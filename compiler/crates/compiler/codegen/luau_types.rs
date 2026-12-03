@@ -1,7 +1,7 @@
 //! Luau types for schema types and handlers.
 
 use super::module::Mode;
-use crate::luau::{Name, Parameter};
+use crate::luau::{Ast, Name, Parameter};
 use crate::schema::{Enum, Event, Field, Role, Schema, Side, Type, TypeId, Union};
 
 /// Whose view of a value a Luau type describes.
@@ -56,25 +56,32 @@ pub fn luau_type(schema: &Schema, ty: TypeId, perspective: Perspective) -> Strin
     }
 }
 
-/// A name with its Luau type: a parameter or a field.
+/// A name with its Luau type: a parameter or a field. `name` labels it in a function type;
+/// `local` holds it in the function, and differs for a field whose name is taken.
 #[derive(Debug, Clone)]
 pub struct Typed<'a> {
     pub name: &'a str,
+    pub local: Name<'a>,
     pub ty: String,
 }
 
 impl<'a> Typed<'a> {
     pub fn new(name: &'a str, ty: impl Into<String>) -> Typed<'a> {
-        Typed { name, ty: ty.into() }
+        Typed { name, local: Name::Fixed(name), ty: ty.into() }
+    }
+
+    /// A message's field, held in its field local.
+    pub fn field(name: &'a str, ty: impl Into<String>) -> Typed<'a> {
+        Typed { name, local: Name::Field(name), ty: ty.into() }
     }
 
     pub fn parameter(&self) -> Parameter<'a> {
-        Parameter::new(Name::Fixed(self.name), self.ty.clone())
+        Parameter::new(self.local, self.ty.clone())
     }
 }
 
 pub fn fields_typed<'a>(schema: &Schema, fields: &'a [Field], perspective: Perspective) -> Vec<Typed<'a>> {
-    fields.iter().map(|field| Typed::new(&field.name, luau_type(schema, field.ty, perspective))).collect()
+    fields.iter().map(|field| Typed::field(&field.name, luau_type(schema, field.ty, perspective))).collect()
 }
 
 pub fn parameters<'a>(typed: &[Typed<'a>]) -> Vec<Parameter<'a>> {
@@ -140,37 +147,30 @@ pub fn call_type(schema: &Schema, event: &Event) -> String {
     )
 }
 
-/// `WeaponKind` as `WEAPON_KIND`, for the names of generated tables.
-pub fn screaming(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 4);
-    for (position, character) in text.chars().enumerate() {
-        if character.is_ascii_uppercase() && position > 0 {
-            out.push('_');
-        }
-        out.push(character.to_ascii_uppercase());
-    }
-    out
+/// The array of an enum's names, in order: `Weapon_NAMES`. Printed apart from any other name
+/// spelled alike (`luau::OwnNames`).
+pub fn enum_names<'a>(ast: &Ast<'a>, declared: &Enum) -> Name<'a> {
+    ast.symbol("enum names", format!("{}_NAMES", declared.name))
 }
 
-/// The table of an enum: its names in order, and each name's index from 0.
-pub fn enum_table(declared: &Enum) -> String {
-    format!("{}_ENUM", screaming(&declared.name))
+/// The table from a large enum's names to their indexes from 0.
+pub fn enum_index_table<'a>(ast: &Ast<'a>, declared: &Enum) -> Name<'a> {
+    index_table(ast, &declared.name)
 }
 
-/// The table from a large union's variant names to their indexes.
-pub fn union_index_table(declared: &Union) -> String {
-    format!("{}_INDEX", screaming(&declared.name))
+/// The table from a large union's variant names to their indexes from 0.
+pub fn union_index_table<'a>(ast: &Ast<'a>, declared: &Union) -> Name<'a> {
+    index_table(ast, &declared.name)
+}
+
+/// Enums and unions share one namespace, so their index tables can share one form.
+fn index_table<'a>(ast: &Ast<'a>, name: &str) -> Name<'a> {
+    ast.symbol("index table", format!("{name}_INDEX"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn screaming_splits_words() {
-        assert_eq!(screaming("WeaponKind"), "WEAPON_KIND");
-        assert_eq!(screaming("Hit"), "HIT");
-    }
 
     #[test]
     fn calls_name_their_event_sender_and_arguments() {

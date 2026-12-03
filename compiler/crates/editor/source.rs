@@ -85,3 +85,43 @@ pub(crate) fn name_at(text: &str, tokens: &[(Token, Span)], position: Position) 
 pub(crate) fn tokenize_unit<'s>(files: &[(&str, &'s str)]) -> Vec<FileTokens<'s>> {
     files.iter().enumerate().map(|(index, (_, text))| tokenize_file(text, index as u32).unwrap_or_default()).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use courier_compiler::schema::tokenize;
+
+    use super::*;
+
+    const HIT: &str = "event Hit from Server { Damage: u8 }";
+
+    #[test]
+    fn a_position_counts_utf16_units_where_a_span_counts_bytes() {
+        // The emoji is four bytes and two UTF-16 units, so `b` is byte column 6 and character 3.
+        let text = "x\na😀b";
+        let b = Span { file: 0, line: 2, column: 6 };
+        assert_eq!(lsp_position(text, b), Position::new(1, 3));
+        assert_eq!(span_at(text, Position::new(1, 3)), b);
+    }
+
+    #[test]
+    fn a_position_past_the_end_of_its_line_is_the_end_of_the_line() {
+        assert_eq!(span_at("ab\ncd", Position::new(0, 40)), Span { file: 0, line: 1, column: 3 });
+    }
+
+    #[test]
+    fn a_cursor_just_after_a_word_finds_the_word_but_no_token() {
+        let tokens = tokenize(HIT).expect("the schema tokenizes");
+        let after_hit = Position::new(0, 9);
+        let found = name_at(HIT, &tokens, after_hit).expect("the word before the cursor");
+        assert_eq!(tokens[found].0, Token::Name("Hit"));
+        assert_eq!(token_at(&tokens, span_at(HIT, after_hit)), None, "the cursor is on the space");
+    }
+
+    #[test]
+    fn a_token_covers_its_whole_text() {
+        let tokens = tokenize(HIT).expect("the schema tokenizes");
+        let damage = Span { file: 0, line: 1, column: 25 };
+        assert_eq!(token_range(HIT, &tokens, damage), Range::new(Position::new(0, 24), Position::new(0, 30)));
+        assert_eq!(token_width(&Token::Text("ab")), 4, "a text token counts its quotes");
+    }
+}

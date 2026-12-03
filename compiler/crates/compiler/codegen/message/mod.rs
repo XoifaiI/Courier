@@ -34,10 +34,9 @@ mod whole;
 mod write;
 
 pub use chunks::chunk_tables;
-pub use frame::handlers_table;
-pub use maps::map_power;
+pub use frame::{ChannelNames, handlers_table};
 pub use read::Reader;
-pub use values::MAX_CHAIN;
+pub use values::is_matched_in_turn;
 pub use write::{writer, writer_name};
 
 /// Multiplying by this moves a number down 32 bits: the part above a written word.

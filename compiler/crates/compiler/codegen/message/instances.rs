@@ -5,6 +5,7 @@
 
 use super::read::Reader;
 use super::write::Writer;
+use crate::codegen::pieces::Piece;
 use crate::layout::{InstanceKind, NodeId, PathId, Tail};
 use crate::luau::builtins::TYPEOF;
 use crate::luau::{BinOp, Block, Name, Stmt, assign, increase, local, when};
@@ -15,10 +16,10 @@ impl<'a> Writer<'_, '_, 'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let value = match kind {
             InstanceKind::Instance { .. } => {
-                let cached = ast.index(ast.fixed("HANDLES"), emitter.read(path));
-                ast.or(cached, ast.invoke("NewHandle", [emitter.read(path)]))
+                let cached = ast.index(self.emitter.piece(Piece::Handles), emitter.read(path));
+                ast.or(cached, self.emitter.call(Piece::NewHandle, [emitter.read(path)]))
             }
-            InstanceKind::Handle => ast.or(emitter.read(path), ast.fixed("EMPTY_HANDLE")),
+            InstanceKind::Handle => ast.or(emitter.read(path), self.emitter.piece(Piece::EmptyHandle)),
         };
         vec![
             increase(ast.fixed("InstanceCount"), ast.number(1)),

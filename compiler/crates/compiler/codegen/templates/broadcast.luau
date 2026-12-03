@@ -1,5 +1,3 @@
-local BROADCAST = buffer.create(0)
-
 local function Broadcast(Like: Stream): Stream
 	local Scratch = BROADCAST
 	if buffer.len(Scratch) < buffer.len(Like) then

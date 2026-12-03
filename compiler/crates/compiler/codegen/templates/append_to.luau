@@ -1,10 +1,10 @@
-local function AppendTo(Stream: Stream, From: Stream, FromEnd: number)
+local function AppendTo(Stream: Stream, From: Stream)
 	local Bits = buffer.readu32(From, 0) - HEADER_BITS
 	local Mark = buffer.readu32(From, 16)
 	local Lead = if Mark > 0 then Mark - 1 else Bits
 	local Rest = if Mark > 0 then Bits - bit32.band(Lead + 7, 0xFFFFFFF8) else 0
 	local FromTop = buffer.readu32(From, 8)
-	local Bytes = FromEnd - FromTop
+	local Bytes = buffer.len(From) - FromTop
 	local Cursor = buffer.readu32(Stream, 0)
 	local Top = buffer.readu32(Stream, 8)
 	local Body = if Mark > 0 then bit32.band(Cursor + Lead + 7, 0xFFFFFFF8) else Cursor + Bits

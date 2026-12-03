@@ -12,7 +12,8 @@
 	sends early, and MaxFrameBytes is the biggest frame the server will read from a client
 
 	The server makes the remotes when the schema binds and listens on them before parenting them,
-	so a client never finds a remote nobody listens to
+	so a client never finds a remote nobody listens to. It marks them with the schema's hash, and a
+	client built from another schema or compiler version refuses to bind rather than misread frames
 
 	Return type: the Courier runtime
 	Example usage:
@@ -38,6 +39,7 @@ type Reply = Types.Reply
 type Schema = Types.Schema
 type Stream = Types.Stream
 type Done = (Success: boolean, ...any) -> ()
+type ServerReader = (Frame: buffer, Sender: Player, Received: { any }?) -> boolean
 
 export type Call = Types.Call
 export type Future<T...> = Types.Future<T...>
@@ -142,7 +144,7 @@ local function Flush()
 	end
 end
 
-local function Receive(Player: Player, Frame: unknown, Instances: unknown)
+local function Receive(Read: ServerReader, Player: Player, Frame: unknown, Instances: unknown)
 	local Success = false
 	if typeof(Frame) == "buffer" then
 		local Length = buffer.len(Frame)
@@ -156,7 +158,7 @@ local function Receive(Player: Player, Frame: unknown, Instances: unknown)
 			end
 		else
 			Success = (Instances == nil or type(Instances) == "table")
-				and (Bound :: Schema).ReadOnServer(Frame, Player, Instances :: { any }?)
+				and Read(Frame, Player, Instances :: { any }?)
 		end
 	end
 	local OnFrame = Courier.Config.OnFrame
@@ -367,8 +369,14 @@ function Courier.Bind(Schema: Schema)
 		Unreliable = Instance.new("UnreliableRemoteEvent")
 		Unreliable.Name = "Unreliable"
 		Unreliable.Parent = Remotes
-		Reliable.OnServerEvent:Connect(Receive)
-		Unreliable.OnServerEvent:Connect(Receive)
+		-- Each remote's frames are read with its own reader, which knows only its own events.
+		Reliable.OnServerEvent:Connect(function(...)
+			Receive(Schema.ReadReliableOnServer, ...)
+		end)
+		Unreliable.OnServerEvent:Connect(function(...)
+			Receive(Schema.ReadUnreliableOnServer, ...)
+		end)
+		Remotes:SetAttribute("SchemaHash", Schema.SchemaHash)
 		Remotes.Parent = script
 
 		for _, Player in Players:GetPlayers() do
@@ -378,6 +386,13 @@ function Courier.Bind(Schema: Schema)
 		Players.PlayerRemoving:Connect(RemovePlayer)
 	else
 		local Remotes = script:WaitForChild("Remotes")
+		local ServerHash = Remotes:GetAttribute("SchemaHash")
+		if ServerHash ~= Schema.SchemaHash then
+			error(
+				`Courier: this client's schema (hash {Schema.SchemaHash}) is not the server's (hash {ServerHash}); build both from the same schema with the same compiler`,
+				2
+			)
+		end
 		Reliable = Remotes:WaitForChild("Reliable") :: RemoteEvent
 		Unreliable = Remotes:WaitForChild("Unreliable") :: UnreliableRemoteEvent
 
@@ -385,9 +400,8 @@ function Courier.Bind(Schema: Schema)
 		ClientStreams[1] = Streams[1]
 		ClientStreams[2] = Streams[2]
 
-		local ReadOnClient = Schema.ReadOnClient :: any
-		Reliable.OnClientEvent:Connect(ReadOnClient)
-		Unreliable.OnClientEvent:Connect(ReadOnClient)
+		Reliable.OnClientEvent:Connect(Schema.ReadReliableOnClient :: any)
+		Unreliable.OnClientEvent:Connect(Schema.ReadUnreliableOnClient :: any)
 	end
 
 	RunService.Heartbeat:Connect(Flush)

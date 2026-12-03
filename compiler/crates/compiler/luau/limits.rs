@@ -24,12 +24,8 @@
 //! - `check` the finished chunk. A function over the limits is then an error naming it,
 //!   rather than Luau that fails to load.
 //!
-//! Past loading, `Usage::constants` says whether a function keeps its constants cheap.
-//!
 //! The counts follow the Luau compiler closely but not exactly: where they differ, they
 //! count more than the compiler, so a function that fits here loads.
-
-use std::collections::HashSet;
 
 use super::ast::{Ast, BinOp, Block, Expr, ExprId, Name, Parameter, Stmt};
 
@@ -53,12 +49,6 @@ pub struct Usage {
     pub locals: u32,
     /// The most registers in use at once.
     pub registers: u32,
-    /// How many distinct numbers, strings and names from outside the function it uses: at
-    /// least its constants, since a name from outside may be an upvalue rather than a global.
-    /// Not a limit on loading but on speed: arithmetic takes a constant inside the
-    /// instruction only for a function's first 256 constants, and past 1,024 global and
-    /// library lookups lose their fast form.
-    pub constants: u32,
 }
 
 impl Usage {
@@ -124,6 +114,33 @@ struct Local {
     captured: bool,
 }
 
+/// How a local was declared: by a statement, or by a line of a template's text, which the
+/// generated code refers to by a fixed name with the same text.
+enum Declared<'a> {
+    Name(Name<'a>),
+    Text(String),
+}
+
+impl Declared<'_> {
+    fn is(&self, name: Name) -> bool {
+        match (self, name) {
+            (Declared::Name(declared), name) => *declared == name,
+            (Declared::Text(text), Name::Fixed(fixed)) => text == fixed,
+            // An own name is never printed like a template's local (`OwnNames`).
+            (Declared::Text(_), Name::Field(_) | Name::Symbol(_) | Name::Temp(..)) => false,
+        }
+    }
+}
+
+/// The name a template's line declares: `local NAME ...` or `local function NAME(...)`.
+fn template_local(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("local ")?;
+    let rest = rest.strip_prefix("function ").unwrap_or(rest);
+    let end = rest.find(|character: char| !(character.is_ascii_alphanumeric() || character == '_'));
+    let name = &rest[..end.unwrap_or(rest.len())];
+    (!name.is_empty()).then_some(name)
+}
+
 /// Walks one function's statements in order, giving each a step, and records when each local
 /// is declared and last used and what each step needs on top of the live locals.
 struct Walker<'t, 'a> {
@@ -131,7 +148,7 @@ struct Walker<'t, 'a> {
     step: u32,
     locals: Vec<Local>,
     /// The names declared in each open block, innermost last, with their local.
-    scopes: Vec<Vec<(Name<'a>, usize)>>,
+    scopes: Vec<Vec<(Declared<'a>, usize)>>,
     /// The locals that live to the end of each open loop: its own variables, and those used
     /// inside it that were declared outside it, by the outermost loop they were used in.
     loop_uses: Vec<Vec<usize>>,
@@ -139,7 +156,6 @@ struct Walker<'t, 'a> {
     extra: Vec<u32>,
     /// The registers the open loops keep.
     loop_registers: u32,
-    constants: HashSet<String>,
     free_names: Vec<Name<'a>>,
     oversized: Vec<Oversized>,
     /// The name of the next function expression: the field or key it is stored in.
@@ -156,7 +172,6 @@ impl<'t, 'a> Walker<'t, 'a> {
             loop_uses: Vec::new(),
             extra: vec![0],
             loop_registers: 0,
-            constants: HashSet::new(),
             free_names: Vec::new(),
             oversized: Vec::new(),
             function_name: None,
@@ -176,7 +191,7 @@ impl<'t, 'a> Walker<'t, 'a> {
             locals = locals.max(live as u32);
             registers = registers.max(live as u32 + extra);
         }
-        Usage { locals, registers, constants: self.constants.len() as u32 }
+        Usage { locals, registers }
     }
 
     fn next_step(&mut self) {
@@ -204,6 +219,10 @@ impl<'t, 'a> Walker<'t, 'a> {
     }
 
     fn declare(&mut self, name: Name<'a>) {
+        self.declare_as(Declared::Name(name));
+    }
+
+    fn declare_as(&mut self, declared: Declared<'a>) {
         let local = self.locals.len();
         self.locals.push(Local {
             declared: self.step,
@@ -211,7 +230,7 @@ impl<'t, 'a> Walker<'t, 'a> {
             loop_depth: self.loop_uses.len(),
             captured: false,
         });
-        self.scopes.last_mut().expect("a block is open").push((name, local));
+        self.scopes.last_mut().expect("a block is open").push((declared, local));
     }
 
     fn resolve(&self, name: Name<'a>) -> Option<usize> {
@@ -219,7 +238,7 @@ impl<'t, 'a> Walker<'t, 'a> {
             .iter()
             .rev()
             .flat_map(|scope| scope.iter().rev())
-            .find(|(declared, _)| *declared == name)
+            .find(|(declared, _)| declared.is(name))
             .map(|(_, local)| *local)
     }
 
@@ -379,9 +398,9 @@ impl<'t, 'a> Walker<'t, 'a> {
             // A template's top-level locals are taken to live to the end of the block, as
             // its functions capture them.
             Stmt::Verbatim(text) => {
-                for _ in text.lines().filter(|line| line.starts_with("local ")) {
+                for name in text.lines().filter_map(template_local) {
                     let local = self.locals.len();
-                    self.declare(Name::Fixed(""));
+                    self.declare_as(Declared::Text(name.to_owned()));
                     self.locals[local].captured = true;
                 }
             }
@@ -410,13 +429,16 @@ impl<'t, 'a> Walker<'t, 'a> {
         {
             self.function_name = Some(self.target_text(*target));
         }
-        let target_needs: u32 = targets.iter().map(|target| self.target(*target)).sum();
         match (targets, values) {
+            // A local takes the value straight into its own register.
             ([target], [value]) if self.is_local(*target) => {
-                self.use_target(*target);
+                self.target(*target);
                 self.value(*value).saturating_sub(1)
             }
-            _ => target_needs + self.values(values),
+            _ => {
+                let target_needs: u32 = targets.iter().map(|target| self.target(*target)).sum();
+                target_needs + self.values(values)
+            }
         }
     }
 
@@ -471,12 +493,6 @@ impl<'t, 'a> Walker<'t, 'a> {
         }
     }
 
-    fn use_target(&mut self, target: ExprId) {
-        if let Expr::Name(name) = self.ast.get(target) {
-            self.use_name(name);
-        }
-    }
-
     /// Registers held while `expr` is an operand: none for a local or a constant number,
     /// else what computing it into a register needs.
     fn operand(&mut self, expr: ExprId) -> u32 {
@@ -485,14 +501,7 @@ impl<'t, 'a> Walker<'t, 'a> {
                 self.use_name(name);
                 0
             }
-            Expr::Number(value) => {
-                self.constants.insert(format!("n{}", value.to_bits()));
-                0
-            }
-            Expr::Hex(value) => {
-                self.constants.insert(format!("n{}", (value as f64).to_bits()));
-                0
-            }
+            Expr::Number(_) | Expr::Hex(_) => 0,
             _ => self.value(expr),
         }
     }
@@ -501,20 +510,10 @@ impl<'t, 'a> Walker<'t, 'a> {
     fn value(&mut self, expr: ExprId) -> u32 {
         match self.ast.get(expr) {
             Expr::Name(name) => {
-                if !self.use_name(name) {
-                    self.constants.insert(format!("g{}", self.ast.name_text(name)));
-                }
+                self.use_name(name);
                 1
             }
-            Expr::Number(_) | Expr::Hex(_) => {
-                self.operand(expr);
-                1
-            }
-            Expr::Str(text) => {
-                self.constants.insert(format!("s{text}"));
-                1
-            }
-            Expr::Nil | Expr::Bool(_) | Expr::Vararg => 1,
+            Expr::Number(_) | Expr::Hex(_) | Expr::Str(_) | Expr::Nil | Expr::Bool(_) | Expr::Vararg => 1,
             Expr::Field(object, _) => 1 + self.operand(object),
             Expr::Index(object, key) => {
                 let object_needs = self.operand(object);
@@ -547,7 +546,6 @@ impl<'t, 'a> Walker<'t, 'a> {
                 for entry in &entries {
                     match &entry.key {
                         Some(key) => {
-                            self.constants.insert(format!("s{key}"));
                             if matches!(self.ast.get(entry.value), Expr::Function(_)) {
                                 self.function_name = Some(key.to_string());
                             }
@@ -608,6 +606,31 @@ mod tests {
 
     fn names(ast: &Ast, count: u32) -> Vec<ExprId> {
         (0..count).map(|index| ast.name(Name::Temp('A', index))).collect()
+    }
+
+    #[test]
+    fn a_template_local_is_read_as_a_local() {
+        let ast = Ast::default();
+        let template = "local HEADER = 20
+local function Overflow(Stream: buffer)
+	return Stream
+end
+";
+        let sum = ast.add(ast.fixed("HEADER"), ast.add(ast.fixed("HEADER"), ast.fixed("HEADER")));
+        let body = vec![Stmt::Verbatim(template.into()), local(Name::Temp('A', 0), sum)];
+        // The two template locals and A0, and one register for the sum: a global HEADER would
+        // take a register of its own at each read.
+        let usage = Usage::of(&ast, &[], &body);
+        assert_eq!(usage, Usage { locals: 3, registers: 4 }, "HEADER is the template's local");
+    }
+
+    #[test]
+    fn template_lines_name_what_they_declare() {
+        assert_eq!(template_local("local HEADER = 20"), Some("HEADER"));
+        assert_eq!(template_local("local READ_PAD: number = 8"), Some("READ_PAD"));
+        assert_eq!(template_local("local function Overflow(Stream: Stream, ...: any)"), Some("Overflow"));
+        assert_eq!(template_local("\tlocal Inner = 1"), None);
+        assert_eq!(template_local("type function PickCall(Union: type)"), None);
     }
 
     // The cases below match what `luau.exe` 0.748 loads and refuses.

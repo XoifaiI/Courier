@@ -6,5 +6,6 @@ mod emitter;
 mod luau_types;
 mod message;
 mod module;
+mod pieces;
 
 pub use module::{File, Mode, Options, Runtime, generate};

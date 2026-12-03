@@ -19,9 +19,10 @@ use crate::codegen::emitter::Base;
 use crate::layout::{Chunk, Codec, Count, Leaf, LeafKind, NodeId, PathId, Tail};
 use crate::luau::builtins::{MAX, RSHIFT, TABLE_CREATE, VECTOR3_ZERO};
 use crate::luau::{Block, Entry, ExprId, Name, Stmt, TableStyle, assign, increase, local, when};
+use crate::schema::Side;
 
-/// A list whose items take no bits could claim any count and cost nothing to send, so a
-/// reader refuses one that claims more than this.
+/// A client's list whose items take no bits and hold no instances could claim any count and
+/// cost nothing to send, so the server refuses one that claims more than this.
 const MAX_ZERO_BIT_ITEMS: u32 = 1024;
 
 /// The most leaves of a fixed-size list read without a loop.
@@ -122,7 +123,7 @@ impl<'a> Reader<'_, '_, 'a> {
     ) {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let layout = emitter.layout;
-        out.push(self.refuse_too_many(element, total));
+        out.extend(self.refuse_too_many(element, total));
         if layout.packs_bools(count, element) {
             self.read_bool_bytes(context, element, total, list, out);
             return;
@@ -175,16 +176,29 @@ impl<'a> Reader<'_, '_, 'a> {
         }
     }
 
-    /// Refuses a list whose count could not fit in what is left of the frame.
-    fn refuse_too_many(&self, element: NodeId, total: ExprId) -> Stmt<'a> {
-        let ast = self.emitter.ast;
-        let min_bits = self.emitter.layout.node(element).min_bits;
-        let refused = if min_bits == 0 {
+    /// Refuses, before anything is allocated, a list whose count could not fit in what is
+    /// left of the frame. Items that take no bits are counted instead against the instances
+    /// a client sent, or, holding none, against `MAX_ZERO_BIT_ITEMS`. A client trusts the
+    /// server's count of them: instances that did not replicate arrive as nil, so the server's
+    /// list may be longer than what arrived.
+    fn refuse_too_many(&self, element: NodeId, total: ExprId) -> Option<Stmt<'a>> {
+        let (layout, ast) = (self.emitter.layout, self.emitter.ast);
+        let min_bits = layout.node(element).min_bits;
+        if min_bits > 0 {
+            return Some(when(ast.gt(ast.mul(total, ast.number(min_bits)), self.room()), vec![self.refuse()]));
+        }
+        if self.from == Side::Server {
+            return None;
+        }
+        let instances = layout.tails(element).iter().filter(|tail| matches!(tail, Tail::Instance { .. })).count();
+        let refused = if instances == 0 {
             ast.gt(total, ast.number(MAX_ZERO_BIT_ITEMS))
         } else {
-            ast.gt(ast.mul(total, ast.number(min_bits)), self.room())
+            let left = ast.sub(ast.length(ast.fixed("Instances")), ast.fixed("InstanceCursor"));
+            let needed = if instances == 1 { total } else { ast.mul(total, ast.number(instances as u32)) };
+            ast.gt(needed, left)
         };
-        when(refused, vec![self.refuse()])
+        Some(when(refused, vec![self.refuse()]))
     }
 
     /// Sets a padded list of items with no tails to be read at a byte per item, with no
