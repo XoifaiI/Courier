@@ -15,12 +15,13 @@
 //!
 //! - The bit section is read from bit 0 of byte 0, the low bit of each byte first. It holds the
 //!   messages one after another, each:
-//!   1. the event's id, a truncated binary code (see `IdCodes`) among its channel's events;
-//!   2. for an `aligned` event, zero bits up to the next byte;
-//!   3. the head: the event's fixed-size values at the bit positions of its leaves;
-//!   4. its tails (`Tail`) in order, the values whose size is known only once sent: a list's or
+//!   1. the event's id, a prefix code (see `IdCodes`) among its channel's events, shorter for
+//!      heavier events;
+//!   2. the head: the event's fixed-size values at the bit positions of its leaves;
+//!   3. its tails (`Tail`) in order, the values whose size is known only once sent: a list's or
 //!      map's count and items, a string's or buffer's length, an optional's or union variant's
-//!      node, each item and node with a head and tails of its own.
+//!      node, each item and node with a head and tails of its own. A padded list's items
+//!      start after zero bits up to the next byte.
 //!
 //!   Unused bits of the section's last byte are zero. A reader stops at id 0, which those zero
 //!   bits read as, or when fewer bits than an id's first read are left before the bytes not yet
@@ -34,10 +35,11 @@
 
 mod builder;
 mod numbers;
+mod order;
 mod packing;
 mod types;
 
 pub use builder::{Measure, layout, measure, varies};
-pub use numbers::{IdCodes, bits_for, float_steps, mask, rotation_steps};
+pub use numbers::{IdCodes, bits_for, float_steps, mask, rotation_steps, unit_steps};
 pub use packing::{Chunk, MAX_ADDED_BITS, MAX_PRODUCT, group_bits};
 pub use types::*;

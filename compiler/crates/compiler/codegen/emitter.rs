@@ -20,6 +20,11 @@ pub enum Base<'a> {
     Parameters,
     /// The node is the value of this local.
     Local(Name<'a>),
+    /// The node is the value of this expression, such as a parameter cast to what it holds.
+    Value(ExprId),
+    /// The node is the item at `position` of the column in this local: a field of an item of
+    /// a list held as columns.
+    Column { column: Name<'a>, position: Name<'a> },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -43,7 +48,6 @@ pub struct Emitter<'e, 'a> {
     pub layout: &'e Layout<'a>,
     pub ast: &'e Ast<'a>,
     pieces: Cell<Pieces>,
-    map_power: Cell<u32>,
     temporaries: Cell<u32>,
     bases: RefCell<Vec<(PathId, Base<'a>)>>,
     reads: RefCell<Vec<FieldRead>>,
@@ -58,7 +62,6 @@ impl<'e, 'a> Emitter<'e, 'a> {
             layout,
             ast,
             pieces: Cell::default(),
-            map_power: Cell::new(0),
             temporaries: Cell::new(0),
             bases: RefCell::default(),
             reads: RefCell::default(),
@@ -90,16 +93,9 @@ impl<'e, 'a> Emitter<'e, 'a> {
         self.ast.call(self.piece(piece), arguments)
     }
 
-    /// `MAP_TEMPLATES`, made ready for tables of up to `2^power` entries.
-    pub fn map_templates(&self, power: u32) -> ExprId {
-        self.map_power.set(self.map_power.get().max(power));
-        self.piece(Piece::MapTemplates)
-    }
-
-    /// The runtime pieces the module's code used so far, and the largest power of two its
-    /// maps' tables are made ready for.
-    pub fn used(&self) -> (Pieces, u32) {
-        (self.pieces.get(), self.map_power.get())
+    /// The runtime pieces the module's code used so far.
+    pub fn used(&self) -> Pieces {
+        self.pieces.get()
     }
 
     pub fn begin_function(&self) {
@@ -122,8 +118,14 @@ impl<'e, 'a> Emitter<'e, 'a> {
     /// The expression for the value at `path`: a bound local, a parameter, or a field of its
     /// parent's value.
     pub fn read(&self, path: PathId) -> ExprId {
-        if let Some(Base::Local(name)) = self.base(path) {
-            return self.ast.name(name);
+        match self.base(path) {
+            Some(Base::Local(name)) => return self.ast.name(name),
+            Some(Base::Value(value)) => return value,
+            Some(Base::Column { column, position }) => {
+                let expr = self.ast.index(self.ast.name(column), self.ast.name(position));
+                return self.record(path, expr);
+            }
+            Some(Base::Parameters) | None => {}
         }
         let step = self.layout.path(path);
         let (Some(parent), Some(field)) = (step.parent, step.field) else {
@@ -134,6 +136,11 @@ impl<'e, 'a> Emitter<'e, 'a> {
         }
         let object = self.read(parent);
         let expr = self.ast.field(object, field);
+        self.record(path, expr)
+    }
+
+    /// Notes a read of the value at `path`, for `hoist`.
+    fn record(&self, path: PathId, expr: ExprId) -> ExprId {
         if let Some(scope) = self.current.get() {
             self.reads.borrow_mut().push(FieldRead { path, expr, scope, hoisted: false });
         }

@@ -6,7 +6,9 @@
 //! record it. A piece's Luau is in `templates/`, written once; a number that depends on the
 //! schema or mode, such as `GAP`, is a constant `local` the compiler folds into its uses.
 
-use crate::luau::{Ast, Name, Stmt};
+use std::borrow::Cow;
+
+use crate::luau::{Ast, Compile, Name, Stmt};
 
 /// One name of the runtime. Declared in this order, so each piece comes after the pieces it
 /// needs.
@@ -20,6 +22,9 @@ pub enum Piece {
     Empty,
     ReadScratch,
     StreamInstanceLists,
+    DeltaSent,
+    DeltaKept,
+    Forget,
     OnFull,
     NewStream,
     SetOnFull,
@@ -28,8 +33,14 @@ pub enum Piece {
     Fits,
     Full,
     BroadcastScratch,
+    /// Measures with `buffer.len`, not the header's end, which keeps its cost (44) past what
+    /// Luau inlines (about 26). Inlined into every broadcast method, it took a twentieth off
+    /// `FireAll` to 16 players and added more than half to a large module's bytecode.
     Broadcast,
     Overflow,
+    /// Copies a tail of up to 48 bytes in `f64` words, which keep every bit pattern, NaNs
+    /// included; past that `buffer.copy` (30 ns at any size) is faster. Copied in `u32` words,
+    /// 64 bytes took 60 ns, and 24 bytes 27 against 17.
     AppendTo,
     EmptyList,
     EmptyHandle,
@@ -45,25 +56,29 @@ pub enum Piece {
     Sqrt2,
     PackCFrame,
     UnpackRotation,
+    PackUnit,
+    UnpackUnit,
+    PackAscii,
+    AsciiScratch,
+    UnpackAscii,
     FloatBits,
     F32Bits,
     BitsF32,
     F64Bits,
     BitsF64,
-    MapPower,
     MapTemplates,
 }
 
 /// How a piece is declared.
 enum Text {
-    Luau(&'static str),
+    Luau(Cow<'static, str>),
     /// A constant `local` of this number.
     Number(u32),
 }
 
 impl Piece {
     /// Every piece, in the order they are declared.
-    pub const ALL: [Piece; 40] = [
+    pub const ALL: [Piece; 47] = [
         Piece::Header,
         Piece::HeaderBits,
         Piece::Gap,
@@ -72,6 +87,9 @@ impl Piece {
         Piece::Empty,
         Piece::ReadScratch,
         Piece::StreamInstanceLists,
+        Piece::DeltaSent,
+        Piece::DeltaKept,
+        Piece::Forget,
         Piece::OnFull,
         Piece::NewStream,
         Piece::SetOnFull,
@@ -97,12 +115,16 @@ impl Piece {
         Piece::Sqrt2,
         Piece::PackCFrame,
         Piece::UnpackRotation,
+        Piece::PackUnit,
+        Piece::UnpackUnit,
+        Piece::PackAscii,
+        Piece::AsciiScratch,
+        Piece::UnpackAscii,
         Piece::FloatBits,
         Piece::F32Bits,
         Piece::BitsF32,
         Piece::F64Bits,
         Piece::BitsF64,
-        Piece::MapPower,
         Piece::MapTemplates,
     ];
 
@@ -117,6 +139,9 @@ impl Piece {
             Piece::Empty => "EMPTY",
             Piece::ReadScratch => "READ_SCRATCH",
             Piece::StreamInstanceLists => "STREAM_INSTANCES",
+            Piece::DeltaSent => "DELTA_SENT",
+            Piece::DeltaKept => "DELTA_KEPT",
+            Piece::Forget => "Forget",
             Piece::OnFull => "OnFull",
             Piece::NewStream => "NewStream",
             Piece::SetOnFull => "SetOnFull",
@@ -142,12 +167,16 @@ impl Piece {
             Piece::Sqrt2 => "SQRT2",
             Piece::PackCFrame => "PackCFrame",
             Piece::UnpackRotation => "UnpackRotation",
+            Piece::PackUnit => "PackUnit",
+            Piece::UnpackUnit => "UnpackUnit",
+            Piece::PackAscii => "PackAscii",
+            Piece::AsciiScratch => "ASCII_SCRATCH",
+            Piece::UnpackAscii => "UnpackAscii",
             Piece::FloatBits => "FLOAT_BITS",
             Piece::F32Bits => "F32Bits",
             Piece::BitsF32 => "BitsF32",
             Piece::F64Bits => "F64Bits",
             Piece::BitsF64 => "BitsF64",
-            Piece::MapPower => "MAP_POWER",
             Piece::MapTemplates => "MAP_TEMPLATES",
         }
     }
@@ -166,12 +195,13 @@ impl Piece {
             Piece::AppendTo => &[Piece::Header, Piece::HeaderBits, Piece::Gap, Piece::StreamInstanceLists, Piece::Full],
             Piece::NewHandle => &[Piece::EmptyHandle, Piece::Handles],
             Piece::StreamInstances => &[Piece::StreamInstanceLists],
+            Piece::Forget => &[Piece::DeltaKept],
             Piece::WriteCoded => &[Piece::AppendBits],
             Piece::ReadCoded => &[Piece::Peek],
             Piece::PackCFrame => &[Piece::Sqrt2],
             Piece::UnpackRotation => &[Piece::HalfSqrt2, Piece::Sqrt2],
+            Piece::UnpackAscii => &[Piece::AsciiScratch],
             Piece::F32Bits | Piece::BitsF32 | Piece::F64Bits | Piece::BitsF64 => &[Piece::FloatBits],
-            Piece::MapTemplates => &[Piece::MapPower],
             Piece::Header
             | Piece::HeaderBits
             | Piece::Gap
@@ -180,6 +210,8 @@ impl Piece {
             | Piece::Empty
             | Piece::ReadScratch
             | Piece::StreamInstanceLists
+            | Piece::DeltaSent
+            | Piece::DeltaKept
             | Piece::OnFull
             | Piece::BroadcastScratch
             | Piece::EmptyList
@@ -190,24 +222,67 @@ impl Piece {
             | Piece::StringScratch
             | Piece::HalfSqrt2
             | Piece::Sqrt2
+            | Piece::PackUnit
+            | Piece::UnpackUnit
+            | Piece::PackAscii
+            | Piece::AsciiScratch
             | Piece::FloatBits
-            | Piece::MapPower => &[],
+            | Piece::MapTemplates => &[],
+        }
+    }
+
+    /// How Luau runs the piece, if it is a function: natively when a message's writing or
+    /// reading passes through it, interpreted when it only sets up a stream or reports an error.
+    /// The coded count functions run only for a count past a few thousand, but interpreted a
+    /// long count took five times as long to read or write (180 against 37 ns).
+    fn compile(self) -> Compile {
+        match self {
+            Piece::IsEmpty
+            | Piece::Finish
+            | Piece::Broadcast
+            | Piece::AppendTo
+            | Piece::AppendBits
+            | Piece::WriteCoded
+            | Piece::Peek
+            | Piece::ReadCoded
+            | Piece::PackCFrame
+            | Piece::UnpackRotation
+            | Piece::PackUnit
+            | Piece::UnpackUnit
+            | Piece::PackAscii
+            | Piece::UnpackAscii
+            | Piece::F32Bits
+            | Piece::BitsF32
+            | Piece::F64Bits
+            | Piece::BitsF64 => Compile::Native,
+            _ => Compile::Interpreted,
         }
     }
 
     fn text(self, numbers: &Numbers) -> Text {
-        Text::Luau(match self {
+        if self == Piece::AppendTo && numbers.delta {
+            return Text::Luau(Cow::Owned(forgetting_sent(include_str!("templates/append_to.luau"))));
+        }
+        Text::Luau(Cow::Borrowed(match self {
             Piece::Gap => return Text::Number(numbers.gap),
             Piece::ReadPad => return Text::Number(numbers.read_pad),
             Piece::Sender => return Text::Number(numbers.sender),
-            Piece::MapPower => return Text::Number(numbers.map_power),
-            Piece::Header => "local HEADER = 20\n",
-            Piece::HeaderBits => "local HEADER_BITS = 160\n",
+            Piece::Header => "local HEADER = 24\n",
+            Piece::HeaderBits => "local HEADER_BITS = 192\n",
             Piece::Empty => "local EMPTY = buffer.create(0)\n",
             Piece::ReadScratch => "local READ_SCRATCH = buffer.create(1024)\n",
             Piece::StreamInstanceLists => {
                 "local STREAM_INSTANCES: { [Stream]: { any } } = setmetatable({}, { __mode = \"k\" }) :: any\n"
             }
+            // What each stream last sent of each delta event, by event name then field name.
+            Piece::DeltaSent => {
+                "local DELTA_SENT: { [Stream]: { [string]: { [string]: any } } } = setmetatable({}, { __mode = \"k\" }) :: any\n"
+            }
+            // What each sender's last message of each delta event held: by player on the
+            // server, under `true` on a client.
+            Piece::DeltaKept => "local DELTA_KEPT: { [any]: { [string]: { [string]: any } } } = {}\n",
+            // Drops what a player that left last sent of the delta events.
+            Piece::Forget => "local function Forget(Player: any)\n\tDELTA_KEPT[Player] = nil\nend\n",
             Piece::OnFull => "local OnFull: ((Stream: Stream) -> ())? = nil\n",
             Piece::NewStream => include_str!("templates/new_stream.luau"),
             Piece::SetOnFull => include_str!("templates/set_on_full.luau"),
@@ -235,13 +310,18 @@ impl Piece {
             Piece::Sqrt2 => "local SQRT2 = 1.4142135623730951\n",
             Piece::PackCFrame => include_str!("templates/pack_cframe.luau"),
             Piece::UnpackRotation => include_str!("templates/unpack_rotation.luau"),
+            Piece::PackUnit => include_str!("templates/pack_unit.luau"),
+            Piece::UnpackUnit => include_str!("templates/unpack_unit.luau"),
+            Piece::PackAscii => include_str!("templates/pack_ascii.luau"),
+            Piece::AsciiScratch => "local ASCII_SCRATCH = buffer.create(64)\n",
+            Piece::UnpackAscii => include_str!("templates/unpack_ascii.luau"),
             Piece::FloatBits => "local FLOAT_BITS = buffer.create(8)\n",
             Piece::F32Bits => include_str!("templates/f32_bits.luau"),
             Piece::BitsF32 => include_str!("templates/bits_f32.luau"),
             Piece::F64Bits => include_str!("templates/f64_bits.luau"),
             Piece::BitsF64 => include_str!("templates/bits_f64.luau"),
             Piece::MapTemplates => include_str!("templates/map_templates.luau"),
-        })
+        }))
     }
 }
 
@@ -282,8 +362,16 @@ pub struct Numbers {
     pub read_pad: u32,
     /// `SENDER`: how many levels up from a runtime function's `error` the sender is.
     pub sender: u32,
-    /// `MAP_POWER`: the largest power of two a map's table is made ready for.
-    pub map_power: u32,
+    /// Whether the schema has delta events, whose writers keep what each stream last sent.
+    pub delta: bool,
+}
+
+/// `AppendTo` that forgets what `Stream` last sent of each delta event when `From` holds
+/// delta messages: those were written against `From`'s last values, so the next ones written
+/// to `Stream` are sent whole.
+fn forgetting_sent(append_to: &str) -> String {
+    let (first, rest) = append_to.split_once('\n').expect("AppendTo is a function");
+    format!("{first}\n\tif DELTA_SENT[From] then\n\t\tDELTA_SENT[Stream] = nil\n\tend\n{rest}")
 }
 
 /// The statements that declare `used` and the pieces it needs, in order: a blank line around
@@ -294,7 +382,13 @@ pub fn declare<'a>(ast: &Ast<'a>, used: Pieces, numbers: &Numbers) -> Vec<Stmt<'
     let mut was_long = false;
     for piece in Piece::ALL.into_iter().filter(|piece| used.contains(*piece)) {
         let (statement, long) = match piece.text(numbers) {
-            Text::Luau(text) => (Stmt::Verbatim(text.into()), text.lines().nth(1).is_some()),
+            Text::Luau(text) if piece.compile() == Compile::Native => {
+                (Stmt::Verbatim(format!("@native\n{text}").into()), true)
+            }
+            Text::Luau(text) => {
+                let long = text.lines().nth(1).is_some();
+                (Stmt::Verbatim(text), long)
+            }
             Text::Number(number) => (Stmt::Local(Name::Fixed(piece.name()), None, Some(ast.number(number))), false),
         };
         if !out.is_empty() && (long || was_long) {
@@ -310,7 +404,7 @@ pub fn declare<'a>(ast: &Ast<'a>, used: Pieces, numbers: &Numbers) -> Vec<Stmt<'
 mod tests {
     use super::*;
 
-    const NUMBERS: Numbers = Numbers { gap: 0, read_pad: 0, sender: 0, map_power: 0 };
+    const NUMBERS: Numbers = Numbers { gap: 0, read_pad: 0, sender: 0, delta: false };
 
     fn identifiers(text: &str) -> impl Iterator<Item = &str> {
         text.split(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
@@ -365,13 +459,38 @@ mod tests {
             assert!(text.ends_with('\n'), "{piece:?} ends its last line");
             let mut used: Vec<Piece> = Piece::ALL
                 .into_iter()
-                .filter(|other| *other != piece && identifiers(&code(text)).any(|word| word == other.name()))
+                .filter(|other| *other != piece && identifiers(&code(&text)).any(|word| word == other.name()))
                 .collect();
             let mut needs = piece.needs().to_vec();
             used.sort_by_key(|piece| *piece as usize);
             needs.sort_by_key(|piece| *piece as usize);
             assert_eq!(needs, used, "{piece:?} needs what its Luau uses");
         }
+    }
+
+    #[test]
+    fn only_functions_are_compiled_natively() {
+        for piece in Piece::ALL.into_iter().filter(|piece| piece.compile() == Compile::Native) {
+            let Text::Luau(text) = piece.text(&NUMBERS) else { panic!("{piece:?} is a number, not a function") };
+            assert!(text.starts_with("local function "), "{piece:?} is a function, which `@native` can mark");
+        }
+    }
+
+    #[test]
+    fn a_native_piece_is_declared_with_the_attribute() {
+        let ast = Ast::default();
+        let declared = declare(&ast, Pieces::default().with(Piece::IsEmpty).with(Piece::NewStream), &NUMBERS);
+        let texts: Vec<&str> = declared
+            .iter()
+            .filter_map(|statement| match statement {
+                Stmt::Verbatim(text) => Some(text.as_ref()),
+                _ => None,
+            })
+            .collect();
+        let is_empty = texts.iter().find(|text| text.contains("function IsEmpty")).expect("IsEmpty is declared");
+        let new_stream = texts.iter().find(|text| text.contains("function NewStream")).expect("NewStream is declared");
+        assert!(is_empty.starts_with("@native\nlocal function IsEmpty("), "{is_empty}");
+        assert!(new_stream.starts_with("local function NewStream("), "{new_stream}");
     }
 
     #[test]

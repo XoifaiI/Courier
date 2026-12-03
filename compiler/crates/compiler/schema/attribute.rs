@@ -1,0 +1,137 @@
+//! Attributes: `@name` or `@name(Number, ...)` after a field's type or an event's or function's
+//! side, each stating a fact about the data the compiler then relies on. `AttributeName::text` is the one
+//! place each is spelled, and `AttributeName::place` says where each may be written.
+
+use std::fmt;
+
+/// An attribute's name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttributeName {
+    /// A list's items go up: each at least the one before. Sent as the gaps between them.
+    Sorted,
+    /// No two of a list's items are equal.
+    Distinct,
+    /// A list of structs held as a struct of lists, one per field: `{ X = { 1, 2 }, Y = { 3, 4 } }`
+    /// for `{ { X = 1, Y = 3 }, { X = 2, Y = 4 } }`. Sent the same, but read with no table per item.
+    Soa,
+    /// A list an event's receiver reads an item at a time, when it wants it, from the bytes
+    /// that arrived: `{ Count = 2, Read = function(Index) ... end }`, where `Read` returns the
+    /// item's fields. Only on an event's own fields, of items with a fixed size.
+    View,
+    /// An event that sends only the fields that changed since its last message on the same
+    /// stream; its receiver keeps the others. Reliable events only.
+    Delta,
+    /// An event sent far more often than others, which takes a short id: `@weight(32)`.
+    Hot,
+    /// An event sent far less often than others, whose id may be long: a weight of 1/32.
+    Cold,
+    /// How often an event is sent against one with no weight, which has 1: its id is about
+    /// `log2` of that shorter.
+    Weight,
+}
+
+/// What an attribute is written after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttributePlace {
+    /// A field's type.
+    Field,
+    /// An event's or function's side.
+    Event,
+}
+
+impl AttributePlace {
+    /// The place as an error names it.
+    pub fn text(self) -> &'static str {
+        match self {
+            AttributePlace::Field => "a field",
+            AttributePlace::Event => "an event or function",
+        }
+    }
+}
+
+impl AttributeName {
+    pub const ALL: [AttributeName; 8] = [
+        AttributeName::Sorted,
+        AttributeName::Distinct,
+        AttributeName::Soa,
+        AttributeName::View,
+        AttributeName::Delta,
+        AttributeName::Hot,
+        AttributeName::Cold,
+        AttributeName::Weight,
+    ];
+
+    /// The name as written after `@`.
+    pub fn text(self) -> &'static str {
+        match self {
+            AttributeName::Sorted => "sorted",
+            AttributeName::Distinct => "distinct",
+            AttributeName::Soa => "soa",
+            AttributeName::View => "view",
+            AttributeName::Delta => "delta",
+            AttributeName::Hot => "hot",
+            AttributeName::Cold => "cold",
+            AttributeName::Weight => "weight",
+        }
+    }
+
+    /// Where the attribute may be written.
+    pub fn place(self) -> AttributePlace {
+        match self {
+            AttributeName::Sorted | AttributeName::Distinct | AttributeName::Soa | AttributeName::View => {
+                AttributePlace::Field
+            }
+            AttributeName::Delta | AttributeName::Hot | AttributeName::Cold | AttributeName::Weight => {
+                AttributePlace::Event
+            }
+        }
+    }
+
+    /// How many numbers it takes in brackets.
+    pub fn arguments(self) -> usize {
+        match self {
+            AttributeName::Sorted
+            | AttributeName::Distinct
+            | AttributeName::Soa
+            | AttributeName::View
+            | AttributeName::Delta
+            | AttributeName::Hot
+            | AttributeName::Cold => 0,
+            AttributeName::Weight => 1,
+        }
+    }
+
+    /// The attribute written `name` after `@`, or `None` when there is none.
+    pub fn from_text(name: &str) -> Option<AttributeName> {
+        AttributeName::ALL.into_iter().find(|attribute| attribute.text() == name)
+    }
+
+    /// The attributes that may be written at `place`, quoted and joined for an error.
+    pub fn allowed_at(place: AttributePlace) -> String {
+        let names: Vec<String> = AttributeName::ALL
+            .into_iter()
+            .filter(|attribute| attribute.place() == place)
+            .map(|attribute| format!("\"@{attribute}\""))
+            .collect();
+        names.join(", ")
+    }
+}
+
+impl fmt::Display for AttributeName {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str(self.text())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_attribute_reads_back_from_its_text() {
+        for attribute in AttributeName::ALL {
+            assert_eq!(AttributeName::from_text(attribute.text()), Some(attribute));
+        }
+        assert_eq!(AttributeName::from_text("hot_path"), None);
+    }
+}

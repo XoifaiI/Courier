@@ -63,7 +63,6 @@ export type Event = setmetatable<{
 	read Pack: (...any) -> Args,
 	read Unpack: (Args: Args) -> ...any,
 	Middlewares: { (Call: Call) -> () },
-	read Call: { __index: unknown },
 	Reply: Reply?,
 }, EventImpl>
 
@@ -78,6 +77,9 @@ export type Schema = {
 	ReadUnreliableOnServer: (Frame: buffer, Sender: Player, Received: { any }?) -> boolean,
 	ReadReliableOnClient: (Frame: buffer, Received: { any }?) -> boolean,
 	ReadUnreliableOnClient: (Frame: buffer, Received: { any }?) -> boolean,
+	-- Drops what a player that left last sent of the delta events; there only where a client
+	-- sends one.
+	Forget: ((Player: Player) -> ())?,
 	SchemaHash: number,
 }
 

@@ -2,9 +2,10 @@
 
 use std::fmt::{self, Write as _};
 
+use super::attribute::AttributeName;
 use super::built_in_type::{BuiltInType, SizedInt};
 use super::keyword::{DeclarationKind, Keyword};
-use super::types::{Bounds, Declaration, Field, Role, Schema, Type, TypeId};
+use super::types::{Bounds, COLD_WEIGHT, DEFAULT_WEIGHT, Declaration, Field, HOT_WEIGHT, Role, Schema, Type, TypeId};
 
 impl Schema<'_> {
     /// The schema as source text, which parses back to the same schema.
@@ -26,13 +27,19 @@ impl Schema<'_> {
             if !event.reliable {
                 write!(out, " {}", Keyword::Unreliable)?;
             }
+            write_weight(out, event.weight)?;
+            if event.delta {
+                write!(out, " @{}", AttributeName::Delta)?;
+            }
             out.push(' ');
             self.write_fields(out, &event.fields)?;
             out.push('\n');
         }
         for function in &self.functions {
             let keyword = DeclarationKind::Function.keyword();
-            write!(out, "{keyword} {} {} {} ", function.name, Keyword::From, Keyword::Side(function.from))?;
+            write!(out, "{keyword} {} {} {}", function.name, Keyword::From, Keyword::Side(function.from))?;
+            write_weight(out, function.weight)?;
+            out.push(' ');
             self.write_fields(out, &function.arguments)?;
             out.push_str(" -> ");
             self.write_fields(out, &function.results)?;
@@ -81,12 +88,36 @@ impl Schema<'_> {
             }
             write!(out, "{}: ", field.name)?;
             self.write_type(out, field.ty)?;
+            self.write_field_attributes(out, field.ty)?;
         }
         out.push_str(" }");
         Ok(())
     }
 
-    /// Writes a type as the schema language spells it.
+    /// The attributes of a field's list, or of the list inside its optional.
+    fn write_field_attributes(&self, out: &mut String, ty: TypeId) -> fmt::Result {
+        let list = match self.ty(ty) {
+            Type::Optional(inner) => *inner,
+            _ => ty,
+        };
+        if let Type::Array { form, .. } = self.ty(list) {
+            if form.sorted {
+                write!(out, " @{}", AttributeName::Sorted)?;
+            }
+            if form.distinct {
+                write!(out, " @{}", AttributeName::Distinct)?;
+            }
+            if form.columns {
+                write!(out, " @{}", AttributeName::Soa)?;
+            }
+            if form.view {
+                write!(out, " @{}", AttributeName::View)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes a type as the schema language spells it, without a field's attributes.
     pub fn write_type(&self, out: &mut String, ty: TypeId) -> fmt::Result {
         match self.ty(ty) {
             Type::Bool => write!(out, "{}", BuiltInType::Bool)?,
@@ -109,6 +140,7 @@ impl Schema<'_> {
                 out.push(')');
             }
             Type::Rotation { degrees } => write!(out, "{}({degrees})", BuiltInType::Rotation)?,
+            Type::Unit { degrees } => write!(out, "{}({degrees})", BuiltInType::Unit)?,
             Type::CFrame { min, max, step, degrees } => {
                 write!(out, "{}({min}..{max}, {step}, {degrees})", BuiltInType::CFrame)?;
             }
@@ -119,16 +151,30 @@ impl Schema<'_> {
                 self.write_type(out, *inner)?;
                 out.push('?');
             }
-            Type::Array { element, bounds } => {
+            Type::Array { element, bounds, .. } => {
                 self.write_type(out, *element)?;
                 write!(out, "[{}]", BoundsText(*bounds))?;
             }
             Type::Text(bounds) => write_bytes_type(out, BuiltInType::String, *bounds)?,
+            Type::Ascii(bounds) => write_bytes_type(out, BuiltInType::Ascii, *bounds)?,
             Type::Buffer(bounds) => write_bytes_type(out, BuiltInType::Buffer, *bounds)?,
             Type::Instance { class: Some(class) } => write!(out, "{}({class})", BuiltInType::Instance)?,
             Type::Instance { class: None } => write!(out, "{}", BuiltInType::Instance)?,
             Type::Handle => write!(out, "{}", BuiltInType::Handle)?,
         }
+        Ok(())
+    }
+}
+
+/// An event's or function's weight as its attribute, or nothing for the default.
+fn write_weight(out: &mut String, weight: f64) -> fmt::Result {
+    if weight == HOT_WEIGHT {
+        write!(out, " @{}", AttributeName::Hot)
+    } else if weight == COLD_WEIGHT {
+        write!(out, " @{}", AttributeName::Cold)
+    } else if weight != DEFAULT_WEIGHT {
+        write!(out, " @{}({weight})", AttributeName::Weight)
+    } else {
         Ok(())
     }
 }
@@ -167,7 +213,11 @@ struct Vec { X: float(-100..100, 0.01), Z: i16 }
 union Shape { Circle { Radius: float(0..100, 0.5) }, Nothing }
 event Inventory from Server { Owner: u32, Pos: Vec, Items: Vec[..4], Label: string(2..24), Data: buffer?, Tags: Kind[3] }
 event Draw from Client unreliable { Main: Shape, Mood: Kind?, Spin: rotation(0.5), At: cframe(-10..10, 0.5, 2) }
+event Picks from Client @hot { Ids: u16[..12] @sorted @distinct, Names: string[]? @distinct, Aim: unit(0.25), Moves: Vec[..9]? @soa, Seen: u8[..9] @view }
+event Rare from Server unreliable @weight(0.5) { Code: u8, Tag: ascii(..16) }
+event State from Server @hot @delta { Health: u8, At: vector, Name: string?, Items: u8[] }
 function Buy from Client { Item: int(-5..900), Part: Instance(BasePart) } -> { Granted: bool }
+function Sell from Client @cold { Item: u8 } -> { Sold: bool }
 ";
         let schema = parse(source).expect("valid schema");
         let printed = schema.text();

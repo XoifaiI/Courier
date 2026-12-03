@@ -8,8 +8,13 @@ use super::write::{Context, WriteLocals, Writer, number};
 use crate::codegen::emitter::Base;
 use crate::codegen::pieces::Piece;
 use crate::layout::{BytesKind, Count, MAX_ADDED_BITS, NodeId, Tail};
-use crate::luau::builtins::{STRING_LEN, STRING_SUB, TABLE_CONCAT, WRITESTRING};
+use crate::luau::builtins::{STRING_LEN, STRING_SUB, TABLE_CONCAT, TABLE_CREATE, WRITESTRING};
 use crate::luau::{Block, ExprId, Name, Stmt, assign, decrease, increase, local, when};
+
+/// The most strings a list gathers in the shared scratch table, which keeps them alive until
+/// a later list writes over them. A longer list gathers in a table of its own, so its strings
+/// go when the writer returns or errors: 2,000 strings of a kilobyte stayed alive otherwise.
+const SHARED_SCRATCH_STRINGS: u32 = 256;
 
 /// Where a packed list's strings go.
 #[derive(Clone, Copy)]
@@ -52,7 +57,9 @@ impl<'a> Writer<'_, '_, 'a> {
             && nodes.iter().all(|node| {
                 layout.groups(*node).is_empty()
                     && layout.tails(*node).iter().all(|tail| match tail {
-                        Tail::Bytes { count, .. } => !matches!(count, Count::Coded { .. }),
+                        Tail::Bytes { count, kind, .. } => {
+                            *kind != BytesKind::Ascii && !matches!(count, Count::Coded { .. })
+                        }
                         Tail::Optional { .. }
                         | Tail::Array { .. }
                         | Tail::Map { .. }
@@ -111,7 +118,10 @@ impl<'a> Writer<'_, '_, 'a> {
         if let Strings::Gathered { slot, top, scratch } = packing.strings {
             out.push(local(slot, pieces));
             out.push(local(top, ast.fixed("Top")));
-            out.push(local(scratch, self.emitter.piece(Piece::StringScratch)));
+            let own = ast.invoke(TABLE_CREATE, [pieces, ast.string(String::new())]);
+            let shared = self.emitter.piece(Piece::StringScratch);
+            let large = ast.gt(pieces, ast.number(SHARED_SCRATCH_STRINGS));
+            out.push(local(scratch, ast.if_else(large, own, shared)));
             finish.push(self.write_joined(nodes, total, string_count, pieces, end, (top, scratch)));
         }
         if bits == 0 {

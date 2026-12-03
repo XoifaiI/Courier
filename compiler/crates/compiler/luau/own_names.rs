@@ -260,7 +260,7 @@ fn identifiers(text: &str) -> impl Iterator<Item = &str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::luau::{Ast, Parameter, local};
+    use crate::luau::{Ast, Compile, Parameter, local};
 
     #[test]
     fn a_taken_name_moves_to_the_first_number_nothing_else_uses() {
@@ -268,6 +268,7 @@ mod tests {
         let block = vec![
             Stmt::Verbatim("local Stream_2 = 1".into()),
             Stmt::Function {
+                compile: Compile::Interpreted,
                 name: Name::Fixed("Write"),
                 parameters: vec![
                     Parameter::new(Name::Fixed("Stream"), "buffer"),
@@ -292,6 +293,7 @@ mod tests {
         let block = vec![
             Stmt::Verbatim("local Kind_1 = 1".into()),
             Stmt::Function {
+                compile: Compile::Interpreted,
                 name: Name::Fixed("Write"),
                 parameters: vec![
                     Parameter::new(Name::Fixed("Kind"), "number"),
@@ -309,6 +311,7 @@ mod tests {
     fn a_field_shaped_like_a_temporary_moves_only_when_the_temporary_exists() {
         let ast = Ast::default();
         let block = vec![Stmt::Function {
+            compile: Compile::Interpreted,
             name: Name::Fixed("Write"),
             parameters: vec![Parameter::new(Name::Field("S12"), "number"), Parameter::new(Name::Field("V3"), "number")],
             returns: "()".into(),
@@ -332,6 +335,7 @@ mod tests {
         let block = vec![
             Stmt::Verbatim("local function ReadCoded() end".into()),
             Stmt::Function {
+                compile: Compile::Interpreted,
                 name: Name::Symbol(coded),
                 parameters: vec![Parameter::new(Name::Field("ReadA_NAMES"), "number")],
                 returns: "()".into(),

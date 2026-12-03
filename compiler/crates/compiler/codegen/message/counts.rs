@@ -5,6 +5,7 @@
 //! `top - k` zero bits, a one, then the `top` bits below the top one. Small counts are short.
 
 use super::BITS_PAST_CURSOR;
+use super::columns::Columns;
 use super::read::{ReadLocals, Reader};
 use super::write::{Context, WriteLocals, Writer};
 use crate::codegen::pieces::Piece;
@@ -22,8 +23,12 @@ impl<'a> Writer<'_, '_, 'a> {
         let mut out = Vec::new();
         for (index, tail) in emitter.layout.tails(node).iter().enumerate() {
             let (path, count, unit, total) = match *tail {
-                Tail::Array { path, count, .. } => (path, count, "items", ast.length(emitter.read(path))),
-                Tail::Bytes { path, count, kind: BytesKind::Text } => {
+                Tail::Array { path, count, element, form, .. } => {
+                    let list = emitter.read(path);
+                    let list = if form.columns { ast.field(list, Columns::first(emitter, element)) } else { list };
+                    (path, count, "items", ast.length(list))
+                }
+                Tail::Bytes { path, count, kind: BytesKind::Text | BytesKind::Ascii } => {
                     (path, count, "bytes", ast.invoke(STRING_LEN, [emitter.read(path)]))
                 }
                 Tail::Bytes { path, count, kind: BytesKind::Buffer } => {
@@ -122,6 +127,7 @@ impl<'a> Reader<'_, '_, 'a> {
             Count::Head { leaf, .. } => return ast.name(locals.leaves[leaf.0 as usize]),
             Count::Coded { k } => k,
         };
+        assert!(k > 0, "a coded count has low bits for bit32.extract to take");
         let (value, window, zeros, top) = (emitter.temp('C'), emitter.temp('H'), emitter.temp('Z'), emitter.temp('N'));
         out.push(Stmt::Local(value, Some("number".into()), None));
         let read = ast.invoke(READU32, [self.source(), self.cursor_byte()]);

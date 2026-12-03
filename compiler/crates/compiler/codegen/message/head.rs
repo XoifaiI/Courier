@@ -18,7 +18,7 @@ use crate::luau::builtins::{
 use crate::luau::{Ast, Block, ExprId, Name, Stmt, assign, increase, local};
 
 /// How many scaled words a writer keeps at once; their names are reused in turn.
-const SCALED: u32 = 3;
+const SCALED: u32 = 2;
 
 /// `Byte + offset`: a byte of the head, counted from the first.
 pub(super) fn at_byte<'a>(ast: &Ast<'a>, offset: u32) -> ExprId {
@@ -37,20 +37,12 @@ pub(super) enum FirstWord {
 impl<'a> Writer<'_, '_, 'a> {
     /// Stores a node's leaves and writes its head. `id` is an event id written in the first
     /// word; `before` runs after the leaves are stored and before the words are written.
-    pub(super) fn head(
-        &self,
-        node: NodeId,
-        locals: &WriteLocals<'a>,
-        context: Context,
-        id: Option<u32>,
-        before: Option<Stmt<'a>>,
-    ) -> Block<'a> {
+    pub(super) fn head(&self, node: NodeId, locals: &WriteLocals<'a>, context: Context, id: Option<u32>) -> Block<'a> {
         let ast = self.emitter.ast;
         let bits = self.emitter.layout.node(node).bits;
         let pieces = self.pieces(node);
         if pieces.words.len() == 1 {
             let mut out = self.store_leaves(node, locals, context, Stores::ALL);
-            out.extend(before);
             if bits > 0 {
                 let words = self.emitter.layout.node(node).words();
                 out.push(Stmt::Do(self.write_words(node, locals, context, id, 0..words)));
@@ -62,7 +54,7 @@ impl<'a> Writer<'_, '_, 'a> {
             .filter(|slot| pieces.predeclared[*slot])
             .map(|slot| (locals.leaves[slot], "number".into()))
             .collect();
-        let mut out: Block<'a> = before.into_iter().collect();
+        let mut out = Vec::new();
         if !predeclared.is_empty() {
             out.push(Stmt::Declare(predeclared));
         }
@@ -139,7 +131,8 @@ impl<'a> Writer<'_, '_, 'a> {
     }
 
     /// Writes each word scaled by `P` plus what overflowed from the word below. Going from
-    /// the top down, at most three scaled words are live at once.
+    /// the bottom up, only a word and the one below it are scaled at once: from the top down
+    /// took three, and KitchenSink's native code was 0.4% larger, Wide's 1.1% with 3 more spills.
     fn write_scaled_words(&self, node: NodeId, values: &[ExprId], words: Range<u32>) -> Block<'a> {
         let ast = self.emitter.ast;
         let bits = self.emitter.layout.node(node).bits;
@@ -147,52 +140,32 @@ impl<'a> Writer<'_, '_, 'a> {
         let scaled = |at: u32| Name::Temp('M', at % SCALED);
         let carry = |at: u32| ast.invoke(FLOOR, [ast.mul(ast.name(scaled(at)), ast.number(CARRY))]);
         let shift = ast.invoke(BAND, [self.cursor(), ast.number(7)]);
+        // `// 8` rather than `bit32.rshift`: writers that shifted had more bytecode and spills,
+        // and Bench's events wrote 1 to 2% slower.
         let mut body: Block<'a> = vec![
             local(Name::Fixed("P"), ast.invoke(LSHIFT, [ast.number(1), shift])),
             local(Name::Fixed("Byte"), ast.floor_div(self.cursor(), ast.number(8))),
         ];
-        let mut declared = [false; SCALED as usize];
-        let mut scale = |at: u32| {
-            let first = !declared[(at % SCALED) as usize];
-            declared[(at % SCALED) as usize] = true;
-            let value = ast.mul(values[at as usize], ast.fixed("P"));
-            if first { local(scaled(at), value) } else { assign(ast.name(scaled(at)), value) }
-        };
         let (start, end) = (words.start, words.end);
-        let top = end - 1;
-        body.push(scale(top));
-        if top > start {
-            body.push(scale(top - 1));
+        for at in words {
+            let value = ast.mul(values[at as usize], ast.fixed("P"));
+            body.push(if at < start + SCALED { local(scaled(at), value) } else { assign(ast.name(scaled(at)), value) });
+            let below = if at == start {
+                ast.invoke(
+                    BAND,
+                    [ast.invoke(READU8, [self.stream(), at_byte(ast, at * 4)]), ast.sub(ast.fixed("P"), ast.number(1))],
+                )
+            } else {
+                carry(at - 1)
+            };
+            let word = ast.add(ast.name(scaled(at)), below);
+            body.push(Stmt::Call(ast.invoke(WRITEU32, [self.stream(), at_byte(ast, at * 4), word])));
         }
         // The top word's overflow goes in the byte above it, unless the next piece writes it.
         if end < count || bits + 7 > count * 32 {
-            body.push(Stmt::Call(ast.invoke(WRITEU8, [self.stream(), at_byte(ast, end * 4), carry(top)])));
+            body.push(Stmt::Call(ast.invoke(WRITEU8, [self.stream(), at_byte(ast, end * 4), carry(end - 1)])));
         }
-        for at in (start + 1..end).rev() {
-            if at < top {
-                body.push(scale(at - 1));
-            }
-            let value = ast.add(ast.name(scaled(at)), carry(at - 1));
-            body.push(Stmt::Call(ast.invoke(WRITEU32, [self.stream(), at_byte(ast, at * 4), value])));
-        }
-        let below = ast.invoke(
-            BAND,
-            [ast.invoke(READU8, [self.stream(), at_byte(ast, start * 4)]), ast.sub(ast.fixed("P"), ast.number(1))],
-        );
-        let first = ast.add(ast.name(scaled(start)), below);
-        body.push(Stmt::Call(ast.invoke(WRITEU32, [self.stream(), at_byte(ast, start * 4), first])));
         body
-    }
-
-    /// Writes an aligned event's id at `Start`, before the padding up to its head.
-    pub(super) fn aligned_id(&self, code: u32) -> Stmt<'a> {
-        let ast = self.emitter.ast;
-        let start = ast.fixed("Start");
-        let scale = ast.invoke(LSHIFT, [ast.number(1), ast.invoke(BAND, [start, ast.number(7)])]);
-        let byte = ast.floor_div(start, ast.number(8));
-        let below = ast.invoke(BAND, [ast.invoke(READU8, [self.stream(), byte]), ast.sub(scale, ast.number(1))]);
-        let value = ast.add(ast.mul(ast.number(code), scale), below);
-        Stmt::Call(ast.invoke(WRITEU32, [self.stream(), byte, value]))
     }
 }
 

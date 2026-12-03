@@ -14,7 +14,7 @@ use crate::layout::{Layout, WIRE_FORMAT};
 use crate::luau::builtins::REQUIRE;
 use crate::luau::limits::{self, MAX_LOCALS, Oversized, Usage};
 use crate::luau::{Ast, Entry, ExprId, Name, Stmt, TableStyle, TypeBody, local, print};
-use crate::schema::Schema;
+use crate::schema::{Schema, Side};
 
 /// Luau's type checker is slow on very large code, so a module longer than this, or with a
 /// function longer than `MAX_CHECKED_FUNCTION`, is marked `--!nocheck`.
@@ -100,13 +100,19 @@ fn runtime<'a>(emitter: &Emitter<'_, 'a>, mode: Mode) -> Vec<Stmt<'a>> {
     let layout = emitter.layout;
     let max_words = layout.events().map(|(_, event)| layout.node(event.node).words()).max().unwrap_or(0);
     let max_id_bits = layout.channels.iter().map(|channel| channel.ids.bits).max().unwrap_or(1);
-    let (used, map_power) = emitter.used();
+    let delta = emitter.schema.events.iter().any(|event| event.delta);
+    // A delta schema's `AppendTo` forgets what a stream last sent.
+    let used = if delta && emitter.used().contains(Piece::AppendTo) {
+        emitter.used().with(Piece::DeltaSent)
+    } else {
+        emitter.used()
+    };
     let numbers = Numbers {
         gap: 32 + 7 + max_id_bits,
         read_pad: max_words.max(2) * 4 + 8,
         // A runtime function a writer calls is one level further from the sender.
         sender: mode.sender_level() + 1,
-        map_power,
+        delta,
     };
     let mut out = declare(emitter.ast, used, &numbers);
     out.push(Stmt::Blank);
@@ -167,6 +173,7 @@ fn codec_exports<'a>(emitter: &Emitter<'_, 'a>, storage: Storage) -> Stmt<'a> {
         Entry { key: Some("Write".into()), value: writers },
     ]);
     entries.extend(frame_readers(emitter));
+    entries.extend(forget_entry(emitter));
     entries.extend([
         Entry { key: Some("ServerHandlers".into()), value: ast.fixed("SERVER_HANDLERS") },
         Entry { key: Some("ClientHandlers".into()), value: ast.fixed("CLIENT_HANDLERS") },
@@ -175,10 +182,18 @@ fn codec_exports<'a>(emitter: &Emitter<'_, 'a>, storage: Storage) -> Stmt<'a> {
     Stmt::Return(vec![ast.table(entries, TableStyle::EntryPerLine)])
 }
 
+/// `Forget`, which the runtime calls when a player leaves, where a client sends a delta event:
+/// the server keeps what each player last sent of it.
+fn forget_entry<'a>(emitter: &Emitter<'_, 'a>) -> Option<Entry<'a>> {
+    let kept = emitter.schema.events.iter().any(|event| event.delta && event.from == Side::Client);
+    kept.then(|| piece_entry(emitter, Piece::Forget))
+}
+
 fn bind<'a>(emitter: &Emitter<'_, 'a>) -> Stmt<'a> {
     let ast = emitter.ast;
     let mut codec: Vec<Entry> = STREAM_FUNCTIONS.map(|piece| piece_entry(emitter, piece)).into();
     codec.extend(frame_readers(emitter));
+    codec.extend(forget_entry(emitter));
     codec.push(schema_hash_entry(emitter));
     Stmt::Call(ast.invoke("Courier.Bind", [ast.table(codec, TableStyle::EntryPerLine)]))
 }
@@ -186,10 +201,10 @@ fn bind<'a>(emitter: &Emitter<'_, 'a>) -> Stmt<'a> {
 /// `function Name(...)` as `target = function(...)`, for a module that keeps its functions in
 /// tables (`Storage::Tables`).
 fn into_field<'a>(ast: &Ast<'a>, function: Stmt<'a>, target: ExprId) -> Stmt<'a> {
-    let Stmt::Function { parameters, returns, body, .. } = function else {
+    let Stmt::Function { compile, parameters, returns, body, .. } = function else {
         panic!("only functions become fields");
     };
-    Stmt::Assign(vec![target], vec![ast.function(parameters, returns, body)])
+    Stmt::Assign(vec![target], vec![ast.function(compile, parameters, returns, body)])
 }
 
 fn require_runtime<'a>(ast: &Ast<'a>, options: &'a Options, file: ApiFile) -> Stmt<'a> {
@@ -265,7 +280,7 @@ fn assemble<'a>(
     storage: Storage,
 ) -> (Vec<Stmt<'a>>, Option<Stmt<'a>>) {
     let (mode, ast) = (options.mode, emitter.ast);
-    let mut out = vec![Stmt::Verbatim("--!strict\n--!native\n--!optimize 2\n".into()), Stmt::Blank];
+    let mut out = vec![Stmt::Verbatim("--!strict\n--!optimize 2\n".into()), Stmt::Blank];
     if mode == Mode::Api {
         out.push(require_runtime(ast, options, ApiFile::Implementation));
         out.push(Stmt::Blank);
@@ -387,6 +402,44 @@ mod tests {
             let files = compile_schema(&schema, &Options { mode, runtime: Runtime::Bundled }).expect("it compiles");
             let module = files.last().expect("a module has a file");
             assert!(module.text.contains(&expected), "{mode:?} exports `{expected}`:\n{}", module.text);
+        }
+    }
+
+    #[test]
+    fn only_the_functions_messages_pass_through_are_native() {
+        let schema = parse(concat!(
+            "event Hit from Client { Damage: u8, Names: string[] }\n",
+            "event Aim from Client unreliable { Yaw: u8 }\n",
+            "event Seen from Server { At: f64, Names: string[] }\n",
+            "event Moved from Server unreliable { At: f64 }\n",
+        ))
+        .expect("the schema parses");
+        for mode in [Mode::Codec, Mode::Api] {
+            let files = compile_schema(&schema, &Options { mode, runtime: Runtime::Bundled }).expect("it compiles");
+            let module = &files.last().expect("a module has a file").text;
+            assert!(!module.contains("--!native"), "{mode:?} compiles function by function:\n{module}");
+            let mut lines = module.lines().map(str::trim).peekable();
+            let (mut marked, mut unmarked) = (Vec::new(), Vec::new());
+            while let Some(line) = lines.next() {
+                let Some(function) = lines.peek().and_then(|next| next.strip_prefix("local function ")) else {
+                    continue;
+                };
+                let name = function.split('(').next().expect("a function has a name");
+                if line == "@native" { marked.push(name) } else { unmarked.push(name) }
+            }
+            let readers = ["ReadReliableOnServer", "ReadUnreliableOnServer", "ReadReliableOnClient"];
+            let message_functions = ["WriteHit", "WriteAim", "WriteSeen", "WriteMoved", "ReadUnreliableOnClient"];
+            for name in readers.into_iter().chain(message_functions).chain(["Finish", "IsEmpty"]) {
+                assert!(marked.contains(&name), "{mode:?} marks {name} native: {marked:?}");
+            }
+            assert!(unmarked.contains(&"NewStream"), "{mode:?} leaves stream setup interpreted: {unmarked:?}");
+            if mode == Mode::Api {
+                assert!(module.contains("\tFire = function("), "Fire stays interpreted:\n{module}");
+                for loops in ["FireAll", "FireExcept", "FireList"] {
+                    let marked = format!("\t{loops} = @native function(");
+                    assert!(module.contains(&marked), "{loops} loops over players natively:\n{module}");
+                }
+            }
         }
     }
 

@@ -83,6 +83,8 @@ impl<'a> Reader<'_, '_, 'a> {
                     break;
                 }
                 let next = emitter.temp('Q');
+                // `//` by the base: a floor of the product with the rounded-up reciprocal split
+                // three digits in 18.5 ns against 19.6, too little to see in a reader.
                 out.push(local(next, ast.floor_div(ast.name(quotient), ast.number(digit.base as f64))));
                 let rest = ast.sub(ast.name(quotient), ast.mul(ast.name(next), ast.number(digit.base as f64)));
                 digits[member.0 as usize] = Some(rest);

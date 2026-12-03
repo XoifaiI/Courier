@@ -8,6 +8,7 @@
 		{ "include": "#type" },
 		{ "include": "#side" },
 		{ "include": "#keyword" },
+		{ "include": "#attribute" },
 		{ "include": "#number" },
 		{ "include": "#text" },
 		{ "include": "#operator" }
@@ -32,7 +33,7 @@
 			"patterns": [
 				{
 					"name": "support.type.primitive.courier",
-					"match": "\\b(bool|[ui][0-9]+|int|float|f32|f64|vector|rotation|cframe|string|buffer|map)\\b"
+					"match": "\\b(bool|[ui][0-9]+|int|float|f32|f64|vector|rotation|cframe|unit|string|ascii|buffer|map)\\b"
 				},
 				{
 					"name": "support.class.courier",
@@ -47,6 +48,10 @@
 		"keyword": {
 			"name": "keyword.other.courier",
 			"match": "\\b(from|unreliable)\\b"
+		},
+		"attribute": {
+			"name": "entity.other.attribute-name.courier",
+			"match": "@[A-Za-z_][A-Za-z0-9_]*"
 		},
 		"number": {
 			"name": "constant.numeric.courier",

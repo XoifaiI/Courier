@@ -17,8 +17,9 @@ pub enum Perspective {
 pub fn luau_type(schema: &Schema, ty: TypeId, perspective: Perspective) -> String {
     match schema.ty(ty) {
         Type::Bool => "boolean".to_string(),
+        Type::Ascii(_) => "string".to_string(),
         Type::Int { .. } | Type::Float { .. } | Type::Real { .. } => "number".to_string(),
-        Type::Vector { .. } | Type::RealVector => "Vector3".to_string(),
+        Type::Vector { .. } | Type::RealVector | Type::Unit { .. } => "Vector3".to_string(),
         Type::Rotation { .. } | Type::CFrame { .. } => "CFrame".to_string(),
         Type::Enum(id) => schema.enumeration(*id).name.to_string(),
         Type::Struct(id) => schema.structure(*id).name.to_string(),
@@ -26,6 +27,33 @@ pub fn luau_type(schema: &Schema, ty: TypeId, perspective: Perspective) -> Strin
         Type::Optional(inner) => {
             let inner = luau_type(schema, *inner, perspective);
             if inner.ends_with('?') { inner } else { format!("{inner}?") }
+        }
+        // A receiver's view: `Read` returns an item's fields, or the item when not a struct.
+        Type::Array { element, form, .. } if form.view && perspective == Perspective::Receiver => {
+            let item = match schema.ty(*element) {
+                Type::Struct(id) => {
+                    let fields: Vec<String> = schema
+                        .structure(*id)
+                        .fields
+                        .iter()
+                        .map(|field| luau_type(schema, field.ty, perspective))
+                        .collect();
+                    format!("({})", fields.join(", "))
+                }
+                _ => luau_type(schema, *element, perspective),
+            };
+            format!("{{ Count: number, Read: (Index: number) -> {item} }}")
+        }
+        // A struct of lists, each of a field's values. Its fields hold no nil.
+        Type::Array { element, form, .. } if form.columns => {
+            let Type::Struct(id) = schema.ty(*element) else { panic!("a list held as columns holds structs") };
+            let columns: Vec<String> = schema
+                .structure(*id)
+                .fields
+                .iter()
+                .map(|field| format!("{}: {{ {} }}", field.name, luau_type(schema, field.ty, perspective)))
+                .collect();
+            format!("{{ {} }}", columns.join(", "))
         }
         // A list or map skips instances that did not arrive, so its instances are never nil.
         Type::Array { element, .. } => {

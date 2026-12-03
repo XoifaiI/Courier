@@ -9,13 +9,22 @@
 use super::head::FirstWord;
 use super::pieces::is_wide;
 use super::read::{ReadContext, Reader, reader_name};
+use super::values::{Limit, LimitRun, any_non_finite};
 use crate::codegen::luau_types::sender_type;
 use crate::codegen::module::{Mode, Storage};
 use crate::codegen::pieces::Piece;
 use crate::layout::{Channel, Codec, EventLayout, LeafKind, LeafSlot, Remote, mask};
 use crate::luau::builtins::{BAND, COPY, CREATE, FILL, LEN, MAX, READU32, RSHIFT};
-use crate::luau::{BinOp, Block, Entry, ExprId, Name, Parameter, Stmt, TableStyle, assign, increase, local, when};
-use crate::schema::{ERROR_REASON, RESULT_OK, Role, Side, UNION_TAG};
+use crate::luau::{
+    BinOp, Block, Compile, Entry, ExprId, Name, Parameter, Stmt, TableStyle, assign, increase, local, when,
+};
+use crate::schema::{DEFAULT_WEIGHT, Role, Side};
+
+/// The largest frame whose scratch buffer a reader keeps for the next frame. A larger frame's
+/// is dropped, and the next frame makes one of its own size: a single frame of 2 MB kept 2 MB
+/// alive otherwise. The buffer doubles as it grows, so a kept one is at most twice this. The
+/// frame's length is tested, not the buffer's: `buffer.len` added 12 ns to every frame.
+const KEPT_SCRATCH_FRAME: u32 = 65536;
 
 /// The table of handlers for events from `from`.
 pub fn handlers_table(from: Side) -> &'static str {
@@ -81,6 +90,8 @@ impl<'a> Reader<'_, '_, 'a> {
         let ast = self.emitter.ast;
         let is_empty = ast.eq(ast.invoke(LEN, [ast.fixed("Frame")]), ast.number(0));
         Stmt::Function {
+            // Only a hostile peer sends here, and the check is one call either way.
+            compile: Compile::Interpreted,
             name: Name::Fixed(ChannelNames::of(channel).reader),
             parameters: vec![Parameter::new(Name::Fixed("Frame"), "buffer")],
             returns: "boolean".into(),
@@ -111,7 +122,10 @@ impl<'a> Reader<'_, '_, 'a> {
         body.extend([
             local(Name::Fixed("Valid"), ast.boolean(true)),
             self.frame_loop(channel),
-            assign(self.emitter.piece(Piece::ReadScratch), self.source()),
+            when(
+                ast.le(ast.fixed("Length"), ast.number(KEPT_SCRATCH_FRAME)),
+                vec![assign(self.emitter.piece(Piece::ReadScratch), self.source())],
+            ),
             Stmt::Return(vec![ast.fixed("Valid")]),
         ]);
 
@@ -121,6 +135,7 @@ impl<'a> Reader<'_, '_, 'a> {
         }
         parameters.push(Parameter::new(Name::Fixed("Received"), "{ any }?"));
         Stmt::Function {
+            compile: Compile::Native,
             name: Name::Fixed(ChannelNames::of(channel).reader),
             parameters,
             returns: "boolean".into(),
@@ -153,15 +168,18 @@ impl<'a> Reader<'_, '_, 'a> {
     }
 
     /// Whether an event is read inline in the frame loop: it has no tails and a narrow head.
+    /// Large heads stay inline too: reading Bench's 7-word Input with a reader of its own took
+    /// 156 to 168 ns a message, and KitchenSink's 35-field WideEvent was no faster out of line.
     fn is_inline(&self, event: &EventLayout) -> bool {
         self.emitter.layout.tails(event.node).is_empty() && !is_wide(self.emitter.layout, event.node)
     }
 
     /// Ids are a prefix code: the frequent events have short ids. The table maps every
-    /// window of `bits` bits to the event its low bits start with; 0 ends the frame.
+    /// window of `bits` bits to the event its low bits start with; 0 ends the frame. Even
+    /// codes need none: the window's low bits are the id.
     fn id_table(&self, channel: &Channel) -> Option<(Name<'a>, Stmt<'a>)> {
-        let ids = channel.ids;
-        if ids.short == 0 {
+        let ids = &channel.ids;
+        if ids.is_even() {
             return None;
         }
         let ast = self.emitter.ast;
@@ -186,10 +204,10 @@ impl<'a> Reader<'_, '_, 'a> {
         let count = channel.events.len();
         assert!(count > 0, "a channel with no events is read by `empty_channel_reader`, which has no loop");
         let ast = self.emitter.ast;
-        let ids = channel.ids;
+        let ids = &channel.ids;
         let first = ids.first_bits();
         let window = || ast.invoke(RSHIFT, [ast.name(Name::Temp('A', 0)), ast.fixed("Shift")]);
-        let tag = if ids.short > 0 {
+        let tag = if !ids.is_even() {
             let at = ast.add(ast.invoke(BAND, [window(), ast.hex(mask(ids.bits))]), ast.number(1));
             Stmt::Local(Name::Fixed("Tag"), Some("number".into()), Some(ast.index(ast.fixed("Ids"), at)))
         } else {
@@ -203,9 +221,25 @@ impl<'a> Reader<'_, '_, 'a> {
             tag,
             when(ast.eq(ast.fixed("Tag"), ast.number(0)), vec![Stmt::Break]),
         ];
-        body.extend(self.dispatch(1, count, channel));
+        body.extend(self.dispatch_heavy(count, channel));
         let more = ast.binary(BinOp::Le, ast.add(self.cursor(), ast.number(first)), self.bit_limit());
         Stmt::While(more, body)
+    }
+
+    /// Picks the event `Tag` names: the events heavier than the default first, in turn, as the
+    /// channel puts them first, then the rest by binary search.
+    fn dispatch_heavy(&self, count: usize, channel: &Channel) -> Block<'a> {
+        let ast = self.emitter.ast;
+        let schema = self.emitter.schema;
+        let heavy =
+            channel.events.iter().take_while(|event| schema.events[event.event].weight > DEFAULT_WEIGHT).count();
+        if heavy == 0 || heavy >= count {
+            return self.dispatch(1, count, channel);
+        }
+        let branches = (1..=heavy)
+            .map(|id| (ast.eq(ast.fixed("Tag"), ast.number(id as f64)), self.read_event(&channel.events[id - 1])))
+            .collect();
+        vec![Stmt::If(branches, Some(self.dispatch(heavy + 1, count, channel)))]
     }
 
     /// Picks the event `Tag` names among events `low..=high` by binary search.
@@ -232,15 +266,9 @@ impl<'a> Reader<'_, '_, 'a> {
     fn read_event(&self, event: &EventLayout) -> Block<'a> {
         let ast = self.emitter.ast;
         if self.is_inline(event) {
-            assert!(!event.aligned, "an aligned event holds a list or map, so it has tails");
             return self.read_inline(event);
         }
         let mut out = Vec::new();
-        if event.aligned {
-            let past = ast.add(self.cursor(), ast.number(event.code_bits + 7));
-            out.push(assign(self.cursor(), ast.invoke(BAND, [past, ast.hex(0xFFFF_FFF8)])));
-            out.push(when(ast.gt(self.cursor(), self.bit_limit()), self.refuse_in_loop()));
-        }
         let mut arguments = vec![self.source(), self.cursor(), ast.fixed("ByteCursor")];
         let mut targets = vec![self.cursor(), ast.fixed("ByteCursor")];
         if self.has_instances(event.node) {
@@ -269,7 +297,23 @@ impl<'a> Reader<'_, '_, 'a> {
         let (reads, digits) = self.group_reads(node, extract, || self.refuse_in_loop(), None);
         let mut values = Vec::new();
         let mut checks = Vec::new();
-        for (leaf, digit) in leaves.iter().zip(digits) {
+        let mut floats = Vec::new();
+        // Leaves in a row with the same largest value are checked at once.
+        let mut run = LimitRun::default();
+        let end_run = |checks: &mut Block<'a>, run: &mut LimitRun<'a>| {
+            if let Some(test) = run.take(ast) {
+                checks.push(when(test, self.refuse_in_loop()));
+            }
+        };
+        let is_float = |slot: usize| matches!(leaves[slot].kind, LeafKind::Value(Codec::F32));
+        let float_alone = |slot: usize| {
+            is_float(slot) && !(slot > 0 && is_float(slot - 1)) && !(slot + 1 < leaves.len() && is_float(slot + 1))
+        };
+        for (slot, (leaf, digit)) in leaves.iter().zip(digits).enumerate() {
+            // Floats in a row are checked at once.
+            if !matches!(leaf.kind, LeafKind::Value(Codec::F32)) && !floats.is_empty() {
+                checks.push(when(any_non_finite(ast, &std::mem::take(&mut floats)), self.refuse_in_loop()));
+            }
             if let Some(digit) = digit {
                 values.push(self.leaf_value(context, leaf, digit));
                 continue;
@@ -287,26 +331,41 @@ impl<'a> Reader<'_, '_, 'a> {
                 let low = *values.last().expect("a double's low word comes first");
                 let high = emitter.temp('V');
                 checks.push(local(high, self.extract(context, leaf)));
-                let refused = self.non_finite(context, leaf, ast.name(high)).expect("a double's high word");
+                let refused = self.non_finite_double(ast.name(high));
                 checks.push(when(refused, self.refuse_in_loop()));
                 values.push(self.emitter.call(Piece::BitsF64, [low, ast.name(high)]));
                 continue;
             }
             let stored = emitter.temp('V');
-            if let Some(refused) = self.non_finite(context, leaf, ast.name(stored)) {
+            if float_alone(slot) {
                 checks.push(local(stored, self.extract(context, leaf)));
-                checks.push(when(refused, self.refuse_in_loop()));
+                checks.push(when(self.lone_non_finite(context, leaf, ast.name(stored)), self.refuse_in_loop()));
                 values.push(self.leaf_value(context, leaf, ast.name(stored)));
+                continue;
+            }
+            if matches!(leaf.kind, LeafKind::Value(Codec::F32)) {
+                // Checked with the floats beside it, at once.
+                checks.push(local(stored, self.leaf_value(context, leaf, self.extract(context, leaf))));
+                floats.push(stored);
+                values.push(ast.name(stored));
                 continue;
             }
             match leaf.check_max {
                 Some(max) => {
+                    let limit = Limit { stored, max };
+                    if !run.joins(limit) {
+                        end_run(&mut checks, &mut run);
+                    }
+                    run.push(limit);
                     checks.push(local(stored, self.extract(context, leaf)));
-                    checks.push(when(ast.gt(ast.name(stored), ast.number(max as f64)), self.refuse_in_loop()));
                     values.push(self.leaf_value(context, leaf, ast.name(stored)));
                 }
                 None => values.push(self.leaf_value(context, leaf, self.extract(context, leaf))),
             }
+        }
+        end_run(&mut checks, &mut run);
+        if !floats.is_empty() {
+            checks.push(when(any_non_finite(ast, &floats), self.refuse_in_loop()));
         }
         out.extend(checks);
         out.extend(reads);
@@ -345,27 +404,24 @@ impl<'a> Reader<'_, '_, 'a> {
                 }
                 call_handler(ast.call(ast.fixed("Handler"), arguments))
             }
+            // The runtime's Deliver runs the handler, through the record if the message has
+            // middleware: a record is made by the first middleware, so most messages have none.
             (Mode::Api, Role::Message) => {
-                let mut arguments = vec![ast.fixed("Handler"), peer()];
+                let mut arguments = vec![record(), ast.fixed("Handler"), peer()];
                 arguments.extend(values);
-                call_handler(ast.method(record(), "Handle", arguments))
+                call_handler(ast.invoke("DELIVER", arguments))
             }
             (Mode::Api, Role::Request(_)) => {
                 let mut arguments = vec![handler(), peer()];
                 arguments.extend(values);
                 vec![Stmt::Call(ast.method(record(), "HandleInvoke", arguments))]
             }
-            (Mode::Api, Role::Reply(function)) => {
-                let [call_id, result] = values[..] else { panic!("a reply is a call id and a union") };
-                let mut succeeded = vec![peer(), call_id, ast.boolean(true)];
-                let results = &emitter.schema.function(function).results;
-                succeeded.extend(results.iter().map(|field| ast.field(result, &field.name)));
-                let failed = vec![peer(), call_id, ast.boolean(false), ast.field(result, ERROR_REASON)];
-                let ok = ast.eq(ast.field(result, UNION_TAG), ast.string(RESULT_OK));
-                vec![Stmt::If(
-                    vec![(ok, vec![Stmt::Call(ast.invoke("COMPLETE", succeeded))])],
-                    Some(vec![Stmt::Call(ast.invoke("COMPLETE", failed))]),
-                )]
+            // A reply's values are its call id, whether the call succeeded, and the results or
+            // the reason it failed, as the variant it holds was read.
+            (Mode::Api, Role::Reply(_)) => {
+                let mut arguments = vec![peer()];
+                arguments.extend(values);
+                vec![statement(ast.invoke("COMPLETE", arguments))]
             }
         }
     }

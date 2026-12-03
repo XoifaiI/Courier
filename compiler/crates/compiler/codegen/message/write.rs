@@ -6,17 +6,22 @@
 //! header. Each kind of tail is written by the module named for it.
 
 use std::cell::OnceCell;
+use std::ops::Range;
 
 use super::HeadCheck;
+use super::delta::DeltaFields;
 use crate::codegen::emitter::{Base, Emitter};
 use crate::codegen::luau_types::{Perspective, fields_typed, parameters};
 use crate::codegen::module::{Mode, Storage};
 use crate::codegen::pieces::Piece;
-use crate::layout::{Count, EventLayout, NodeId, PathId, Tail};
+use crate::layout::{Count, EventLayout, Layout, NodeId, PathId, Tail};
 use crate::luau::builtins::{BAND, ERROR, READU32, WRITEU32};
-use crate::luau::{Block, ExprId, Name, Parameter, Stmt, assign, local, when};
+use crate::luau::{BinOp, Block, Compile, ExprId, Name, Parameter, Stmt, assign, local, when};
+use crate::schema::{ERROR_REASON, RESULT_OK, Role, UnionId};
 
-/// The header offsets of a stream, in bytes; the runtime's templates use the same.
+/// The header offsets of a stream, in bytes; the runtime's templates use the same. The last
+/// word, at 20, is the stream's length, which only the templates read: `buffer.len` costs
+/// four times a read.
 pub(super) const HEADER_CURSOR: u32 = 0;
 pub(super) const HEADER_LIMIT: u32 = 4;
 pub(super) const HEADER_TOP: u32 = 8;
@@ -30,9 +35,44 @@ pub(super) struct Writer<'e, 'f, 'a> {
     /// `Overflow(Stream, WriteX, ...)`: empties the full stream and calls the writer again.
     /// Made when first needed, so a writer that cannot overflow does not use `Overflow`.
     overflow_call: OnceCell<ExprId>,
-    event: &'a str,
+    pub(super) event: &'a str,
     /// The level `error` blames: the code that sent the message.
     sender_level: u32,
+    /// In the API, the path of a reply's result union, which the writer takes as `Success`,
+    /// `Reason` and the results rather than as a table: the table took 26 ns a reply to make.
+    pub(super) reply: Option<PathId>,
+    mark: Mark,
+    /// A delta event's fields it may leave out.
+    pub(super) delta: DeltaFields<'a>,
+}
+
+/// How a message keeps the bit where its first padded list's padding starts, in the local
+/// `Mark`, for the stream's header once the message is written. `Append` copies the bits
+/// before it shifted and those after it a byte at a time, so the padded lists stay on bytes.
+/// The header is set only by a written message: one that fails or overflows half written
+/// leaves it as it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mark {
+    /// The message has no padded list.
+    Unpadded,
+    /// The top-level list at this path is the first padded one in every message.
+    At(PathId),
+    /// A padded list may come first or not at all: the first one written sets `Mark`.
+    First,
+}
+
+impl Mark {
+    fn of(layout: &Layout, node: NodeId) -> Mark {
+        let padded = |tail: &Tail| matches!(tail, Tail::Array { padded: true, .. });
+        let tails = layout.tails(node);
+        let Some(first) = tails.iter().position(|tail| layout.tail_holds(tail, &padded)) else {
+            return Mark::Unpadded;
+        };
+        match tails[first] {
+            Tail::Array { path, padded: true, .. } => Mark::At(path),
+            _ => Mark::First,
+        }
+    }
 }
 
 /// Where a node is being written.
@@ -167,7 +207,7 @@ impl<'a> Writer<'_, '_, 'a> {
             if check == HeadCheck::Needed && bits > 0 {
                 out.push(self.room(Some(emitter.ast.number(bits))));
             }
-            out.extend(self.head(node, &locals, context, None, None));
+            out.extend(self.head(node, &locals, context, None));
             out.extend(self.tails(node, &locals, context));
             out
         })
@@ -178,21 +218,30 @@ impl<'a> Writer<'_, '_, 'a> {
         let mut out = Vec::new();
         for (index, tail) in emitter.layout.tails(node).iter().enumerate() {
             match *tail {
-                Tail::Optional { path, node: inner, .. } => {
-                    out.push(when(
-                        ast.ne(emitter.read(path), ast.nil()),
-                        self.write_node(inner, context, HeadCheck::Needed),
-                    ));
+                Tail::Optional { path, node: inner, delta, .. } => {
+                    let sent =
+                        if delta { ast.name(self.delta.changed(path)) } else { ast.ne(emitter.read(path), ast.nil()) };
+                    out.push(when(sent, self.write_node(inner, context, HeadCheck::Needed)));
                 }
-                Tail::Array { path, count, element, chunk, padded } => {
+                Tail::Array { path, count, element, form, .. } if form.sorted => {
+                    out.extend(self.write_coded_count(count, locals.counts[index]));
+                    let total = locals.count(emitter, index, count);
+                    out.extend(self.write_sorted(path, element, form.distinct, total, context));
+                }
+                Tail::Array { path, count, element, chunk, padded, form } => {
                     out.extend(self.write_coded_count(count, locals.counts[index]));
                     let total = locals.count(emitter, index, count);
                     if padded {
+                        out.extend(self.mark(path));
                         out.push(self.align_cursor());
                     }
                     let prefix = self.inner_prefix(context, path, "[].");
                     let inner = Context { prefix: &prefix, aligned: padded };
-                    out.extend(self.write_array(path, count, element, chunk, total, inner));
+                    if form.columns {
+                        out.extend(self.write_columns(path, element, total, context, inner));
+                    } else {
+                        out.extend(self.write_array(path, count, element, chunk, total, inner));
+                    }
                 }
                 Tail::Map { path, count, key, value } => {
                     out.extend(self.write_coded_count(count, locals.counts[index]));
@@ -201,21 +250,38 @@ impl<'a> Writer<'_, '_, 'a> {
                 }
                 Tail::Bytes { path, count, kind } => {
                     let total = locals.count(emitter, index, count);
-                    out.extend(self.write_bytes(path, count, kind, total, locals.counts[index]));
+                    out.extend(self.write_bytes(path, count, kind, total, locals.counts[index], context));
                 }
                 Tail::Instance { path, kind } => out.extend(self.write_instance(path, kind)),
-                Tail::Union { path, tag, ref variants, optional, .. } => {
+                Tail::Union { path, union, tag, ref variants, optional } => {
                     let prefix = self.inner_prefix(context, path, ".");
                     let inner = Context { prefix: &prefix, ..context };
                     let tag = locals.leaves[tag.0 as usize];
                     let value = locals.unions[index].expect("a union tail has a union local");
-                    out.extend(self.write_variants(tag, variants, optional, value, |variant| {
+                    out.extend(self.write_variants(tag, variants, optional, |variant| {
+                        if self.reply == Some(path) {
+                            self.bind_result(union, variants, variant);
+                        } else {
+                            emitter.bind(emitter.layout.node(variant).base, Base::Local(value));
+                        }
                         self.write_node(variant, inner, HeadCheck::Needed)
                     }));
                 }
             }
         }
         out
+    }
+
+    /// Keeps the cursor in `Mark`, before the padding of the padded list at `path`, if it may
+    /// be the message's first.
+    fn mark(&self, path: PathId) -> Option<Stmt<'a>> {
+        let ast = self.emitter.ast;
+        let at = ast.sub(self.cursor(), ast.minus(self.emitter.piece(Piece::HeaderBits), 1.0));
+        match self.mark {
+            Mark::At(first) if first == path => Some(local(Name::Fixed("Mark"), at)),
+            Mark::First => Some(when(ast.eq(ast.fixed("Mark"), ast.number(0)), vec![assign(ast.fixed("Mark"), at)])),
+            Mark::Unpadded | Mark::At(_) => None,
+        }
     }
 
     /// Moves the cursor up to the next byte, where a padded list starts.
@@ -229,16 +295,17 @@ impl<'a> Writer<'_, '_, 'a> {
         let node = event.node;
         let locals = WriteLocals::new(self.emitter, node);
         let context = Context::TOP;
-        let mut body = self.early_values(node, &locals, context);
+        let mut body = self.delta_start(&self.delta);
+        body.extend(self.early_values(node, &locals, context));
         body.extend(self.counts(node, &locals, context));
         body.extend(self.open_stream(event));
-        if event.aligned {
-            body.extend(self.head(node, &locals, context, None, Some(self.aligned_id(event.code))));
-        } else {
-            body.extend(self.head(node, &locals, context, Some(event.code), None));
+        body.extend(self.head(node, &locals, context, Some(event.code)));
+        if self.mark == Mark::First {
+            body.push(local(Name::Fixed("Mark"), self.emitter.ast.number(0)));
         }
         body.extend(self.tails(node, &locals, context));
         body.extend(self.close_stream(event));
+        body.extend(self.delta_end(&self.delta));
         body
     }
 
@@ -246,16 +313,7 @@ impl<'a> Writer<'_, '_, 'a> {
     fn open_stream(&self, event: &EventLayout) -> Block<'a> {
         let (layout, ast) = (self.emitter.layout, self.emitter.ast);
         let bits = layout.node(event.node).bits;
-        let mut out = Vec::new();
-        if event.aligned {
-            // An aligned message's id goes at the cursor and its head starts on the next byte.
-            out.push(local(Name::Fixed("Start"), self.header(HEADER_CURSOR)));
-            let past = ast.add(ast.fixed("Start"), ast.number(event.code_bits + 7));
-            let aligned = ast.invoke(BAND, [past, ast.hex(0xFFFF_FFF8)]);
-            out.push(local(Name::Fixed("Cursor"), aligned));
-        } else {
-            out.push(local(Name::Fixed("Cursor"), self.header(HEADER_CURSOR)));
-        }
+        let mut out = vec![local(Name::Fixed("Cursor"), self.header(HEADER_CURSOR))];
 
         if layout.tails(event.node).is_empty() {
             // A message with only a head has a known size, so the full handler runs first.
@@ -284,14 +342,15 @@ impl<'a> Writer<'_, '_, 'a> {
     fn close_stream(&self, event: &EventLayout) -> Block<'a> {
         let ast = self.emitter.ast;
         let mut out = vec![self.write_header(HEADER_CURSOR, self.cursor())];
-        if event.aligned {
-            // The mark tells Append where the first aligned message starts, so it can keep
-            // the alignment when it copies this stream into another.
-            let mark = ast.sub(
-                ast.add(ast.fixed("Start"), ast.number(event.code_bits + 1)),
-                self.emitter.piece(Piece::HeaderBits),
-            );
-            out.push(when(ast.eq(self.header(HEADER_MARK), ast.number(0)), vec![self.write_header(HEADER_MARK, mark)]));
+        let unmarked = ast.eq(self.header(HEADER_MARK), ast.number(0));
+        let set = vec![self.write_header(HEADER_MARK, ast.fixed("Mark"))];
+        match self.mark {
+            Mark::Unpadded => {}
+            Mark::At(_) => out.push(when(unmarked, set)),
+            Mark::First => {
+                let marked = ast.gt(ast.fixed("Mark"), ast.number(0));
+                out.push(when(ast.binary(BinOp::And, marked, unmarked), set));
+            }
         }
         if self.has_tail(event, |tail| matches!(tail, Tail::Instance { .. })) {
             out.push(self.write_header(HEADER_INSTANCES, ast.fixed("InstanceCount")));
@@ -306,6 +365,41 @@ impl<'a> Writer<'_, '_, 'a> {
     fn has_tail(&self, event: &EventLayout, found: impl Fn(&Tail) -> bool) -> bool {
         self.emitter.layout.any_tail(event.node, &found)
     }
+
+    /// Reads a reply's variant from the writer's parameters: the results are parameters of
+    /// their own names, and a failed call's reason is `Reason`, which a result may also be named.
+    fn bind_result(&self, union: UnionId, variants: &Range<u32>, variant: NodeId) {
+        let (emitter, layout) = (self.emitter, self.emitter.layout);
+        let position = layout.variant_nodes(variants).iter().position(|node| *node == variant);
+        let declared = &emitter.schema.union(union).variants[position.expect("the variant is the union's")];
+        if declared.name == RESULT_OK {
+            emitter.bind(layout.node(variant).base, Base::Parameters);
+            return;
+        }
+        let [Tail::Bytes { path, .. }] = *layout.tails(variant) else {
+            panic!("a failed call's one field is its reason")
+        };
+        // `Reason` is nil when the call succeeded, so the parameter is optional.
+        let reason = emitter.ast.cast(emitter.ast.name(Name::Fixed(ERROR_REASON)), "string");
+        emitter.bind(path, Base::Value(reason));
+    }
+}
+
+/// The parameters a reply's writer takes after its stream in the API: the call id, whether the
+/// call succeeded, why it failed if it did, and its results if it did not.
+fn reply_parameters<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout) -> Option<(Vec<Parameter<'a>>, PathId)> {
+    let Role::Reply(function) = event.role else { return None };
+    let declared = &emitter.schema.events[event.event];
+    let result = emitter.layout.tails(event.node).iter().find_map(|tail| match tail {
+        Tail::Union { path, .. } => Some(*path),
+        _ => None,
+    })?;
+    let mut all = parameters(&fields_typed(emitter.schema, &declared.fields[..1], Perspective::Sender));
+    all.push(Parameter::new(Name::Fixed("Success"), "boolean"));
+    all.push(Parameter::new(Name::Fixed(ERROR_REASON), "string?"));
+    let results = &emitter.schema.function(function).results;
+    all.extend(parameters(&fields_typed(emitter.schema, results, Perspective::Sender)));
+    Some((all, result))
 }
 
 /// The writer function of `event`.
@@ -317,7 +411,20 @@ pub fn writer<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout, storage: Stora
     emitter.bind(base, Base::Parameters);
 
     let mut signature = vec![Parameter::new(Name::Fixed("Stream"), "Stream")];
-    signature.extend(parameters(&fields_typed(emitter.schema, &declared.fields, Perspective::Sender)));
+    let reply = match mode {
+        Mode::Api => reply_parameters(emitter, event),
+        Mode::Codec => None,
+    };
+    let reply = match reply {
+        Some((taken, result)) => {
+            signature.extend(taken);
+            Some(result)
+        }
+        None => {
+            signature.extend(parameters(&fields_typed(emitter.schema, &declared.fields, Perspective::Sender)));
+            None
+        }
+    };
     let callee = match storage {
         Storage::Tables => ast.field(ast.fixed("WRITERS"), &declared.name),
         Storage::Locals => ast.name(writer_name(emitter, event)),
@@ -331,10 +438,19 @@ pub fn writer<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout, storage: Stora
         overflow_call: OnceCell::new(),
         event: &declared.name,
         sender_level: mode.sender_level(),
+        reply,
+        mark: Mark::of(emitter.layout, event.node),
+        delta: DeltaFields::of(emitter, event),
     };
     let mut body = emitter.scope(base, || writer.message_body(event));
     emitter.hoist(&mut body);
-    Stmt::Function { name: writer_name(emitter, event), parameters: signature, returns: "()".into(), body }
+    Stmt::Function {
+        compile: Compile::Native,
+        name: writer_name(emitter, event),
+        parameters: signature,
+        returns: "()".into(),
+        body,
+    }
 }
 
 pub fn writer_name<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout) -> Name<'a> {

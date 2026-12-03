@@ -117,6 +117,13 @@ pub(crate) fn type_text(schema: &Schema, ty: TypeId) -> String {
             Some(_) => format!("{}, then its bytes in the byte section", sized_text(bits, "length")),
             None => "a length of at least 4 bits, then its bytes in the byte section".to_string(),
         },
+        Type::Ascii(bounds) => match bounds.max {
+            Some(max) if max == bounds.min => {
+                format!("exactly {max} characters in {} bytes, in the byte section", layout::ascii_bytes(max))
+            }
+            Some(_) => format!("{}, then 7 bits a character in the byte section", sized_text(bits, "length")),
+            None => "a length of at least 4 bits, then 7 bits a character in the byte section".to_string(),
+        },
         Type::Instance { .. } | Type::Handle => "no bits; it is sent beside the frame as an InstanceHandle".to_string(),
         Type::Union(_) => format!("{}, then the chosen variant's fields", sized_text(bits, "variant tag")),
         Type::Optional(inner) if matches!(schema.ty(*inner), Type::Union(_)) => {
@@ -139,6 +146,7 @@ pub(crate) fn type_text(schema: &Schema, ty: TypeId) -> String {
         | Type::Real { .. }
         | Type::RealVector
         | Type::Rotation { .. }
+        | Type::Unit { .. }
         | Type::CFrame { .. }
         | Type::Struct(_) => {
             if variable {
@@ -154,18 +162,14 @@ pub(crate) fn type_text(schema: &Schema, ty: TypeId) -> String {
 
 /// The fewest bits a message takes, its id included.
 pub(crate) fn message_min_bits(layout: &Layout, message: &EventLayout) -> u32 {
-    layout.node(message.node).min_bits + if message.aligned { message.code_bits } else { 0 }
+    layout.node(message.node).min_bits
 }
 
 /// Hover text for one message: its size, then a line per field.
 pub(crate) fn message_text(schema: &Schema, layout: &Layout, message: &EventLayout) -> String {
     let declared = &schema.events[message.event];
     let total = message_min_bits(layout, message);
-    let id_text = if message.aligned {
-        format!("the {} bit id and up to 7 bits of padding to a byte included", message.code_bits)
-    } else {
-        format!("the {} bit id included", message.code_bits)
-    };
+    let id_text = format!("the {} bit id included", message.code_bits);
     let mut lines = if layout::varies(layout, message.node) {
         let variable_fields = variable_field_names(schema, &declared.fields);
         let variable_fields =

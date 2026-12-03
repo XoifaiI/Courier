@@ -45,7 +45,7 @@ impl<'s> Token<'s> {
 }
 
 /// Tried before numbers, so `->` is not read as a minus sign.
-const SYMBOLS: [&str; 12] = ["..", "->", "{", "}", "(", ")", "[", "]", ":", ",", "?", "="];
+const SYMBOLS: [&str; 13] = ["..", "->", "{", "}", "(", ")", "[", "]", ":", ",", "?", "=", "@"];
 
 /// Tokenizes one file, whose spans name file 0.
 pub fn tokenize(source: &str) -> Result<Vec<(Token<'_>, Span)>, (Span, SchemaError)> {

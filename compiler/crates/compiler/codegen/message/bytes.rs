@@ -2,11 +2,17 @@
 //! ones start, and `Limit` is how far the bits from the front may go.
 
 use super::read::{ReadContext, Reader};
-use super::write::Writer;
+use super::write::{Context, Writer};
 use crate::codegen::pieces::Piece;
-use crate::layout::{BytesKind, Count, PathId};
-use crate::luau::builtins::{COPY, CREATE, READSTRING, RSHIFT, WRITESTRING};
-use crate::luau::{Block, ExprId, Name, Stmt, assign, decrease, local, when};
+use crate::layout::{BytesKind, Count, PathId, ascii_bytes};
+use crate::luau::builtins::{COPY, CREATE, READSTRING, RSHIFT, UTF8_LEN, WRITESTRING};
+use crate::luau::{Ast, Block, ExprId, Name, Stmt, assign, decrease, local, when};
+use crate::schema::Side;
+
+/// The bytes `characters` of ASCII take, as Luau: `ascii_bytes` at run time.
+fn ascii_length(ast: &Ast, characters: ExprId) -> ExprId {
+    ast.floor_div(ast.add(ast.mul(characters, ast.number(7)), ast.number(7)), ast.number(8))
+}
 
 impl<'a> Writer<'_, '_, 'a> {
     /// `count_local` holds the length when it is sent.
@@ -17,14 +23,20 @@ impl<'a> Writer<'_, '_, 'a> {
         kind: BytesKind,
         total: ExprId,
         count_local: Option<Name<'a>>,
+        context: Context,
     ) -> Block<'a> {
         let ast = self.emitter.ast;
         let mut out = Vec::new();
+        let length = match (kind, count) {
+            (BytesKind::Ascii, Count::Fixed(fixed)) => ast.number(ascii_bytes(fixed)),
+            (BytesKind::Ascii, _) => ascii_length(ast, total),
+            (BytesKind::Text | BytesKind::Buffer, _) => total,
+        };
         match count {
             Count::Fixed(0) => {}
-            Count::Fixed(_) => out.extend(self.lower_top(total)),
+            Count::Fixed(_) => out.extend(self.lower_top(length)),
             Count::Head { .. } | Count::Coded { .. } => {
-                out.push(when(ast.gt(total, ast.number(0)), self.lower_top(total)))
+                out.push(when(ast.gt(total, ast.number(0)), self.lower_top(length)))
             }
         }
         if matches!(count, Count::Coded { .. }) {
@@ -32,7 +44,14 @@ impl<'a> Writer<'_, '_, 'a> {
         } else {
             out.push(self.room(None));
         }
-        out.push(self.copy_bytes(path, kind, total));
+        if kind == BytesKind::Ascii {
+            let packed =
+                self.emitter.call(Piece::PackAscii, [self.stream(), ast.fixed("Top"), self.emitter.read(path), total]);
+            let message = format!("Courier: {} must be ASCII, every byte below 128", self.place(context, path));
+            out.push(when(ast.not(packed), vec![self.fail(message)]));
+        } else {
+            out.push(self.copy_bytes(path, kind, total));
+        }
         out
     }
 
@@ -61,6 +80,7 @@ impl<'a> Writer<'_, '_, 'a> {
             BytesKind::Buffer => {
                 ast.invoke(COPY, [self.stream(), ast.fixed("Top"), emitter.read(path), ast.number(0), length])
             }
+            BytesKind::Ascii => panic!("ASCII is packed by `write_bytes`"),
         };
         Stmt::Call(copy)
     }
@@ -77,6 +97,14 @@ impl<'a> Reader<'_, '_, 'a> {
         out: &mut Block<'a>,
     ) {
         let ast = self.emitter.ast;
+        let characters = total;
+        let total = if kind == BytesKind::Ascii {
+            let bytes = self.emitter.temp('B');
+            out.push(local(bytes, ascii_length(ast, characters)));
+            ast.name(bytes)
+        } else {
+            total
+        };
         // Already checked for every item at once when the list was validated.
         if !context.checked {
             let front = match context.head_end {
@@ -90,6 +118,20 @@ impl<'a> Reader<'_, '_, 'a> {
         match kind {
             BytesKind::Text => {
                 out.push(local(value, ast.invoke(READSTRING, [self.source(), ast.fixed("ByteCursor"), total])));
+                // A server refuses a client's string that is not UTF-8, which Roblox's text
+                // services and data stores do not take. `utf8.len` reads each byte: Bench's 500
+                // strings took 15 µs more to read, 22 µs before. Testing for bytes past ASCII
+                // first, or one `utf8.len` over a message's bytes with each string starting a
+                // character, took as long or longer.
+                if self.from == Side::Client {
+                    let invalid = ast.eq(ast.invoke(UTF8_LEN, [ast.name(value)]), ast.nil());
+                    out.push(when(invalid, vec![self.refuse()]));
+                }
+            }
+            BytesKind::Ascii => {
+                let unpacked =
+                    self.emitter.call(Piece::UnpackAscii, [self.source(), ast.fixed("ByteCursor"), characters]);
+                out.push(local(value, unpacked));
             }
             BytesKind::Buffer => {
                 out.push(local(value, ast.invoke(CREATE, [total])));

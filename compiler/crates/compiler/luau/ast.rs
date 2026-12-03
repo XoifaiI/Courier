@@ -126,8 +126,21 @@ impl<'a> Parameter<'a> {
     }
 }
 
+/// How Luau runs a function. Once a module marks any function `@native`, it runs every
+/// function it does not mark in the interpreter, its top level included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compile {
+    /// Compiled to machine code at `require`, printed with `@native`: for the functions every
+    /// message passes through.
+    Native,
+    /// Left as bytecode: setup, error paths and thin wrappers, which native code would only
+    /// make larger and slower to load.
+    Interpreted,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Function<'a> {
+    pub compile: Compile,
     pub parameters: Vec<Parameter<'a>>,
     pub returns: TypeText<'a>,
     pub body: Block<'a>,
@@ -161,6 +174,7 @@ pub enum Stmt<'a> {
     Return(Vec<ExprId>),
     Break,
     Function {
+        compile: Compile,
         name: Name<'a>,
         parameters: Vec<Parameter<'a>>,
         returns: TypeText<'a>,
@@ -379,6 +393,10 @@ impl<'a> Ast<'a> {
         self.binary(BinOp::Lt, left, right)
     }
 
+    pub fn le(&self, left: ExprId, right: ExprId) -> ExprId {
+        self.binary(BinOp::Le, left, right)
+    }
+
     pub fn eq(&self, left: ExprId, right: ExprId) -> ExprId {
         self.binary(BinOp::Eq, left, right)
     }
@@ -418,12 +436,13 @@ impl<'a> Ast<'a> {
 
     pub fn function(
         &self,
+        compile: Compile,
         parameters: Vec<Parameter<'a>>,
         returns: impl Into<TypeText<'a>>,
         body: Block<'a>,
     ) -> ExprId {
         let mut functions = self.functions.borrow_mut();
-        functions.push(Function { parameters, returns: returns.into(), body });
+        functions.push(Function { compile, parameters, returns: returns.into(), body });
         let index = functions.len() as u32 - 1;
         drop(functions);
         self.push(Expr::Function(index))

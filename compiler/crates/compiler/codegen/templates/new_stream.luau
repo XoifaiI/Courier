@@ -6,5 +6,6 @@ local function NewStream(Capacity: number): Stream
 	buffer.writeu32(Stream, 8, End)
 	buffer.writeu32(Stream, 12, 0)
 	buffer.writeu32(Stream, 16, 0)
+	buffer.writeu32(Stream, 20, End)
 	return Stream
 end

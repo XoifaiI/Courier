@@ -20,8 +20,10 @@ pub enum BuiltInType {
     F64,
     Vector,
     Rotation,
+    Unit,
     CFrame,
     String,
+    Ascii,
     Buffer,
     Instance,
     Handle,
@@ -29,7 +31,7 @@ pub enum BuiltInType {
 }
 
 impl BuiltInType {
-    pub const ALL: [BuiltInType; 13] = [
+    pub const ALL: [BuiltInType; 15] = [
         BuiltInType::Bool,
         BuiltInType::Int,
         BuiltInType::Float,
@@ -37,8 +39,10 @@ impl BuiltInType {
         BuiltInType::F64,
         BuiltInType::Vector,
         BuiltInType::Rotation,
+        BuiltInType::Unit,
         BuiltInType::CFrame,
         BuiltInType::String,
+        BuiltInType::Ascii,
         BuiltInType::Buffer,
         BuiltInType::Instance,
         BuiltInType::Handle,
@@ -55,8 +59,10 @@ impl BuiltInType {
             BuiltInType::F64 => "f64",
             BuiltInType::Vector => "vector",
             BuiltInType::Rotation => "rotation",
+            BuiltInType::Unit => "unit",
             BuiltInType::CFrame => "cframe",
             BuiltInType::String => "string",
+            BuiltInType::Ascii => "ascii",
             BuiltInType::Buffer => "buffer",
             BuiltInType::Instance => "Instance",
             BuiltInType::Handle => "Handle",

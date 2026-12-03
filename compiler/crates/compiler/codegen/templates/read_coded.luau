@@ -26,9 +26,9 @@ local function ReadCoded(Source: buffer, Cursor: number, K: number): (number, nu
 	local Got = 0
 	while Got < N do
 		local Take = math.min(N - Got, 16)
-		Value += bit32.extract(Peek(Source, Cursor), 0, Take) * 2 ^ Got
+		Value = bit32.bor(Value, bit32.lshift(bit32.extract(Peek(Source, Cursor), 0, Take), Got))
 		Cursor += Take
 		Got += Take
 	end
-	return Value + 2 ^ N - 2 ^ K, Cursor
+	return Value + bit32.lshift(1, N) - bit32.lshift(1, K), Cursor
 end

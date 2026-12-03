@@ -593,7 +593,7 @@ impl<'t, 'a> Walker<'t, 'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::luau::{Entry, TableStyle, local};
+    use crate::luau::{Compile, Entry, TableStyle, local};
 
     fn parameter(name: &'static str) -> Parameter<'static> {
         Parameter::new(Name::Fixed(name), "number")
@@ -721,6 +721,7 @@ end
         let mut inner = locals(&ast, 210);
         inner.push(Stmt::Return(vec![ast.sum(names(&ast, 210))]));
         let chunk = vec![Stmt::Function {
+            compile: Compile::Interpreted,
             name: Name::Fixed("Big"),
             parameters: vec![parameter("X")],
             returns: "number".into(),

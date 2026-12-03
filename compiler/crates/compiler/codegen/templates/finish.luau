@@ -1,7 +1,7 @@
 local function Finish(Stream: Stream): (buffer, { any }?)
 	local Bits = buffer.readu32(Stream, 0) - HEADER_BITS
 	local Top = buffer.readu32(Stream, 8)
-	local End = buffer.len(Stream)
+	local End = buffer.readu32(Stream, 20)
 	local Tail = End - Top
 	local BitBytes = bit32.rshift(Bits + 7, 3)
 	local Frame = buffer.create(BitBytes + Tail)
@@ -9,7 +9,6 @@ local function Finish(Stream: Stream): (buffer, { any }?)
 	local Last = bit32.rshift(Bits, 3)
 	if Last < BitBytes then
 		buffer.writeu8(Frame, Last, bit32.band(buffer.readu8(Frame, Last), bit32.rshift(255, 8 - bit32.band(Bits, 7))))
-		buffer.fill(Frame, Last + 1, 0, BitBytes - Last - 1)
 	end
 	if Tail > 0 then
 		buffer.copy(Frame, BitBytes, Stream, Top, Tail)

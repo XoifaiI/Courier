@@ -1,7 +1,11 @@
 //! Runs the generated Luau. Each schema in `tests/schemas` is compiled in codec mode and handed
 //! to `round_trip/harness.luau`, which writes random messages, reads them back and compares,
-//! then feeds the readers damaged frames and checks that nothing invalid reaches a handler. The
-//! harness runs twice, interpreted and as native code, since the two can differ.
+//! then feeds the readers damaged frames and checks that nothing invalid reaches a handler, and
+//! that each value a reader checks against its largest, in a head or a list, is refused one
+//! above it. The harness
+//! runs twice, interpreted and as native code, since the two can differ.
+//!
+//! The harness `require`s the module as `common` prepares it, so the native run is native.
 //!
 //! Every file of both modes is also compiled to native code for x64 and ARM, which fails if
 //! any function cannot be: Luau would quietly run it interpreted instead.
@@ -10,12 +14,17 @@
 //! must be on `PATH`. The native compile needs `luau-compile`, named by `LUAU_COMPILE` or found
 //! on `PATH`. `COURIER_SEED` and `COURIER_ROUNDS` repeat or lengthen a run.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, fs};
 
+use common::{Execution, SHIMS, luau, with_test_globals};
+
 use courier_compiler::codegen::{Mode, Options, Runtime};
 use courier_compiler::compile_schema;
+use courier_compiler::layout::{Codec, EventLayout, Layout, LeafKind, Tail, layout};
 use courier_compiler::schema::{Field, Schema, Side, Type, TypeId, parse_unit};
 
 const HARNESS: &str = include_str!("round_trip/harness.luau");
@@ -23,28 +32,8 @@ const HARNESS: &str = include_str!("round_trip/harness.luau");
 const DEFAULT_SEED: u64 = 1;
 const DEFAULT_ROUNDS: u32 = 300;
 
-fn luau() -> PathBuf {
-    env::var_os("LUAU").map_or_else(|| PathBuf::from("luau"), PathBuf::from)
-}
-
 fn luau_compile() -> PathBuf {
     env::var_os("LUAU_COMPILE").map_or_else(|| PathBuf::from("luau-compile"), PathBuf::from)
-}
-
-/// How the harness runs the generated code.
-#[derive(Debug, Clone, Copy)]
-enum Execution {
-    Interpreted,
-    Native,
-}
-
-impl Execution {
-    fn flags(self) -> &'static [&'static str] {
-        match self {
-            Execution::Interpreted => &[],
-            Execution::Native => &["--codegen", "-O2"],
-        }
-    }
 }
 
 /// The machines native code is compiled for.
@@ -91,6 +80,7 @@ fn describe(schema: &Schema, ty: TypeId) -> String {
         }
         Type::RealVector => "{ Kind = \"realvector\" }".to_string(),
         Type::Rotation { degrees } => format!("{{ Kind = \"rotation\", Degrees = {} }}", number(*degrees)),
+        Type::Unit { degrees } => format!("{{ Kind = \"unit\", Degrees = {} }}", number(*degrees)),
         Type::CFrame { min, max, step, degrees } => format!(
             "{{ Kind = \"cframe\", Min = {}, Max = {}, Step = {}, Degrees = {} }}",
             number(*min),
@@ -118,10 +108,14 @@ fn describe(schema: &Schema, ty: TypeId) -> String {
             format!("{{ Kind = \"union\", Variants = {{ {} }} }}", variants.join(", "))
         }
         Type::Optional(inner) => format!("{{ Kind = \"optional\", Inner = {} }}", describe(schema, *inner)),
-        Type::Array { element, bounds: limits } => format!(
-            "{{ Kind = \"array\", Element = {}, {} }}",
+        Type::Array { element, bounds: limits, form } => format!(
+            "{{ Kind = \"array\", Element = {}, {}, Sorted = {}, Distinct = {}, Columns = {}, View = {} }}",
             describe(schema, *element),
-            bounds(limits.min, limits.max)
+            bounds(limits.min, limits.max),
+            form.sorted,
+            form.distinct,
+            form.columns,
+            form.view
         ),
         Type::Map { key, value, bounds: limits } => format!(
             "{{ Kind = \"map\", Key = {}, Value = {}, {} }}",
@@ -130,6 +124,7 @@ fn describe(schema: &Schema, ty: TypeId) -> String {
             bounds(limits.min, limits.max)
         ),
         Type::Text(limits) => format!("{{ Kind = \"string\", {} }}", bounds(limits.min, limits.max)),
+        Type::Ascii(limits) => format!("{{ Kind = \"ascii\", {} }}", bounds(limits.min, limits.max)),
         Type::Buffer(limits) => format!("{{ Kind = \"buffer\", {} }}", bounds(limits.min, limits.max)),
         Type::Instance { class } => match class {
             Some(class) => format!("{{ Kind = \"instance\", Class = \"{class}\" }}"),
@@ -139,41 +134,90 @@ fn describe(schema: &Schema, ty: TypeId) -> String {
     }
 }
 
+/// The event's id as sent, and each value in its head that a reader checks against the largest
+/// a writer stores: its first bit in the message, its width and that largest value. Also each
+/// field that is a padded list of whole-byte ints a reader checks the same way: the ints'
+/// minimum, their bytes and the largest number stored.
+fn limits(layout: &Layout, event: &EventLayout) -> String {
+    let limits: Vec<String> = layout
+        .leaves(event.node)
+        .iter()
+        .filter(|leaf| leaf.is_placed())
+        .filter_map(|leaf| {
+            let max = leaf.check_max?;
+            Some(format!("{{ Position = {}, Bits = {}, Max = {max} }}", leaf.position, leaf.bits))
+        })
+        .collect();
+    let root = layout.node(event.node).base;
+    let items: Vec<String> = layout
+        .tails(event.node)
+        .iter()
+        .filter_map(|tail| {
+            let Tail::Array { path, element, padded: true, .. } = tail else { return None };
+            let field = layout.path(*path).field.filter(|_| layout.path(*path).parent == Some(root))?;
+            let [leaf] = layout.leaves(*element) else { return None };
+            let (LeafKind::Value(Codec::Int { min, .. }), Some(max)) = (leaf.kind, leaf.check_max) else { return None };
+            let bytes = leaf.bits / 8;
+            (leaf.bits % 8 == 0)
+                .then(|| format!("{{ Field = \"{field}\", Min = {min}, Bytes = {bytes}, Max = {max} }}"))
+        })
+        .collect();
+    format!(
+        "Code = {}, CodeBits = {}, Limits = {{ {} }}, Items = {{ {} }}",
+        event.code,
+        event.code_bits,
+        limits.join(", "),
+        items.join(", ")
+    )
+}
+
 fn events(schema: &Schema) -> String {
+    let layout = layout(schema).expect("the test schema lays out");
     let described: Vec<String> = schema
         .events
         .iter()
-        .map(|event| {
+        .enumerate()
+        .map(|(index, event)| {
+            let (_, laid) = layout.events().find(|(_, laid)| laid.event == index).expect("every event is laid out");
+            // The fields a delta event leaves out when unchanged.
+            let kept: Vec<String> = event
+                .fields
+                .iter()
+                .filter(|field| event.delta && schema.delta_keeps(field.ty))
+                .map(|field| format!("{} = true", field.name))
+                .collect();
             format!(
-                "{{ Name = \"{}\", FromClient = {}, Reliable = {}, Fields = {} }}",
+                "{{ Name = \"{}\", FromClient = {}, Reliable = {}, Delta = {}, Kept = {{ {} }}, Fields = {}, {} }}",
                 event.name,
                 event.from == Side::Client,
                 event.reliable,
-                fields(schema, &event.fields)
+                event.delta,
+                kept.join(", "),
+                fields(schema, &event.fields),
+                limits(&layout, laid)
             )
         })
         .collect();
     format!("{{\n\t{}\n}}", described.join(",\n\t"))
 }
 
-/// A Luau long string holding `text`, with enough `=` that nothing inside closes it early.
-fn long_string(text: &str) -> String {
-    let mut level = 0;
-    while text.contains(&format!("]{}]", "=".repeat(level))) {
-        level += 1;
-    }
-    let equals = "=".repeat(level);
-    format!("[{equals}[\n{text}]{equals}]")
+fn driver(name: &str, schema: &Schema, rounds: u32) -> String {
+    let seed = setting("COURIER_SEED", DEFAULT_SEED);
+    format!(
+        "local NAME = \"{name}\"\nlocal SEED = {seed}\nlocal ROUNDS = {rounds}\nlocal EVENTS = {}\n\n{HARNESS}",
+        events(schema)
+    )
 }
 
-fn driver(name: &str, schema: &Schema, generated: &str) -> String {
-    let seed = setting("COURIER_SEED", DEFAULT_SEED);
-    let rounds = setting("COURIER_ROUNDS", DEFAULT_ROUNDS);
-    format!(
-        "local NAME = \"{name}\"\nlocal SEED = {seed}\nlocal ROUNDS = {rounds}\nlocal EVENTS = {}\nlocal GENERATED = {}\n\n{HARNESS}",
-        events(schema),
-        long_string(generated)
-    )
+/// Writes the harness, the shims and the module into a folder of their own, and returns the
+/// harness's path.
+fn write_round_trip(folder: &Path, name: &str, schema: &Schema, generated: &str, rounds: u32) -> PathBuf {
+    fs::create_dir_all(folder).expect("the round trip folder is created");
+    fs::write(folder.join("Shims.luau"), SHIMS).expect("the shims are written");
+    fs::write(folder.join("Codec.luau"), with_test_globals(generated)).expect("the module is written");
+    let harness = folder.join("Harness.luau");
+    fs::write(&harness, driver(name, schema, rounds)).expect("the harness is written");
+    harness
 }
 
 fn load(name: &str) -> String {
@@ -188,7 +232,7 @@ fn check(name: &str, source: &str) {
     let options = Options { mode: Mode::Codec, runtime: Runtime::Bundled };
     let files = compile_schema(&schema, &options).expect("the test schema compiles");
     let [generated] = files.as_slice() else { panic!("codec mode writes one file") };
-    for execution in [Execution::Interpreted, Execution::Native] {
+    for execution in Execution::BOTH {
         round_trip(name, &schema, &generated.text, execution);
     }
     for mode in [Mode::Codec, Mode::Api] {
@@ -200,8 +244,9 @@ fn check(name: &str, source: &str) {
 }
 
 fn round_trip(name: &str, schema: &Schema, generated: &str, execution: Execution) {
-    let script = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("round_trip_{name}.luau"));
-    fs::write(&script, driver(name, schema, generated)).expect("the driver script is written");
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("round_trip_{name}_{execution:?}"));
+    let rounds = setting("COURIER_ROUNDS", DEFAULT_ROUNDS);
+    let script = write_round_trip(&folder, name, schema, generated, rounds);
     let output = Command::new(luau()).args(execution.flags()).arg(&script).output().unwrap_or_else(|problem| {
         panic!("could not run luau ({problem}); set LUAU to a Luau interpreter or put luau on PATH")
     });
@@ -261,6 +306,34 @@ fn hundreds_of_events(count: u32) -> String {
             )
         })
         .collect()
+}
+
+/// The native round trip runs the module's `@native` functions as machine code: luau.exe's
+/// counters, which list only native functions, name its writers and readers.
+#[test]
+fn the_native_round_trip_runs_machine_code() {
+    let source = load("Scalars");
+    let schema = parse_unit(&[("Scalars.courier", source.as_str())]).expect("the test schema parses");
+    let options = Options { mode: Mode::Codec, runtime: Runtime::Bundled };
+    let files = compile_schema(&schema, &options).expect("the test schema compiles");
+    let [generated] = files.as_slice() else { panic!("codec mode writes one file") };
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("round_trip_counters");
+    let script = write_round_trip(&folder, "Scalars", &schema, &generated.text, 3);
+    let counters = folder.join("callgrind.out");
+    let _ = fs::remove_file(&counters);
+    let output = Command::new(luau())
+        .args(Execution::Native.flags())
+        .arg("--counters")
+        .arg(&script)
+        .current_dir(&folder)
+        .output()
+        .expect("luau runs");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let counted = fs::read_to_string(&counters).expect("luau writes its counters");
+    let native: Vec<&str> = counted.lines().filter_map(|line| line.strip_prefix("fn=")).collect();
+    for function in ["Write", "ReadReliableOnServer", "ReadReliableOnClient", "Finish"] {
+        assert!(native.iter().any(|name| name.starts_with(function)), "{function} ran natively: {native:?}");
+    }
 }
 
 #[test]

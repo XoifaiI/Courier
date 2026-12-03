@@ -61,31 +61,104 @@ pub fn group_bits(product: u64) -> u32 {
     bits_for(product - 1)
 }
 
-/// Groups of the leaves with these maximums, in order, as indices. A group closes when the
-/// next leaf would take its product past `MAX_PRODUCT`, and is kept only if it saves bits.
+/// Up to this many leaves that waste bits are grouped exactly; past it, greedily.
+const MAX_EXACT: usize = 14;
+
+/// Groups of the leaves with these maximums, as indices in order. Of every way to split the
+/// leaves that waste bits into groups below `MAX_PRODUCT`, it picks the fewest bits, then the
+/// fewest leaves grouped, since each is a division to read. Past `MAX_EXACT` such leaves, a
+/// group takes them in order until the next would pass `MAX_PRODUCT`.
 pub fn groups(maxes: &[u64]) -> Vec<Vec<usize>> {
-    let mut found: Vec<(Vec<usize>, u64)> = Vec::new();
-    let mut open: (Vec<usize>, u64) = (Vec::new(), 1);
-    for (index, &max) in maxes.iter().enumerate() {
-        if !candidate(max) {
-            continue;
+    let candidates: Vec<usize> = (0..maxes.len()).filter(|&index| candidate(maxes[index])).collect();
+    let mut found = if candidates.len() <= MAX_EXACT {
+        exact_groups(maxes, &candidates)
+    } else {
+        greedy_groups(maxes, &candidates)
+    };
+    found.retain(|members| saves_bits(maxes, members));
+    found.sort();
+    found
+}
+
+/// Whether the members take fewer bits as one group than apart.
+fn saves_bits(maxes: &[u64], members: &[usize]) -> bool {
+    let apart: u32 = members.iter().map(|&index| bits_for(maxes[index])).sum();
+    let product = members.iter().try_fold(1u64, |product, &index| product.checked_mul(maxes[index] + 1));
+    members.len() >= 2 && product.is_some_and(|product| product <= MAX_PRODUCT && group_bits(product) < apart)
+}
+
+/// The best split of `candidates`, found over every subset: `best[set]` is the cheapest split
+/// of the candidates in `set`, as its bits and leaves grouped, built from the group holding
+/// its lowest member and the best split of the rest.
+fn exact_groups(maxes: &[u64], candidates: &[usize]) -> Vec<Vec<usize>> {
+    let count = candidates.len();
+    let full = (1usize << count) - 1;
+    let members =
+        |set: usize| -> Vec<usize> { (0..count).filter(|at| set >> at & 1 == 1).map(|at| candidates[at]).collect() };
+    // What a subset costs as one group, or alone if it is one leaf; None if it may not be one.
+    let alone: Vec<Option<(u32, u32)>> = (0..=full)
+        .map(|set: usize| match set.count_ones() {
+            0 => Some((0, 0)),
+            1 => Some((bits_for(maxes[candidates[set.trailing_zeros() as usize]]), 0)),
+            grouped => {
+                let members = members(set);
+                saves_bits(maxes, &members).then(|| {
+                    let product = members.iter().map(|&index| maxes[index] + 1).product::<u64>();
+                    (group_bits(product), grouped)
+                })
+            }
+        })
+        .collect();
+    let mut best: Vec<((u32, u32), usize)> = vec![((0, 0), 0); full + 1];
+    for set in 1..=full {
+        let lowest = set.isolate_lowest_one();
+        let rest = set ^ lowest;
+        let mut choice: Option<((u32, u32), usize)> = None;
+        // Every subset of `set` that holds its lowest member, as `lowest | part`.
+        let mut part = rest;
+        loop {
+            let group = lowest | part;
+            if let Some((bits, grouped)) = alone[group] {
+                let (others, _) = best[set ^ group];
+                let cost = (bits + others.0, grouped + others.1);
+                if choice.is_none_or(|(chosen, _)| cost < chosen) {
+                    choice = Some((cost, group));
+                }
+            }
+            if part == 0 {
+                break;
+            }
+            part = (part - 1) & rest;
         }
-        let base = max + 1;
+        best[set] = choice.expect("a lone leaf is always a choice");
+    }
+    let mut out = Vec::new();
+    let mut set = full;
+    while set != 0 {
+        let group = best[set].1;
+        if group.count_ones() >= 2 {
+            out.push(members(group));
+        }
+        set ^= group;
+    }
+    out
+}
+
+/// Groups taken in order: a group closes when the next leaf would take its product past
+/// `MAX_PRODUCT`.
+fn greedy_groups(maxes: &[u64], candidates: &[usize]) -> Vec<Vec<usize>> {
+    let mut found: Vec<Vec<usize>> = Vec::new();
+    let mut open: (Vec<usize>, u64) = (Vec::new(), 1);
+    for &index in candidates {
+        let base = maxes[index] + 1;
         if u128::from(open.1) * u128::from(base) > u128::from(MAX_PRODUCT) {
-            found.push(std::mem::replace(&mut open, (Vec::new(), 1)));
+            found.push(std::mem::replace(&mut open, (Vec::new(), 1)).0);
         }
         open.0.push(index);
         open.1 *= base;
     }
-    found.push(open);
+    found.push(open.0);
     found
-        .into_iter()
-        .filter(|(members, product)| {
-            let apart: u32 = members.iter().map(|&index| bits_for(maxes[index])).sum();
-            members.len() >= 2 && group_bits(*product) < apart
-        })
-        .map(|(members, _)| members)
-        .collect()
 }
 
 #[cfg(test)]
@@ -131,5 +204,68 @@ mod tests {
         assert_eq!(groups(&[102_400, 102_400, 102_400]), [vec![0, 1, 2]]);
         assert!(groups(&[409_600, 409_600, 409_600]).is_empty());
         assert_eq!(groups(&[409_600, 409_600, 2]), [vec![0, 1, 2]]);
+    }
+
+    /// The bits of the leaves, with `found` grouped.
+    fn bits_of(maxes: &[u64], found: &[Vec<usize>]) -> u32 {
+        let grouped: Vec<usize> = found.iter().flatten().copied().collect();
+        let apart: u32 =
+            (0..maxes.len()).filter(|index| !grouped.contains(index)).map(|index| bits_for(maxes[index])).sum();
+        let together: u32 =
+            found.iter().map(|members| group_bits(members.iter().map(|&index| maxes[index] + 1).product())).sum();
+        apart + together
+    }
+
+    /// The groups taken in order, those that save bits.
+    fn greedy_kept(maxes: &[u64]) -> Vec<Vec<usize>> {
+        let candidates: Vec<usize> = (0..maxes.len()).filter(|&index| candidate(maxes[index])).collect();
+        let mut found = greedy_groups(maxes, &candidates);
+        found.retain(|members| saves_bits(maxes, members));
+        found
+    }
+
+    #[test]
+    fn finds_the_fewest_bits() {
+        // Each split in order took a bit more; the fewest bits were found by trying every
+        // split of the leaves, apart from this code.
+        let cases: [(&[u64], u32, u32); 7] = [
+            (&[1_048_581, 99_999, 24, 6, 1_048_581, 2], 67, 66),
+            (&[999, 999, 1_048_581, 33_554_439], 66, 65),
+            (&[59, 33_554_439, 2, 99_999, 1050, 409_600], 79, 78),
+            (&[99_999, 1050, 99_999, 5, 5, 1050], 60, 59),
+            (&[1_048_581, 1_048_581, 9, 6, 33_554_439], 73, 72),
+            (&[409_600, 99, 999_999, 999_999, 2, 99_999], 85, 84),
+            (&[999, 99, 999_999, 11, 4999], 54, 53),
+        ];
+        for (maxes, in_order, fewest) in cases {
+            assert_eq!(bits_of(maxes, &greedy_kept(maxes)), in_order, "{maxes:?} in order");
+            assert_eq!(bits_of(maxes, &groups(maxes)), fewest, "{maxes:?}");
+        }
+    }
+
+    #[test]
+    fn prefers_fewer_leaves_grouped_at_the_same_bits() {
+        // Three of 0..=4 take 7 bits grouped against 9 apart. With the 0..=2 leaf they take 9
+        // bits, the same as beside it, and one more division to read.
+        assert_eq!(groups(&[4, 4, 4, 2]), [vec![0, 1, 2]]);
+        assert_eq!(bits_of(&[4, 4, 4, 2], &greedy_kept(&[4, 4, 4, 2])), 9);
+    }
+
+    #[test]
+    fn never_takes_more_bits_than_in_order() {
+        let cases: [&[u64]; 4] = [
+            &[1050, 2, 409_600, 4, 4, 409_600, 2],
+            &[2, 4, 2, 4, 2, 4, 2, 4, 2, 4],
+            &[999, 999, 999, 999, 999, 5],
+            &[262_142, 262_142, 262_142, 2, 2, 2],
+        ];
+        for maxes in cases {
+            let found = groups(maxes);
+            assert!(bits_of(maxes, &found) <= bits_of(maxes, &greedy_kept(maxes)), "{maxes:?}");
+            for members in found {
+                let product: u128 = members.iter().map(|&index| u128::from(maxes[index] + 1)).product();
+                assert!(product <= u128::from(MAX_PRODUCT));
+            }
+        }
     }
 }

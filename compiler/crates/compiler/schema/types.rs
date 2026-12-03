@@ -44,6 +44,29 @@ impl Bounds {
     }
 }
 
+/// What a list's attributes say of it. A server refuses a client's list that breaks `@sorted`
+/// or `@distinct`, and a sorted list is sent as the gaps between its items. A list of structs
+/// with `@soa` is held as a struct of lists, `columns`, and sent as any other list. A list
+/// with `@view` reaches its receiver as a `view` that reads each item when asked.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ListForm {
+    pub sorted: bool,
+    pub distinct: bool,
+    pub columns: bool,
+    pub view: bool,
+}
+
+/// How often an event with no weight is sent, against which `@weight` is measured.
+pub const DEFAULT_WEIGHT: f64 = 1.0;
+/// The weight `@hot` gives.
+pub const HOT_WEIGHT: f64 = 32.0;
+/// The weight `@cold` gives.
+pub const COLD_WEIGHT: f64 = 1.0 / 32.0;
+
+/// The largest span of a sorted list's items, `max - min`: below 2^31, so a gap and the
+/// Exp-Golomb code's offset fit one 32-bit word.
+pub const MAX_SORTED_SPAN: i64 = (1 << 31) - 1;
+
 /// A type a field can have. Types that hold other types refer to them by `TypeId`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Type<'s> {
@@ -79,6 +102,10 @@ pub enum Type<'s> {
     Rotation {
         degrees: f64,
     },
+    /// `unit(degrees)`: a direction, a `Vector3` of length 1, sent to within `degrees`.
+    Unit {
+        degrees: f64,
+    },
     /// `cframe(min..max, step, degrees)`: a position sent like a `Vector` and a rotation sent
     /// like a `Rotation`.
     CFrame {
@@ -96,6 +123,7 @@ pub enum Type<'s> {
     Array {
         element: TypeId,
         bounds: Bounds,
+        form: ListForm,
     },
     /// `map(key, value, bounds)`, with `bounds` on the number of entries. The key is a bool, a
     /// number, an enum or a string, and the value is never `Optional`.
@@ -106,6 +134,8 @@ pub enum Type<'s> {
     },
     /// `string(bounds)`, with `bounds` on its length in bytes.
     Text(Bounds),
+    /// `ascii(bounds)`: a string of ASCII, `bounds` on its length, sent as 7 bits a character.
+    Ascii(Bounds),
     /// `buffer(bounds)`, with `bounds` on its length in bytes.
     Buffer(Bounds),
     /// `Instance` or `Instance(class)`. Sent beside the buffer, not in it; when it comes from a
@@ -161,6 +191,12 @@ pub struct Event<'s> {
     pub reliable: bool,
     pub role: Role,
     pub fields: Vec<Field<'s>>,
+    /// How often it is sent against an event with no weight (`DEFAULT_WEIGHT`), which sets
+    /// how short its id is.
+    pub weight: f64,
+    /// `@delta`: each field `Schema::delta_keeps` is sent only when it changed since the
+    /// event's last message on the same stream.
+    pub delta: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -168,6 +204,8 @@ pub struct Function<'s> {
     pub name: Name<'s>,
     /// The side that calls it.
     pub from: Side,
+    /// The weight of its request and reply events.
+    pub weight: f64,
     pub arguments: Vec<Field<'s>>,
     pub results: Vec<Field<'s>>,
 }
@@ -282,6 +320,35 @@ impl<'s> Schema<'s> {
         TypeId(self.types.len() as u32 - 1)
     }
 
+    /// Whether a delta event leaves out a field of this type when it is unchanged, its
+    /// receiver keeping the last value: when Luau's `==` compares two values for what they
+    /// hold (not a table, whose insides may change, nor a buffer or an Instance), and a value
+    /// takes more than the one bit its flag would. A bare bool is always sent.
+    pub fn delta_keeps(&self, ty: TypeId) -> bool {
+        match self.ty(ty) {
+            Type::Optional(inner) => matches!(self.ty(*inner), Type::Bool) || self.delta_keeps(*inner),
+            Type::Int { .. }
+            | Type::Float { .. }
+            | Type::Vector { .. }
+            | Type::Real { .. }
+            | Type::RealVector
+            | Type::Rotation { .. }
+            | Type::Unit { .. }
+            | Type::CFrame { .. }
+            | Type::Enum(_)
+            | Type::Text(_)
+            | Type::Ascii(_) => true,
+            Type::Bool
+            | Type::Struct(_)
+            | Type::Union(_)
+            | Type::Array { .. }
+            | Type::Map { .. }
+            | Type::Buffer(_)
+            | Type::Instance { .. }
+            | Type::Handle => false,
+        }
+    }
+
     /// Whether a value of this type carries an `Instance` or a `Handle` anywhere inside it.
     /// Never finishes on a type that holds itself, which the parser refuses.
     pub fn holds_instance(&self, ty: TypeId) -> bool {
@@ -299,9 +366,11 @@ impl<'s> Schema<'s> {
             | Type::Real { .. }
             | Type::RealVector
             | Type::Rotation { .. }
+            | Type::Unit { .. }
             | Type::CFrame { .. }
             | Type::Enum(_)
             | Type::Text(_)
+            | Type::Ascii(_)
             | Type::Buffer(_) => false,
         }
     }
@@ -340,6 +409,8 @@ impl<'s> Schema<'s> {
             reliable: true,
             role: Role::Request(id),
             fields: request,
+            weight: function.weight,
+            delta: false,
         });
 
         self.unions.push(Union {
@@ -363,6 +434,8 @@ impl<'s> Schema<'s> {
                 Field { name: Cow::Borrowed(CALL_ID), ty: call_id },
                 Field { name: Cow::Borrowed(CALL_RESULT), ty: result },
             ],
+            weight: function.weight,
+            delta: false,
         });
     }
 }

@@ -1,7 +1,7 @@
 //! Writing and reading messages: the generated Luau that packs each event into a stream and
 //! the generated Luau that unpacks it again.
 //!
-//! A stream is a buffer with a 20-byte header (see `write.rs`). Bits fill from the front:
+//! A stream is a buffer with a 24-byte header (see `write.rs`). Bits fill from the front:
 //! each message is its event id, then its head (every leaf at a fixed bit position, written as
 //! 32-bit words), then its tails in order (lists, maps, optionals, unions). The bytes of
 //! strings and buffers fill from the back, so the two meet in the middle.
@@ -19,7 +19,9 @@ mod arrays;
 mod bools;
 mod bytes;
 mod chunks;
+mod columns;
 mod counts;
+mod delta;
 mod frame;
 mod groups;
 mod head;
@@ -28,8 +30,10 @@ mod maps;
 mod packed;
 mod pieces;
 mod read;
+mod sorted;
 mod unions;
 mod values;
+mod view;
 mod whole;
 mod write;
 

@@ -9,8 +9,8 @@ use super::module::{ApiFile, Mode, Storage};
 use super::pieces::Piece;
 use crate::layout::{EventLayout, Remote};
 use crate::luau::builtins::ERROR;
-use crate::luau::{Block, Entry, ExprId, Name, Parameter, Stmt, TableStyle, TypeBody, assign, local, when};
-use crate::schema::{CALL_ID, ERROR_REASON, Field, FunctionId, RESULT_ERROR, RESULT_OK, Role, Side, UNION_TAG};
+use crate::luau::{Block, Compile, Entry, ExprId, Name, Parameter, Stmt, TableStyle, TypeBody, assign, local, when};
+use crate::schema::{CALL_ID, Field, FunctionId, Role, Side};
 
 /// The type function behind `Call<"Name">`: the call type of the event with that name.
 const PICK_CALL: &str = concat!(
@@ -49,14 +49,23 @@ impl Audience {
 /// A method of an event's or function's object.
 struct Method<'a> {
     key: &'static str,
+    compile: Compile,
     parameters: Vec<Typed<'a>>,
     returns: String,
     body: Block<'a>,
 }
 
 impl<'a> Method<'a> {
+    /// A method left to the interpreter: one that checks its caller and calls a native writer
+    /// times the same either way.
     fn new(key: &'static str, parameters: Vec<Typed<'a>>, returns: &str, body: Block<'a>) -> Method<'a> {
-        Method { key, parameters, returns: returns.to_string(), body }
+        Method { key, compile: Compile::Interpreted, parameters, returns: returns.to_string(), body }
+    }
+
+    /// The method compiled natively, for one that loops over players: interpreted, `FireAll`
+    /// to 16 players took a fifth longer.
+    fn native(self) -> Method<'a> {
+        Method { compile: Compile::Native, ..self }
     }
 
     fn field_type(&self) -> String {
@@ -77,7 +86,7 @@ impl<'a> Api<'_, '_, 'a> {
     }
 
     fn closure(&self, parameters: Vec<Parameter<'a>>, returns: &str, body: Block<'a>) -> ExprId {
-        self.emitter.ast.function(parameters, returns.to_string(), body)
+        self.emitter.ast.function(Compile::Interpreted, parameters, returns.to_string(), body)
     }
 
     /// An object as `(function() <prelude> return { <methods> } end)()`, so the prelude's
@@ -89,7 +98,7 @@ impl<'a> Api<'_, '_, 'a> {
             .into_iter()
             .map(|method| Entry {
                 key: Some(method.key.into()),
-                value: self.closure(parameters(&method.parameters), &method.returns, method.body),
+                value: ast.function(method.compile, parameters(&method.parameters), method.returns, method.body),
             })
             .collect();
         let mut body = prelude;
@@ -174,24 +183,44 @@ impl<'a> Api<'_, '_, 'a> {
         Method::new("On", vec![Typed::new("Handler", handler)], "() -> ()", body)
     }
 
+    /// `AddMiddleware(Middleware)`. A message's record, which runs its middleware, is made here
+    /// the first time: until then its handler is spawned with no record, and the module holds
+    /// none. A function's record answers its invokes, so `bindings` makes it.
     fn add_middleware(&self, event: &EventLayout, label: &str, receiver: Side) -> Method<'a> {
         let ast = self.emitter.ast;
-        let record = ast.field(ast.fixed("EVENTS"), self.event_name(event));
-        let body = vec![
-            self.expect_side(&format!("{label}.AddMiddleware"), receiver),
-            Stmt::Return(vec![ast.method(record, "AddMiddleware", [ast.fixed("Middleware")])]),
-        ];
+        let name = self.event_name(event);
+        let mut body = vec![self.expect_side(&format!("{label}.AddMiddleware"), receiver)];
+        let record = if event.role == Role::Message {
+            let [pack, unpack] = pack_and_unpack(self.emitter, event);
+            let made = ast.invoke("Courier.Event", [ast.string(name), pack, unpack]);
+            body.extend([
+                local(Name::Fixed("Record"), ast.field(ast.fixed("EVENTS"), name)),
+                when(
+                    ast.eq(ast.fixed("Record"), ast.nil()),
+                    vec![
+                        assign(ast.fixed("Record"), made),
+                        assign(ast.field(ast.fixed("EVENTS"), name), ast.fixed("Record")),
+                    ],
+                ),
+            ]);
+            ast.fixed("Record")
+        } else {
+            ast.field(ast.fixed("EVENTS"), name)
+        };
+        body.push(Stmt::Return(vec![ast.method(record, "AddMiddleware", [ast.fixed("Middleware")])]));
         let call = call_type(self.emitter.schema, &self.emitter.schema.events[event.event]);
         Method::new("AddMiddleware", vec![Typed::new("Middleware", format!("(Call: {call}) -> ()"))], "() -> ()", body)
     }
 
-    /// `API.AddMiddleware`: adds a middleware to every event `RECEIVED` names.
+    /// `API.AddMiddleware`: adds a middleware to every event `RECEIVED` names, through the
+    /// event's own `AddMiddleware`, which makes a message's record. A function's object has its
+    /// request's name.
     fn add_everywhere(&self) -> ExprId {
         let ast = self.emitter.ast;
         let removers = ast.fixed("Removers");
         let index = ast.fixed("Index");
-        let event = ast.index(ast.fixed("EVENTS"), ast.fixed("Name"));
-        let added = ast.method(event, "AddMiddleware", [ast.fixed("Middleware")]);
+        let object = ast.index(ast.cast(ast.fixed("API"), "any"), ast.fixed("Name"));
+        let added = ast.call(ast.field(object, "AddMiddleware"), [ast.fixed("Middleware")]);
         let add = Stmt::ForIn(
             vec![Name::Fixed("Index"), Name::Fixed("Name")],
             vec![ast.fixed("RECEIVED")],
@@ -235,7 +264,7 @@ impl<'a> Api<'_, '_, 'a> {
             all
         };
         let many = |audience: Audience, parameters| {
-            Method::new(audience.method(), parameters, "", self.fire_many(event, audience))
+            Method::new(audience.method(), parameters, "", self.fire_many(event, audience)).native()
         };
         vec![
             Method::new("Fire", with(Typed::new("Recipient", "Player")), "", self.fire_one(event)),
@@ -267,12 +296,13 @@ impl<'a> Api<'_, '_, 'a> {
     }
 
     /// The body of a method that fires to several players. An event with tails is written
-    /// once and its bytes appended to each player's stream, unless there are few players.
+    /// once and its bytes appended to each player's stream, unless there are few players. A
+    /// delta event is written to each, against what that player last got.
     fn fire_many(&self, event: &EventLayout, audience: Audience) -> Block<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let label = self.event_name(event);
         let mut body = vec![self.expect_side(&format!("{label}.{}", audience.method()), Side::Server)];
-        if emitter.layout.tails(event.node).is_empty() {
+        if emitter.layout.tails(event.node).is_empty() || emitter.schema.events[event.event].delta {
             body.push(self.each_player(audience, self.write_to_streams(event)));
             return body;
         }
@@ -340,9 +370,8 @@ impl<'a> Api<'_, '_, 'a> {
 
     /// The function that answers an invoke: the handler's results, or the error it raised,
     /// written as the reply event.
-    fn reply(&self, request: &EventLayout, reply: &EventLayout, function: FunctionId) -> Stmt<'a> {
+    fn reply(&self, request: &EventLayout, reply: &EventLayout) -> Stmt<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
-        let results = &emitter.schema.function(function).results;
         let mut body = match emitter.schema.events[request.event].from {
             Side::Client => vec![
                 local(
@@ -359,27 +388,14 @@ impl<'a> Api<'_, '_, 'a> {
                 )]
             }
         };
-        let union = |variant: &'a str, fields: Vec<Entry<'a>>| {
-            let mut entries = vec![Entry { key: Some(UNION_TAG.into()), value: ast.string(variant) }];
-            entries.extend(fields);
-            ast.table(entries, TableStyle::OneLine)
+        // The writer takes the call id, Success, the reason a call failed, and the results.
+        let write = |success: bool, values: Vec<ExprId>| {
+            let mut arguments = vec![ast.fixed(CALL_ID), ast.boolean(success)];
+            arguments.extend(values);
+            vec![self.write_call(reply, ast.fixed("Stream"), arguments)]
         };
-        let mut succeeded = Vec::new();
-        if !results.is_empty() {
-            let names = results.iter().map(|field| Name::Field(&field.name)).collect();
-            succeeded.push(Stmt::Locals(names, None, ast.vararg()));
-        }
-        let fields = results
-            .iter()
-            .map(|field| Entry { key: Some(field.name.as_ref().into()), value: ast.name(Name::Field(&field.name)) });
-        succeeded.push(self.write_call(
-            reply,
-            ast.fixed("Stream"),
-            vec![ast.fixed(CALL_ID), union(RESULT_OK, fields.collect())],
-        ));
-        let reason = vec![Entry { key: Some(ERROR_REASON.into()), value: ast.vararg() }];
-        let failed =
-            vec![self.write_call(reply, ast.fixed("Stream"), vec![ast.fixed(CALL_ID), union(RESULT_ERROR, reason)])];
+        let succeeded = write(true, vec![ast.nil(), ast.vararg()]);
+        let failed = write(false, vec![ast.vararg()]);
         body.push(Stmt::If(vec![(ast.fixed("Success"), succeeded)], Some(failed)));
         let parameters = vec![
             Parameter::new(Name::Fixed("Peer"), "Player?"),
@@ -401,40 +417,33 @@ impl<'a> Api<'_, '_, 'a> {
             "Future<{}>",
             returns(emitter.schema, &emitter.schema.function(function).results, Perspective::Receiver)
         );
-        let send = |stream: ExprId| {
-            let mut all = vec![ast.fixed(CALL_ID)];
-            all.extend(self.names(arguments));
-            let parameters = vec![Parameter::new(Name::Fixed(CALL_ID), "number")];
-            self.closure(parameters, "", vec![self.write_call(request, stream, all)])
+        // The runtime's Invoke writes the call into the peer's reliable stream with the writer.
+        let (peer, parameters) = match declared.from {
+            Side::Client => (ast.nil(), typed),
+            Side::Server => {
+                let mut all = vec![Typed::new("Recipient", "Player")];
+                all.extend(typed);
+                (ast.fixed("Recipient"), all)
+            }
         };
-        let (invoke_parameters, invoke_body) = if declared.from == Side::Client {
-            let mut body = self.client_stream(&format!("{label}.Invoke"), Remote::Reliable);
-            let invoked = ast.invoke("INVOKE", [ast.nil(), send(ast.fixed("Stream"))]);
-            body.push(Stmt::Return(vec![ast.cast(invoked, "any")]));
-            (typed, body)
-        } else {
-            let mut all = vec![Typed::new("Recipient", "Player")];
-            all.extend(typed);
-            let stream =
-                self.player_stream(ast.index(ast.fixed("PLAYER_STREAMS"), ast.fixed("Recipient")), Remote::Reliable);
-            let invoked = ast.invoke("INVOKE", [ast.fixed("Recipient"), send(stream)]);
-            let body = vec![
-                self.expect_side(&format!("{label}.Invoke"), Side::Server),
-                Stmt::Return(vec![ast.cast(invoked, "any")]),
-            ];
-            (all, body)
-        };
+        let mut invoke_arguments = vec![peer, ast.name(writer_name(emitter, request))];
+        invoke_arguments.extend(self.names(arguments));
+        let invoked = ast.invoke("INVOKE", invoke_arguments);
+        let invoke_body = vec![
+            self.expect_side(&format!("{label}.Invoke"), declared.from),
+            Stmt::Return(vec![ast.cast(invoked, "any")]),
+        ];
         let receiver = declared.from.other();
         let handler = handler_type(emitter.schema, declared, Mode::Api).expect("a request has a handler");
         let methods = vec![
-            Method::new("Invoke", invoke_parameters, &future, invoke_body),
+            Method::new("Invoke", parameters, &future, invoke_body),
             self.on(request, label, receiver, handler),
             self.add_middleware(request, label, receiver),
         ];
         let prelude = vec![
             writer(emitter, request, Storage::Locals, Mode::Api),
             writer(emitter, reply, Storage::Locals, Mode::Api),
-            self.reply(request, reply, function),
+            self.reply(request, reply),
         ];
         self.object(prelude, methods)
     }
@@ -478,13 +487,14 @@ fn pack_and_unpack<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout) -> [ExprI
         .iter()
         .map(|field| Entry { key: Some(field.name.as_ref().into()), value: ast.name(Name::Field(&field.name)) });
     let pack = ast.function(
+        Compile::Interpreted,
         pack_parameters.collect(),
         String::new(),
         vec![Stmt::Return(vec![ast.table(packed.collect::<Vec<_>>(), TableStyle::OneLine)])],
     );
     let unpacked = fields.iter().map(|field| ast.field(ast.fixed("Args"), &field.name)).collect();
     let unpack_parameters = vec![Parameter::new(Name::Fixed("Args"), "{ [string]: unknown }")];
-    let unpack = ast.function(unpack_parameters, String::new(), vec![Stmt::Return(unpacked)]);
+    let unpack = ast.function(Compile::Interpreted, unpack_parameters, String::new(), vec![Stmt::Return(unpacked)]);
     [pack, unpack]
 }
 
@@ -511,13 +521,18 @@ pub fn bindings<'a>(emitter: &Emitter<'_, 'a>) -> Block<'a> {
         out.push(from_runtime("INVOKE", "Invoke"));
         out.push(from_runtime("COMPLETE", "Complete"));
     }
-    let events = received(emitter).map(|event| {
+    if received(emitter).any(|event| event.role == Role::Message) {
+        out.push(from_runtime("DELIVER", "Deliver"));
+    }
+    // Only functions' records are made here; a message's is made by its first middleware.
+    let events = received(emitter).filter(|event| event.role != Role::Message).map(|event| {
         let name: &'a str = &emitter.schema.events[event.event].name;
         let [pack, unpack] = pack_and_unpack(emitter, event);
         let record = ast.invoke("Courier.Event", [ast.string(name), pack, unpack]);
         Entry { key: Some(name.into()), value: record }
     });
-    out.push(local(Name::Fixed("EVENTS"), ast.table(events.collect::<Vec<_>>(), TableStyle::EntryPerLine)));
+    let table = ast.table(events.collect::<Vec<_>>(), TableStyle::EntryPerLine);
+    out.push(Stmt::Local(Name::Fixed("EVENTS"), Some("{ [string]: Courier.Event }".into()), Some(table)));
     if received(emitter).next().is_some() {
         out.push(local(Name::Fixed("RECEIVED"), received_here(emitter)));
     }

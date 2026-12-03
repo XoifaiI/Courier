@@ -4,7 +4,7 @@ local function AppendTo(Stream: Stream, From: Stream)
 	local Lead = if Mark > 0 then Mark - 1 else Bits
 	local Rest = if Mark > 0 then Bits - bit32.band(Lead + 7, 0xFFFFFFF8) else 0
 	local FromTop = buffer.readu32(From, 8)
-	local Bytes = buffer.len(From) - FromTop
+	local Bytes = buffer.readu32(From, 20) - FromTop
 	local Cursor = buffer.readu32(Stream, 0)
 	local Top = buffer.readu32(Stream, 8)
 	local Body = if Mark > 0 then bit32.band(Cursor + Lead + 7, 0xFFFFFFF8) else Cursor + Bits
@@ -43,11 +43,15 @@ local function AppendTo(Stream: Stream, From: Stream)
 	buffer.writeu32(Stream, 0, Body + Rest)
 	if Bytes > 0 then
 		Top -= Bytes
-		if Bytes > 64 then
+		if Bytes > 48 then
 			buffer.copy(Stream, Top, From, FromTop, Bytes)
 		else
 			local Index = 0
-			while Index + 4 <= Bytes do
+			while Index + 8 <= Bytes do
+				buffer.writef64(Stream, Top + Index, buffer.readf64(From, FromTop + Index))
+				Index += 8
+			end
+			if Index + 4 <= Bytes then
 				buffer.writeu32(Stream, Top + Index, buffer.readu32(From, FromTop + Index))
 				Index += 4
 			end

@@ -11,7 +11,7 @@ pub const LUAU_KEYWORDS: [&str; 21] = [
 
 /// Luau's own type names and the types the generated code declares. No declaration may take
 /// one.
-pub const RESERVED_TYPES: [&str; 28] = [
+pub const RESERVED_TYPES: [&str; 30] = [
     "Api",
     "Stream",
     "Future",
@@ -31,6 +31,8 @@ pub const RESERVED_TYPES: [&str; 28] = [
     "never",
     "thread",
     "vector",
+    "unit",
+    "ascii",
     "map",
     "f32",
     "f64",

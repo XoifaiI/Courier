@@ -17,6 +17,12 @@ pub const WRITEU16: &str = "buffer.writeu16";
 pub const WRITEU32: &str = "buffer.writeu32";
 pub const READF32: &str = "buffer.readf32";
 pub const WRITEF32: &str = "buffer.writef32";
+pub const READF64: &str = "buffer.readf64";
+pub const WRITEF64: &str = "buffer.writef64";
+/// Whether vectors in padded lists are read and written whole, with `READVEC` and `WRITEVEC`.
+/// Roblox has them behind fast flags not yet on everywhere; until they are, each axis is read
+/// and written as its own f32. Turn the flags on in Studio to run this with it set.
+pub const BUFFER_VECTORS: bool = false;
 pub const READVEC: &str = "buffer.readvectorf32x3";
 pub const WRITEVEC: &str = "buffer.writevectorf32x3";
 pub const READSTRING: &str = "buffer.readstring";
@@ -27,6 +33,7 @@ pub const FILL: &str = "buffer.fill";
 pub const LEN: &str = "buffer.len";
 
 pub const ABS: &str = "math.abs";
+pub const UTF8_LEN: &str = "utf8.len";
 pub const FLOOR: &str = "math.floor";
 pub const MAX: &str = "math.max";
 pub const MIN: &str = "math.min";

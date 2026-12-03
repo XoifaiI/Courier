@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use super::ast::{Arena, Entry, Expr, ExprId, Name, Parameter, Stmt, TableStyle, TypeBody};
+use super::ast::{Arena, Compile, Entry, Expr, ExprId, Name, Parameter, Stmt, TableStyle, TypeBody};
 use super::own_names::OwnNames;
 
 /// Precedences beside `BinOp::precedence`: a unary operator binds tighter than any binary
@@ -195,7 +195,14 @@ impl Printer<'_, '_> {
                 self.out.push('\n');
             }
             Stmt::Break => self.out.push_str("break\n"),
-            Stmt::Function { name, parameters, returns, body } => {
+            Stmt::Function { compile, name, parameters, returns, body } => {
+                if *compile == Compile::Native {
+                    self.out.push_str(
+                        "@native
+",
+                    );
+                    self.indent(depth);
+                }
                 self.out.push_str("local function ");
                 self.name(*name);
                 self.parameters(parameters);
@@ -375,6 +382,9 @@ impl Printer<'_, '_> {
             }
             Expr::Function(index) => {
                 let function = &arena.functions[*index as usize];
+                if function.compile == Compile::Native {
+                    self.out.push_str("@native ");
+                }
                 self.out.push_str("function");
                 self.parameters(&function.parameters);
                 if !function.returns.is_empty() {
@@ -482,7 +492,7 @@ mod tests {
         let text = printed(|ast| {
             let closure = |ast: &Ast<'static>| {
                 let parameters = vec![Parameter::new(Name::Fixed("A"), "number")];
-                ast.function(parameters, "", vec![Stmt::Return(vec![ast.fixed("A")])])
+                ast.function(Compile::Interpreted, parameters, "", vec![Stmt::Return(vec![ast.fixed("A")])])
             };
             let table = ast.table([Entry { key: Some("F".into()), value: closure(ast) }], TableStyle::EntryPerLine);
             let called = ast.call(closure(ast), []);
@@ -491,6 +501,27 @@ mod tests {
         assert_eq!(
             text,
             "local T = {\n\tF = function(A: number)\n\t\treturn A\n\tend,\n}\nlocal X = (function(A: number)\n\treturn A\nend)()\n"
+        );
+    }
+
+    #[test]
+    fn native_functions_carry_the_attribute_where_luau_reads_it() {
+        let text = printed(|ast| {
+            let body = || vec![Stmt::Return(vec![ast.fixed("A")])];
+            let parameters = || vec![Parameter::new(Name::Fixed("A"), "number")];
+            let closure = ast.function(Compile::Native, parameters(), "number", body());
+            let local_function = Stmt::Function {
+                compile: Compile::Native,
+                name: Name::Fixed("Read"),
+                parameters: parameters(),
+                returns: "number".into(),
+                body: body(),
+            };
+            vec![Stmt::Do(vec![local_function]), local(Name::Fixed("F"), closure)]
+        });
+        assert_eq!(
+            text,
+            "do\n\t@native\n\tlocal function Read(A: number): number\n\t\treturn A\n\tend\nend\nlocal F = @native function(A: number): number\n\treturn A\nend\n"
         );
     }
 

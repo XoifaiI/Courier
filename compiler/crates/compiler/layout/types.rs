@@ -10,12 +10,12 @@ use std::ops::Range;
 use super::numbers::IdCodes;
 use super::packing::Chunk;
 use crate::ids::id;
-use crate::schema::{EnumId, Event, Role, Side, UnionId};
+use crate::schema::{EnumId, Event, ListForm, Role, Side, UnionId};
 
 /// The version of the frame format (see the `layout` module's doc). Raise it with every change
 /// to what a frame holds or where; the schema hash covers it, so a server and a client built
 /// with two formats refuse each other when the schema binds.
-pub const WIRE_FORMAT: u32 = 1;
+pub const WIRE_FORMAT: u32 = 3;
 
 id! {
     /// A node in `Layout::nodes`.
@@ -71,6 +71,9 @@ pub enum LeafKind {
     Value(Codec),
     /// Whether an optional value is there.
     Presence,
+    /// Whether a delta event's field changed since its last message on the stream, and so is
+    /// sent.
+    Changed,
     /// A list's count, less `min`.
     Count {
         min: u32,
@@ -83,6 +86,12 @@ pub enum LeafKind {
     /// Part 0 is which quaternion component is left out; parts 1 to 3 are the other three,
     /// each in `0..=steps`.
     Rotation {
+        part: u8,
+        steps: u32,
+    },
+    /// A unit vector's octahedral coordinates: part 0 is the first and part 1 the second, each
+    /// in `0..=steps`.
+    Unit {
         part: u8,
         steps: u32,
     },
@@ -131,7 +140,7 @@ pub struct Leaf {
 impl Leaf {
     /// Whether the leaf is a single bit that is true or false.
     pub fn is_flag(&self) -> bool {
-        matches!(self.kind, LeafKind::Presence | LeafKind::Value(Codec::Bool))
+        matches!(self.kind, LeafKind::Presence | LeafKind::Changed | LeafKind::Value(Codec::Bool))
     }
 
     /// Whether the leaf has bits of its own, rather than being a digit of a group.
@@ -148,7 +157,8 @@ pub enum Count {
     /// Kept in the head as `leaf`, offset by `min`.
     Head { leaf: LeafSlot, min: u32, max: u32 },
     /// Any count from 0, written before the items as an Exp-Golomb code of order `k`: short
-    /// for small counts.
+    /// for small counts. `k` is at least 1, so every code has low bits: a reader takes them
+    /// with `bit32.extract`, which refuses a width of 0.
     Coded { k: u32 },
 }
 
@@ -162,6 +172,11 @@ impl Count {
     }
 }
 
+/// The bits of a sorted list's Exp-Golomb order, sent after its first item. The order is at
+/// least 1, as `ReadCoded` refuses a code with no low bits, and at most 30, as a gap is
+/// below 2^31 (`MAX_SORTED_SPAN`).
+pub const SORTED_K_BITS: u32 = 5;
+
 /// Bools in a list are packed eight to a byte once the list can hold this many.
 pub const BOOLS_PER_BYTE: u32 = 8;
 
@@ -169,7 +184,15 @@ pub const BOOLS_PER_BYTE: u32 = 8;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BytesKind {
     Text,
+    /// ASCII text, 7 bits a character: its count is of characters, and it takes `ascii_bytes`
+    /// of them in bytes.
+    Ascii,
     Buffer,
+}
+
+/// The bytes `characters` of ASCII take, at 7 bits each.
+pub fn ascii_bytes(characters: u32) -> u32 {
+    (7 * characters).div_ceil(8)
 }
 
 /// What a `Tail::Instance` holds.
@@ -184,20 +207,25 @@ pub enum InstanceKind<'a> {
 /// A value whose size is known only once sent. A node's tails follow its head in order.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Tail<'a> {
-    /// The value's node, sent when the `present` leaf is set.
+    /// The value's node, sent when the `present` leaf is set. In a delta event (`delta`), the
+    /// value of a field that is not sent is the one its last message held.
     Optional {
         path: PathId,
         present: LeafSlot,
         node: NodeId,
+        delta: bool,
     },
     /// `count` items of `element`. A list of one small leaf may be sent in chunks; a padded
-    /// list starts on a byte, so its items can be copied a byte at a time.
+    /// list starts on a byte, so its items can be copied a byte at a time. A sorted list, of
+    /// one int leaf, is its first item, then `SORTED_K_BITS` of an order `k`, then each gap
+    /// to the next item as an Exp-Golomb code of order `k`, less 1 when it is also distinct.
     Array {
         path: PathId,
         count: Count,
         element: NodeId,
         chunk: Option<Chunk>,
         padded: bool,
+        form: ListForm,
     },
     Map {
         path: PathId,
@@ -250,6 +278,11 @@ pub enum Shape {
         position: Option<[LeafSlot; 3]>,
         steps: u32,
     },
+    /// A unit vector, from its two octahedral coordinates.
+    Unit {
+        parts: [LeafSlot; 2],
+        steps: u32,
+    },
     /// A table of the fields in this range of `Layout::shape_fields`.
     Struct(Range<u32>),
     Tail(TailSlot),
@@ -299,8 +332,6 @@ pub struct EventLayout {
     /// The id as sent, `code_bits` wide (see `IdCodes`).
     pub code: u32,
     pub code_bits: u32,
-    /// Its head starts on a byte, after the id; see `MAX_UNALIGNED_ITEMS`.
-    pub aligned: bool,
     pub role: Role,
     pub node: NodeId,
 }
@@ -403,6 +434,16 @@ impl<'a> Layout<'a> {
         &self.paths[id.index()]
     }
 
+    /// The path of the field `name` of the value at `parent`. Every field of a struct has one.
+    pub fn child(&self, parent: PathId, name: &str) -> PathId {
+        let index = self
+            .paths
+            .iter()
+            .position(|path| path.parent == Some(parent) && path.field == Some(name))
+            .expect("every field of a struct has a path");
+        PathId(index as u32)
+    }
+
     pub fn variant_nodes(&self, range: &Range<u32>) -> &[NodeId] {
         &self.variants[range.start as usize..range.end as usize]
     }
@@ -439,23 +480,26 @@ impl<'a> Layout<'a> {
                     self.collect_byte_vectors(node, field.shape, out);
                 }
             }
-            Shape::Leaf(_) | Shape::Rotation { .. } | Shape::Tail(_) => {}
+            Shape::Leaf(_) | Shape::Rotation { .. } | Shape::Unit { .. } | Shape::Tail(_) => {}
         }
     }
 
     /// Whether any tail of the node, or of a node inside it, is `found`.
     pub fn any_tail(&self, node: NodeId, found: &impl Fn(&Tail) -> bool) -> bool {
-        self.tails(node).iter().any(|tail| {
-            found(tail)
-                || match tail {
-                    Tail::Optional { node, .. } | Tail::Array { element: node, .. } => self.any_tail(*node, found),
-                    Tail::Map { key, value, .. } => self.any_tail(*key, found) || self.any_tail(*value, found),
-                    Tail::Union { variants, .. } => {
-                        self.variant_nodes(variants).iter().any(|variant| self.any_tail(*variant, found))
-                    }
-                    Tail::Bytes { .. } | Tail::Instance { .. } => false,
+        self.tails(node).iter().any(|tail| self.tail_holds(tail, found))
+    }
+
+    /// Whether the tail, or a tail inside it, is `found`.
+    pub fn tail_holds(&self, tail: &Tail, found: &impl Fn(&Tail) -> bool) -> bool {
+        found(tail)
+            || match tail {
+                Tail::Optional { node, .. } | Tail::Array { element: node, .. } => self.any_tail(*node, found),
+                Tail::Map { key, value, .. } => self.any_tail(*key, found) || self.any_tail(*value, found),
+                Tail::Union { variants, .. } => {
+                    self.variant_nodes(variants).iter().any(|variant| self.any_tail(*variant, found))
                 }
-        })
+                Tail::Bytes { .. } | Tail::Instance { .. } => false,
+            }
     }
 
     /// Whether any leaf of the node, or of a node inside it, is `found`.

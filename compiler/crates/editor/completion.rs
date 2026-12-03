@@ -1,12 +1,13 @@
 //! Completion: what fits where the cursor is. That is a declaration keyword at the top level,
-//! `from`, a side or `unreliable` in an event's head, and a type after a field's `:` or inside
-//! `map(`.
+//! `from`, a side or `unreliable` in an event's head, a type after a field's `:` or inside
+//! `map(`, and an attribute after `@`.
 
 use std::fmt;
 
 use courier_compiler::Span;
 use courier_compiler::schema::{
-    BuiltInType, DeclarationKind, Keyword, Schema, Side, SizedInt, Token, parse_unit, tokenize,
+    AttributeName, AttributePlace, BuiltInType, DeclarationKind, Keyword, Schema, Side, SizedInt, Token, parse_unit,
+    tokenize,
 };
 use lsp_types::{CompletionItem, CompletionItemKind, InsertTextFormat, Position};
 
@@ -36,6 +37,8 @@ enum Expected {
     Unreliable,
     /// A type, after a field's `:` or inside `map(`.
     Type,
+    /// An attribute's name, after `@`: a field's inside braces, else an event's.
+    Attribute(AttributePlace),
     Nothing,
 }
 
@@ -114,6 +117,8 @@ fn expected_at(tokens: &[(Token, Span)], cursor: Span) -> Expected {
             Expected::Unreliable
         }
         (_, Some(Token::Symbol(":"))) if depth > 0 => Expected::Type,
+        (_, Some(Token::Symbol("@"))) if depth > 0 => Expected::Attribute(AttributePlace::Field),
+        (_, Some(Token::Symbol("@"))) => Expected::Attribute(AttributePlace::Event),
         (_, Some(Token::Symbol("(" | ","))) if is_inside_map(&before) => Expected::Type,
         _ => Expected::Nothing,
     }
@@ -166,8 +171,10 @@ fn built_in_type_items() -> Vec<CompletionItem> {
         built_in_type_item(BuiltInType::Vector, "", ""),
         built_in_type_item(BuiltInType::Vector, "(min..max, step)", "(${1:-1024}..${2:1024}, ${3:0.01})"),
         built_in_type_item(BuiltInType::Rotation, "", "(${1:0.5})"),
+        built_in_type_item(BuiltInType::Unit, "", "(${1:0.25})"),
         built_in_type_item(BuiltInType::CFrame, "", "(${1:-1024}..${2:1024}, ${3:0.01}, ${4:0.5})"),
         built_in_type_item(BuiltInType::String, "", "(..${1:100})"),
+        built_in_type_item(BuiltInType::Ascii, "", "(..${1:100})"),
         built_in_type_item(BuiltInType::Buffer, "", "(..${1:100})"),
         built_in_type_item(BuiltInType::Instance, "", ""),
         built_in_type_item(BuiltInType::Handle, "", ""),
@@ -233,8 +240,30 @@ pub fn completions_unit(files: &[(&str, &str)], current: usize, position: Positi
             vec![keyword_item(Keyword::Unreliable, "may be lost or arrive out of order; cannot carry Instances")]
         }
         Expected::Type => type_items(files),
+        Expected::Attribute(place) => attribute_items(place),
         Expected::Nothing => Vec::new(),
     }
+}
+
+/// The attributes that may be written at `place`, each with what it says.
+fn attribute_items(place: AttributePlace) -> Vec<CompletionItem> {
+    AttributeName::ALL
+        .into_iter()
+        .filter(|attribute| attribute.place() == place)
+        .map(|attribute| {
+            let (text, detail) = match attribute {
+                AttributeName::Sorted => ("sorted", "items go up; sent as the gaps between them"),
+                AttributeName::Distinct => ("distinct", "no two items are equal"),
+                AttributeName::Soa => ("soa", "held as a list per field, read with no table per item"),
+                AttributeName::View => ("view", "read an item at a time with Read(Index)"),
+                AttributeName::Delta => ("delta", "sends only the fields that changed"),
+                AttributeName::Hot => ("hot", "sent often: a short id"),
+                AttributeName::Cold => ("cold", "sent rarely: a long id"),
+                AttributeName::Weight => ("weight(${1:4})", "how often it is sent against an event with none"),
+            };
+            snippet(attribute.text(), CompletionItemKind::KEYWORD, text, Some(detail.to_string()))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -258,5 +287,7 @@ mod tests {
         assert!(labels(&complete("event Hit from Server { A: map(", 31)).contains(&"string"));
         assert!(complete("event Hit from Server { ", 24).is_empty());
         assert!(labels(&complete("enum E { A, B } ", 16)).contains(&"struct"));
+        assert_eq!(labels(&complete("event Hit from Server @", 23)), ["delta", "hot", "cold", "weight"]);
+        assert_eq!(labels(&complete("event Hit from Server { A: u8[] @", 33)), ["sorted", "distinct", "soa", "view"]);
     }
 }

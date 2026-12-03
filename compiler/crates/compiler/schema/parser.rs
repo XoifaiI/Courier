@@ -13,17 +13,19 @@
 //! Struct   := "struct" Name "{" Field { "," Field } [","] "}"
 //! Union    := "union" Name "{" Variant { "," Variant } [","] "}"
 //! Variant  := Name [ "{" Field { "," Field } [","] "}" ]
-//! Event    := "event" Name "from" Side ["unreliable"] Fields
-//! Function := "function" Name "from" Side Fields "->" Fields
+//! Event    := "event" Name "from" Side ["unreliable"] { Attribute } Fields
+//! Function := "function" Name "from" Side { Attribute } Fields "->" Fields
 //! Side     := "Server" | "Client"
 //! Fields   := "{" [Field { "," Field } [","]] "}"
-//! Field    := Name ":" Type
+//! Field    := Name ":" Type { Attribute }
+//! Attribute := "@" Name [ "(" Number { "," Number } ")" ]
 //! Type     := Base { "?" | "[" [Bounds] "]" }
 //! Base     := "bool" | "u"N | "i"N | "int" "(" Number ".." Number ")" | "f32" | "f64"
 //!           | "float" "(" Number ".." Number "," Number ")"
 //!           | "vector" ["(" Number ".." Number "," Number ")"] | "rotation" "(" Number ")"
+//!           | "unit" "(" Number ")"
 //!           | "cframe" "(" Number ".." Number "," Number "," Number ")"
-//!           | ("string" | "buffer") ["(" Bounds ")"] | "Instance" ["(" ClassName ")"] | "Handle"
+//!           | ("string" | "ascii" | "buffer") ["(" Bounds ")"] | "Instance" ["(" ClassName ")"] | "Handle"
 //!           | "map" "(" Type "," Type ["," Bounds] ")" | EnumName | StructName | UnionName
 //! Bounds   := Number | ".." Number | Number ".." Number
 //! ```
@@ -33,18 +35,27 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+use super::attribute::{AttributeName, AttributePlace};
 use super::built_in_type::{BuiltInType, SizedInt};
 use super::keyword::{DeclarationKind, Keyword};
 use super::lexer::{Token, tokenize_file};
 use super::names::{is_luau_keyword, is_reserved_declaration};
 use super::types::{
-    Bounds, CALL_ID, Declaration, Enum, EnumId, Event, Field, Function, MAX_SIZE, Role, Schema, Side, Struct, StructId,
-    Type, TypeId, UNION_TAG, Union, UnionId, Variant, reply_event_name, result_union_name,
+    Bounds, CALL_ID, COLD_WEIGHT, DEFAULT_WEIGHT, Declaration, Enum, EnumId, Event, Field, Function, HOT_WEIGHT,
+    ListForm, MAX_SIZE, MAX_SORTED_SPAN, Role, Schema, Side, Struct, StructId, Type, TypeId, UNION_TAG, Union, UnionId,
+    Variant, reply_event_name, result_union_name,
 };
 use crate::error::{Error, SchemaError, Span};
 
 /// The result of one parsing step. The error carries where it was found.
 type Parsed<T> = Result<T, (Span, SchemaError)>;
+
+/// An attribute as written: its name, where, and the numbers in its brackets.
+struct Attribute {
+    name: AttributeName,
+    span: Span,
+    arguments: Vec<f64>,
+}
 
 /// Where a list of fields appears, which decides the names its fields may take.
 struct Parser<'s> {
@@ -66,6 +77,19 @@ struct Parser<'s> {
     /// Each unreliable event's index in `schema.events` and where it was declared, for the
     /// checks after parsing.
     unreliable_events: Vec<(usize, Span)>,
+    /// The struct of each `@soa` list and where the attribute was written, checked after
+    /// parsing for fields that may be nil, since it may be declared later.
+    soa_structs: Vec<(StructId, Span)>,
+    /// Each delta event's index in `schema.events` and where `@delta` was written, checked
+    /// after parsing to have a field it can leave out.
+    delta_events: Vec<(usize, Span)>,
+}
+
+/// What an event's or function's attributes say.
+struct EventAttributes {
+    weight: f64,
+    /// Where `@delta` was written, if it was.
+    delta: Option<Span>,
 }
 
 /// Parses one schema on its own. Its spans name file 0.
@@ -171,10 +195,17 @@ fn is_whole(number: f64) -> bool {
 /// Whether a map may be keyed by this type: a bool, a number, an enum or a string.
 fn can_be_map_key(ty: &Type) -> bool {
     match ty {
-        Type::Bool | Type::Int { .. } | Type::Float { .. } | Type::Real { .. } | Type::Enum(_) | Type::Text(_) => true,
+        Type::Bool
+        | Type::Int { .. }
+        | Type::Float { .. }
+        | Type::Real { .. }
+        | Type::Enum(_)
+        | Type::Text(_)
+        | Type::Ascii(_) => true,
         Type::Vector { .. }
         | Type::RealVector
         | Type::Rotation { .. }
+        | Type::Unit { .. }
         | Type::CFrame { .. }
         | Type::Struct(_)
         | Type::Union(_)
@@ -198,6 +229,8 @@ impl<'s> Parser<'s> {
             file_names,
             declaration_spans: HashMap::new(),
             unreliable_events: Vec::new(),
+            soa_structs: Vec::new(),
+            delta_events: Vec::new(),
         }
     }
 
@@ -325,7 +358,7 @@ impl<'s> Parser<'s> {
         let (name, span) = self.expect_name("a struct name")?;
         let id = StructId(self.schema.structs.len() as u32);
         self.declare(Cow::Borrowed(name), span)?;
-        let fields = self.fields()?;
+        let fields = self.fields(false)?;
         if fields.is_empty() {
             return Err((span, SchemaError::EmptyStruct));
         }
@@ -345,7 +378,7 @@ impl<'s> Parser<'s> {
             if variants.iter().any(|existing| existing.name == variant) {
                 return Err((span, SchemaError::Repeated { kind: "variant", name: variant.to_string() }));
             }
-            let fields = if parser.at("{") { parser.fields()? } else { Vec::new() };
+            let fields = if parser.at("{") { parser.fields(false)? } else { Vec::new() };
             if fields.iter().any(|field| field.name == UNION_TAG) {
                 return Err((span, SchemaError::VariantTag));
             }
@@ -371,8 +404,24 @@ impl<'s> Parser<'s> {
             // Checked after parsing, since a field may name a type declared further on.
             self.unreliable_events.push((self.schema.events.len(), span));
         }
-        let fields = self.fields()?;
-        self.schema.events.push(Event { name: Cow::Borrowed(name), from, reliable, role: Role::Message, fields });
+        let EventAttributes { weight, delta } = self.event_attributes()?;
+        if let Some(delta) = delta.filter(|_| !reliable) {
+            return Err((delta, SchemaError::DeltaUnreliable));
+        }
+        let fields = self.fields(true)?;
+        self.schema.events.push(Event {
+            name: Cow::Borrowed(name),
+            from,
+            reliable,
+            role: Role::Message,
+            fields,
+            weight,
+            delta: delta.is_some(),
+        });
+        if let Some(span) = delta {
+            // Checked after parsing, since a field may name a type declared further on.
+            self.delta_events.push((self.schema.events.len() - 1, span));
+        }
         Ok(())
     }
 
@@ -384,14 +433,51 @@ impl<'s> Parser<'s> {
         self.declare(Cow::Owned(reply_event_name(name)), span)?;
         self.declare(Cow::Owned(result_union_name(name)), span)?;
         let from = self.sending_side()?;
-        let arguments = self.fields()?;
+        let EventAttributes { weight, delta } = self.event_attributes()?;
+        if let Some(delta) = delta {
+            return Err((delta, SchemaError::DeltaFunction));
+        }
+        let arguments = self.fields(false)?;
         if arguments.iter().any(|field| field.name == CALL_ID) {
             return Err((span, SchemaError::CallIdArgument));
         }
         self.expect_symbol("->")?;
-        let results = self.fields()?;
-        self.schema.functions.push(Function { name: Cow::Borrowed(name), from, arguments, results });
+        let results = self.fields(false)?;
+        self.schema.functions.push(Function { name: Cow::Borrowed(name), from, weight, arguments, results });
         Ok(())
+    }
+
+    /// What an event's or function's attributes say: its weight, from at most one of `@hot`,
+    /// `@cold` and `@weight(N)`, and where `@delta` is written, if it is.
+    fn event_attributes(&mut self) -> Parsed<EventAttributes> {
+        let mut found = EventAttributes { weight: DEFAULT_WEIGHT, delta: None };
+        let mut weighed = false;
+        for attribute in self.attributes(AttributePlace::Event)? {
+            let weight = match attribute.name {
+                AttributeName::Delta => {
+                    found.delta = Some(attribute.span);
+                    continue;
+                }
+                AttributeName::Hot => HOT_WEIGHT,
+                AttributeName::Cold => COLD_WEIGHT,
+                AttributeName::Weight => {
+                    let weight = attribute.arguments[0];
+                    if !(weight > 0.0 && weight <= 1_000_000.0) {
+                        return Err((attribute.span, SchemaError::Weight(weight)));
+                    }
+                    weight
+                }
+                AttributeName::Sorted | AttributeName::Distinct | AttributeName::Soa | AttributeName::View => {
+                    unreachable!("only an event's attributes are read here")
+                }
+            };
+            if weighed {
+                return Err((attribute.span, SchemaError::WeightTwice));
+            }
+            weighed = true;
+            found.weight = weight;
+        }
+        Ok(found)
     }
 
     /// `"from" Side`.
@@ -406,8 +492,10 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// `{ Name: Type, ... }`, which may be empty.
-    fn fields(&mut self) -> Parsed<Vec<Field<'s>>> {
+    /// `{ Name: Type, ... }`, which may be empty. `own` says they are an event's own fields,
+    /// the only ones that may be views, as a struct's or union's Luau type is the same for its
+    /// sender and its receiver.
+    fn fields(&mut self, own: bool) -> Parsed<Vec<Field<'s>>> {
         let mut fields: Vec<Field<'s>> = Vec::new();
         self.braced_list(|parser| {
             let (name, span) = parser.expect_name("a field name")?;
@@ -419,10 +507,106 @@ impl<'s> Parser<'s> {
             }
             parser.expect_symbol(":")?;
             let ty = parser.ty()?;
+            let attributes = parser.attributes(AttributePlace::Field)?;
+            if let Some(view) = attributes.iter().find(|attribute| attribute.name == AttributeName::View && !own) {
+                return Err((view.span, SchemaError::ViewPlace));
+            }
+            let ty = parser.field_attributes(ty, &attributes)?;
             fields.push(Field { name: Cow::Borrowed(name), ty });
             Ok(())
         })?;
         Ok(fields)
+    }
+
+    /// The attributes written next, each one that may be written at `place`, once, with as many
+    /// numbers as it takes.
+    fn attributes(&mut self, place: AttributePlace) -> Parsed<Vec<Attribute>> {
+        let mut attributes: Vec<Attribute> = Vec::new();
+        while self.at("@") {
+            let (_, span) = self.next();
+            let (text, _) = self.expect_name("an attribute name")?;
+            let name = match AttributeName::from_text(text) {
+                Some(name) if name.place() == place => name,
+                _ => return Err((span, SchemaError::UnknownAttribute { name: text.to_string(), place })),
+            };
+            if attributes.iter().any(|attribute| attribute.name == name) {
+                return Err((span, SchemaError::Repeated { kind: "attribute", name: format!("@{name}") }));
+            }
+            let mut arguments = Vec::new();
+            if self.eat("(") {
+                loop {
+                    arguments.push(self.expect_number()?);
+                    if !self.eat(",") {
+                        break;
+                    }
+                }
+                self.expect_symbol(")")?;
+            }
+            if arguments.len() != name.arguments() {
+                return Err((span, SchemaError::AttributeArguments { name: name.text(), expected: name.arguments() }));
+            }
+            attributes.push(Attribute { name, span, arguments });
+        }
+        Ok(attributes)
+    }
+
+    /// A field's type with its attributes applied. `@sorted`, `@distinct` and `@soa` are facts
+    /// about the field's list, or the list inside its optional.
+    fn field_attributes(&mut self, ty: TypeId, attributes: &[Attribute]) -> Parsed<TypeId> {
+        let Some(first) = attributes.first() else { return Ok(ty) };
+        let (list, optional) = match *self.schema.ty(ty) {
+            Type::Optional(inner) => (inner, true),
+            _ => (ty, false),
+        };
+        let Type::Array { element, bounds, mut form } = *self.schema.ty(list) else {
+            return Err((first.span, SchemaError::ListAttribute(first.name.text())));
+        };
+        for attribute in attributes {
+            debug_assert!(attribute.arguments.is_empty(), "a field's attributes take no numbers");
+            match attribute.name {
+                AttributeName::Delta | AttributeName::Hot | AttributeName::Cold | AttributeName::Weight => {
+                    unreachable!("only a field's attributes are read here")
+                }
+                AttributeName::Sorted => {
+                    let fits =
+                        matches!(*self.schema.ty(element), Type::Int { min, max, .. } if max - min <= MAX_SORTED_SPAN);
+                    if !fits {
+                        return Err((attribute.span, SchemaError::SortedElements));
+                    }
+                    form.sorted = true;
+                }
+                AttributeName::Distinct => {
+                    let keyed = matches!(
+                        self.schema.ty(element),
+                        Type::Bool
+                            | Type::Int { .. }
+                            | Type::Float { .. }
+                            | Type::Real { .. }
+                            | Type::Enum(_)
+                            | Type::Text(_)
+                            | Type::Ascii(_)
+                    );
+                    if !keyed {
+                        return Err((attribute.span, SchemaError::DistinctElements));
+                    }
+                    form.distinct = true;
+                }
+                AttributeName::Soa => {
+                    let Type::Struct(id) = *self.schema.ty(element) else {
+                        return Err((attribute.span, SchemaError::SoaElements));
+                    };
+                    self.soa_structs.push((id, attribute.span));
+                    form.columns = true;
+                }
+                AttributeName::View => form.view = true,
+            }
+        }
+        if form.view && (form.sorted || form.distinct || form.columns) {
+            let view = attributes.iter().find(|attribute| attribute.name == AttributeName::View);
+            return Err((view.map_or(first.span, |view| view.span), SchemaError::ViewWith));
+        }
+        let list = self.schema.intern(Type::Array { element, bounds, form });
+        Ok(if optional { self.schema.intern(Type::Optional(list)) } else { list })
     }
 
     /// A base type and its `?` and `[Bounds]` suffixes, applied left to right, interned.
@@ -443,7 +627,7 @@ impl<'s> Parser<'s> {
                 }
                 let bounds = self.bounds("]")?;
                 self.expect_symbol("]")?;
-                ty = self.schema.intern(Type::Array { element: ty, bounds });
+                ty = self.schema.intern(Type::Array { element: ty, bounds, form: ListForm::default() });
             } else {
                 return Ok(ty);
             }
@@ -469,9 +653,11 @@ impl<'s> Parser<'s> {
                 Type::Vector { min, max, step }
             }
             BuiltInType::Vector => Type::RealVector,
-            BuiltInType::Rotation => self.rotation_type(span)?,
+            BuiltInType::Rotation => Type::Rotation { degrees: self.parenthesized_degrees(span)? },
+            BuiltInType::Unit => Type::Unit { degrees: self.parenthesized_degrees(span)? },
             BuiltInType::CFrame => self.cframe_type(span)?,
             BuiltInType::String => Type::Text(self.optional_size()?),
+            BuiltInType::Ascii => Type::Ascii(self.optional_size()?),
             BuiltInType::Buffer => Type::Buffer(self.optional_size()?),
             BuiltInType::Instance => self.instance_type()?,
             BuiltInType::Map => self.map_type(span)?,
@@ -522,12 +708,12 @@ impl<'s> Parser<'s> {
         Ok(degrees)
     }
 
-    /// `(degrees)`, after `rotation`.
-    fn rotation_type(&mut self, span: Span) -> Parsed<Type<'s>> {
+    /// `(degrees)`, after `rotation` or `unit`.
+    fn parenthesized_degrees(&mut self, span: Span) -> Parsed<f64> {
         self.expect_symbol("(")?;
         let degrees = self.rotation_error(span)?;
         self.expect_symbol(")")?;
-        Ok(Type::Rotation { degrees })
+        Ok(degrees)
     }
 
     /// `(min..max, step, degrees)`, after `cframe`.
@@ -615,7 +801,32 @@ impl Parser<'_> {
     fn check(&self) -> Parsed<()> {
         // First, since `holds_instance` would never finish on a type that holds itself.
         self.check_no_type_holds_itself()?;
-        self.check_unreliable_events()
+        self.check_unreliable_events()?;
+        self.check_soa_structs()?;
+        self.check_delta_events()
+    }
+
+    /// A delta event needs a field it can leave out when it is unchanged.
+    fn check_delta_events(&self) -> Parsed<()> {
+        for &(index, span) in &self.delta_events {
+            if !self.schema.events[index].fields.iter().any(|field| self.schema.delta_keeps(field.ty)) {
+                return Err((span, SchemaError::DeltaFields));
+            }
+        }
+        Ok(())
+    }
+
+    /// A list held as a struct of lists finds its length in its first field's list, and each
+    /// field's list must be as long, so none may hold a nil. A struct always has a field.
+    fn check_soa_structs(&self) -> Parsed<()> {
+        for &(id, span) in &self.soa_structs {
+            let fields = &self.schema.structure(id).fields;
+            if fields.iter().any(|field| matches!(self.schema.ty(field.ty), Type::Optional(_) | Type::Instance { .. }))
+            {
+                return Err((span, SchemaError::SoaElements));
+            }
+        }
+        Ok(())
     }
 
     fn check_no_type_holds_itself(&self) -> Parsed<()> {
@@ -678,9 +889,11 @@ impl Parser<'_> {
             | Type::Real { .. }
             | Type::RealVector
             | Type::Rotation { .. }
+            | Type::Unit { .. }
             | Type::CFrame { .. }
             | Type::Enum(_)
             | Type::Text(_)
+            | Type::Ascii(_)
             | Type::Buffer(_)
             | Type::Instance { .. }
             | Type::Handle => return false,
@@ -705,6 +918,70 @@ mod tests {
             Err(Error::Schema(_, error)) => error,
             other => panic!("expected a schema error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn attributes_are_refused_where_their_facts_cannot_hold() {
+        let cases = [
+            ("event E from Client { A: string[] @sorted }", "sorted"),
+            (
+                "struct S { X: u8 }
+event E from Client { A: S[] @distinct }",
+                "distinct",
+            ),
+            ("event E from Client { A: u8[] @soa }", "soa"),
+            (
+                "event E from Client { A: S[] @soa }
+struct S { X: u8? }",
+                "soa",
+            ),
+            ("event E from Client { A: u8 @sorted }", "list"),
+            ("struct S { A: u8[] @view }", "view place"),
+            ("function F from Client { A: u8[] @view } -> { B: u8 }", "view place"),
+            ("event E from Client { A: u8[] @sorted @view }", "view with"),
+            ("event E from Client { A: u8[] @hot }", "unknown"),
+            ("event E from Client { A: u8[] @sorted @sorted }", "repeated"),
+            ("event E from Client @hot @cold { A: u8 }", "twice"),
+            ("event E from Client @weight(0) { A: u8 }", "weight"),
+            ("event E from Client @weight { A: u8 }", "arguments"),
+            ("event E from Client unreliable @delta { A: u8 }", "delta unreliable"),
+            ("function F from Client @delta { A: u8 } -> { B: u8 }", "delta function"),
+            (
+                "event E from Client @delta { A: bool, B: S, C: u8[] }
+struct S { X: u8 }",
+                "delta fields",
+            ),
+        ];
+        for (source, kind) in cases {
+            let error = error(source);
+            let expected = match kind {
+                "sorted" => matches!(error, SchemaError::SortedElements),
+                "distinct" => matches!(error, SchemaError::DistinctElements),
+                "soa" => matches!(error, SchemaError::SoaElements),
+                "list" => matches!(error, SchemaError::ListAttribute(_)),
+                "view place" => matches!(error, SchemaError::ViewPlace),
+                "view with" => matches!(error, SchemaError::ViewWith),
+                "unknown" => matches!(error, SchemaError::UnknownAttribute { .. }),
+                "repeated" => matches!(error, SchemaError::Repeated { .. }),
+                "twice" => matches!(error, SchemaError::WeightTwice),
+                "weight" => matches!(error, SchemaError::Weight(_)),
+                "delta unreliable" => matches!(error, SchemaError::DeltaUnreliable),
+                "delta function" => matches!(error, SchemaError::DeltaFunction),
+                "delta fields" => matches!(error, SchemaError::DeltaFields),
+                _ => matches!(error, SchemaError::AttributeArguments { .. }),
+            };
+            assert!(expected, "{source}: {error:?}");
+        }
+        let schema = parse(
+            "event E from Client { A: S[..4]? @soa }
+struct S { X: u8, Y: T }
+struct T { Z: u8? }",
+        )
+        .expect("a struct declared later, holding an optional only within a field's struct");
+        let Type::Optional(list) = *schema.ty(schema.events[0].fields[0].ty) else { panic!("an optional list") };
+        assert!(matches!(schema.ty(list), Type::Array { form: ListForm { columns: true, .. }, .. }));
+        let schema = parse("event E from Server @cold @delta { A: bool? }").expect("an optional bool is kept");
+        assert!(schema.events[0].delta && schema.events[0].weight == COLD_WEIGHT);
     }
 
     #[test]

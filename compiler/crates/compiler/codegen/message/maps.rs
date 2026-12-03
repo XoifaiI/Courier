@@ -6,12 +6,14 @@ use super::HeadCheck;
 use super::read::{ReadContext, ReadLocals, Reader};
 use super::write::{Context, Writer};
 use crate::codegen::emitter::Base;
+use crate::codegen::pieces::Piece;
 use crate::layout::{Count, Leaf, NodeId, PathId};
 use crate::luau::builtins::{BAND, COUNTLZ, MIN, READU32, RSHIFT, TABLE_CLONE};
 use crate::luau::{Block, ExprId, Name, Stmt, TableStyle, assign, increase, local, when};
 
 /// A new map is cloned from a template already sized for its count, so it does not grow as
-/// entries arrive. Templates go up to `2 ^ MAP_POWER` entries.
+/// entries arrive. Templates go up to `2 ^ MAP_POWER` entries, each made when a map first
+/// needs it: all of them are 65 KB.
 const MAP_POWER: u32 = 10;
 
 fn ceil_log2(value: u32) -> u32 {
@@ -154,7 +156,8 @@ impl<'a> Reader<'_, '_, 'a> {
         if power == 0 {
             return ast.table([], TableStyle::OneLine);
         }
-        let template = |index: ExprId| ast.invoke(TABLE_CLONE, [ast.index(self.emitter.map_templates(power), index)]);
+        let template =
+            |index: ExprId| ast.invoke(TABLE_CLONE, [ast.index(self.emitter.piece(Piece::MapTemplates), index)]);
         if let Count::Fixed(fixed) = count {
             return template(ast.number(power.min(ceil_log2(fixed))));
         }

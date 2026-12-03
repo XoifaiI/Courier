@@ -1,27 +1,27 @@
 -- Enough events that the module passes Luau's 200 local limit and spills into tables.
-event Message1 from Server { Value: u2, Text: string(..2) }
-event Message2 from Client { Value: u3, Text: string(..3) }
+event Message1 from Server @hot { Value: u2, Text: string(..2) }
+event Message2 from Client @hot { Value: u3, Text: string(..3) }
 event Message3 from Server { Value: u4, Text: string(..4) }
-event Message4 from Client { Value: u5, Text: string(..5) }
+event Message4 from Client @weight(3.5) { Value: u5, Text: string(..5) }
 event Message5 from Server { Value: u6, Text: string(..6) }
 event Message6 from Client { Value: u7, Text: string(..7) }
-event Message7 from Server { Value: u8, Text: string(..1) }
+event Message7 from Server @weight(500) { Value: u8, Text: string(..1) }
 event Message8 from Client { Value: u9, Text: string(..2) }
-event Message9 from Server { Value: u10, Text: string(..3) }
+event Message9 from Server @cold { Value: u10, Text: string(..3) }
 event Message10 from Client { Value: u11, Text: string(..4) }
-event Message11 from Server { Value: u12, Text: string(..5) }
+event Message11 from Server @cold { Value: u12, Text: string(..5) }
 event Message12 from Client { Value: u13, Text: string(..6) }
-event Message13 from Server { Value: u14, Text: string(..7) }
+event Message13 from Server @cold { Value: u14, Text: string(..7) }
 event Message14 from Client { Value: u15, Text: string(..1) }
-event Message15 from Server { Value: u16, Text: string(..2) }
+event Message15 from Server @cold { Value: u16, Text: string(..2) }
 event Message16 from Client { Value: u17, Text: string(..3) }
-event Message17 from Server { Value: u18, Text: string(..4) }
+event Message17 from Server @cold { Value: u18, Text: string(..4) }
 event Message18 from Client { Value: u19, Text: string(..5) }
-event Message19 from Server { Value: u20, Text: string(..6) }
+event Message19 from Server @cold { Value: u20, Text: string(..6) }
 event Message20 from Client { Value: u1, Text: string(..7) }
-event Message21 from Server { Value: u2, Text: string(..1) }
+event Message21 from Server @cold { Value: u2, Text: string(..1) }
 event Message22 from Client { Value: u3, Text: string(..2) }
-event Message23 from Server { Value: u4, Text: string(..3) }
+event Message23 from Server @cold { Value: u4, Text: string(..3) }
 event Message24 from Client { Value: u5, Text: string(..4) }
 event Message25 from Server { Value: u6, Text: string(..5) }
 event Message26 from Client { Value: u7, Text: string(..6) }

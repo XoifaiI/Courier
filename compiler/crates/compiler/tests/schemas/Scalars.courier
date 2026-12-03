@@ -18,6 +18,7 @@ event Scalars from Server {
 	Position: vector(-100..100, 0.05),
 	Real: vector,
 	Turn: rotation(1),
+	Look: unit(0.25),
 	Pose: cframe(-500..500, 0.01, 0.5),
 	Few: Small,
 	Many: Large,
@@ -28,3 +29,7 @@ event Scalars from Server {
 
 event Empty from Server {}
 event Answer from Client { Flag: bool, Value: u16 }
+-- Directions at the coarsest and finest precision, and one that may be missing.
+event Point from Client @hot { Look: unit(0.25), Coarse: unit(45), Fine: unit(0.001), Maybe: unit(2)? }
+-- Small enough to read in the frame loop, and ends in floats.
+event Aim from Client @weight(4) { Origin: vector, Facing: vector }

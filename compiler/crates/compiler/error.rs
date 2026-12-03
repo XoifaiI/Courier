@@ -3,7 +3,7 @@
 use std::fmt;
 
 use crate::luau::limits::{MAX_LOCALS, MAX_REGISTERS};
-use crate::schema::{CALL_ID, MAX_SIZE, UNION_TAG};
+use crate::schema::{AttributeName, AttributePlace, CALL_ID, MAX_SIZE, UNION_TAG};
 
 /// A place in a schema. `file` is the file's index among those compiled together; the
 /// message names it only when it differs from the file being reported.
@@ -69,7 +69,7 @@ pub enum SchemaError {
     IntRange { min: f64, max: f64 },
     #[error("{kind} needs min below max and a positive step, got {min}..{max}, {step}")]
     QuantizedRange { kind: &'static str, min: f64, max: f64, step: f64 },
-    #[error("a rotation's error must be 0.001 to 45 degrees, got {0}")]
+    #[error("an error in degrees must be 0.001 to 45, got {0}")]
     Degrees(f64),
     #[error("a size needs whole numbers from 0 to {MAX_SIZE} with min at most max, got {min}..{max}")]
     Size { min: f64, max: f64 },
@@ -79,7 +79,7 @@ pub enum SchemaError {
         "an array cannot hold optional values, since a Luau array cannot hold nil; use an array of structs with an optional field"
     )]
     OptionalElements,
-    #[error("a map key must be a bool, a number, an enum or a string")]
+    #[error("a map key must be a bool, a number, an enum, a string or ascii")]
     MapKey,
     #[error("a map cannot hold optional values, since a Luau table cannot hold nil")]
     OptionalMapValues,
@@ -93,6 +93,34 @@ pub enum SchemaError {
     TooFewVariants,
     #[error("unreliable event \"{0}\" cannot carry Instances")]
     UnreliableInstances(String),
+    #[error("\"@{name}\" is not an attribute of {}; it may take {}", place.text(), AttributeName::allowed_at(*place))]
+    UnknownAttribute { name: String, place: AttributePlace },
+    #[error("\"@{name}\" takes {expected} numbers in brackets")]
+    AttributeArguments { name: &'static str, expected: usize },
+    #[error("\"@{0}\" needs a list")]
+    ListAttribute(&'static str),
+    #[error("\"@sorted\" needs a list of ints whose range spans less than 2^31")]
+    SortedElements,
+    #[error("\"@distinct\" needs a list of bools, numbers, enums, strings or ascii")]
+    DistinctElements,
+    #[error("\"@soa\" needs a list of structs with no field optional or an Instance")]
+    SoaElements,
+    #[error("\"@view\" may only be written on an event's own fields")]
+    ViewPlace,
+    #[error("\"@view\" cannot be written with \"@sorted\", \"@distinct\" or \"@soa\"")]
+    ViewWith,
+    #[error("\"@delta\" needs a reliable event: a lost message would leave its receiver with the wrong values")]
+    DeltaUnreliable,
+    #[error("\"@delta\" may only be written on an event, not a function")]
+    DeltaFunction,
+    #[error(
+        "\"@delta\" needs a field it can leave out when unchanged: a number, enum, vector, CFrame, string, or an optional of one or of a bool"
+    )]
+    DeltaFields,
+    #[error("an event or function takes one of \"@hot\", \"@cold\" and \"@weight\"")]
+    WeightTwice,
+    #[error("a weight must be a positive number up to 1000000, got {0}")]
+    Weight(f64),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -101,4 +129,6 @@ pub enum LayoutError {
     LeafTooWide(u32),
     #[error("an array element must carry at least one bit or an Instance")]
     EmptyElement,
+    #[error("a view's items must have a fixed size: no strings, buffers, lists, maps, optionals, unions or Instances")]
+    ViewElement,
 }

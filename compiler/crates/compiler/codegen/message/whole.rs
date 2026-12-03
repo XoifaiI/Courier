@@ -2,16 +2,16 @@
 //! read leaf by leaf with buffer calls (`writeu16`, `writef32`, `writevector`), not
 //! assembled into words.
 
-use super::HeadCheck;
 use super::arrays::Items;
 use super::head::at_byte;
-use super::read::{ReadContext, Reader, Start};
+use super::read::{ReadContext, Reader};
 use super::values::Stores;
 use super::write::{Context, WriteLocals, Writer};
 use crate::codegen::emitter::Base;
-use crate::layout::{Codec, Leaf, LeafKind, LeafSlot, NodeId, PathId, mask};
+use crate::layout::{Codec, Layout, Leaf, LeafKind, LeafSlot, NodeId, PathId, mask};
 use crate::luau::builtins::{
-    MAX, READF32, READU8, READU16, READU32, READVEC, VECTOR3_ZERO, WRITEF32, WRITEU8, WRITEU16, WRITEU32, WRITEVEC,
+    BAND, BOR, BUFFER_VECTORS, EXTRACT, LSHIFT, MAX, READF32, READF64, READU8, READU16, READU32, READVEC, RSHIFT,
+    VECTOR3_ZERO, WRITEF32, WRITEF64, WRITEU8, WRITEU16, WRITEU32, WRITEVEC,
 };
 use crate::luau::{Block, ExprId, Name, Stmt, assign, increase, local, when};
 
@@ -22,6 +22,12 @@ pub(super) enum Direct {
     U16,
     U32,
     F32,
+    /// A double's low word, read and written with its high word as one f64. Arrays' Doubles,
+    /// 320 doubles in three lists, wrote in 2606 ns against 3514 as two words, and read in
+    /// 4733 against 6496.
+    F64,
+    /// A double's high word, which its low word's call covers.
+    F64High,
 }
 
 impl Direct {
@@ -33,7 +39,8 @@ impl Direct {
         }
         match (leaf.kind, leaf.bits) {
             (LeafKind::Value(Codec::F32), _) => Some(Direct::F32),
-            (LeafKind::Value(Codec::F64 { .. }), _) => None,
+            (LeafKind::Value(Codec::F64 { high: false }), _) => Some(Direct::F64),
+            (LeafKind::Value(Codec::F64 { high: true }), _) => Some(Direct::F64High),
             (_, 8) => Some(Direct::U8),
             (_, 16) => Some(Direct::U16),
             (_, 32) => Some(Direct::U32),
@@ -47,6 +54,8 @@ impl Direct {
             Direct::U16 => WRITEU16,
             Direct::U32 => WRITEU32,
             Direct::F32 => WRITEF32,
+            Direct::F64 => WRITEF64,
+            Direct::F64High => panic!("a double's high word is written with its low word"),
         }
     }
 
@@ -56,8 +65,16 @@ impl Direct {
             Direct::U16 => READU16,
             Direct::U32 => READU32,
             Direct::F32 => READF32,
+            Direct::F64 => READF64,
+            Direct::F64High => panic!("a double's high word is read with its low word"),
         }
     }
+}
+
+/// The vectors of a padded item written and read whole, if `BUFFER_VECTORS` allows: those of
+/// three f32s in a row.
+fn whole_vectors(layout: &Layout, node: NodeId) -> Vec<[LeafSlot; 3]> {
+    if BUFFER_VECTORS { layout.byte_vectors(node) } else { Vec::new() }
 }
 
 /// Whether a leaf is an int that wraps over all of its 8, 16 or 32 bits, so its stored number
@@ -69,7 +86,7 @@ pub(super) fn is_raw_int(leaf: &Leaf) -> bool {
 
 impl<'a> Writer<'_, '_, 'a> {
     /// How each leaf of a list item is written directly, if the item is written that way.
-    /// It pays when the item is one leaf, holds a float (which then skips `F32Bits`), or is
+    /// It pays when the item is one leaf, holds a float (which then skips `F32Bits` or `F64Bits`), or is
     /// all raw ints and floats.
     pub(super) fn whole_writes(&self, element: NodeId, context: Context) -> Option<Vec<Direct>> {
         let layout = self.emitter.layout;
@@ -78,8 +95,9 @@ impl<'a> Writer<'_, '_, 'a> {
         }
         let leaves = layout.leaves(element);
         let writes = leaves.iter().map(Direct::of).collect::<Option<Vec<_>>>()?;
-        let floats = leaves.iter().any(|leaf| matches!(leaf.kind, LeafKind::Value(Codec::F32)));
-        let raw = leaves.iter().all(|leaf| is_raw_int(leaf) || matches!(leaf.kind, LeafKind::Value(Codec::F32)));
+        let is_float = |leaf: &Leaf| matches!(leaf.kind, LeafKind::Value(Codec::F32 | Codec::F64 { .. }));
+        let floats = leaves.iter().any(is_float);
+        let raw = leaves.iter().all(|leaf| is_raw_int(leaf) || is_float(leaf));
         (leaves.len() == 1 || floats || raw).then_some(writes)
     }
 
@@ -93,7 +111,7 @@ impl<'a> Writer<'_, '_, 'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let byte = emitter.temp('B');
         let vectors: Vec<([LeafSlot; 3], Name<'a>)> =
-            emitter.layout.byte_vectors(element).into_iter().map(|axes| (axes, emitter.temp('A'))).collect();
+            whole_vectors(emitter.layout, element).into_iter().map(|axes| (axes, emitter.temp('A'))).collect();
         let mut body = vec![items.fetch(self)];
         body.extend(self.write_whole_item(element, writes, byte, &vectors, context));
         let mut block = vec![local(byte, ast.floor_div(self.cursor(), ast.number(8)))];
@@ -151,7 +169,10 @@ impl<'a> Writer<'_, '_, 'a> {
                 out.push(increase(ast.name(*sum), ast.mul(ast.name(vector), ast.number(0))));
             }
             let leaves = emitter.layout.leaves(element);
-            let mut order: Vec<usize> = (0..leaves.len()).filter(|slot| !other_axis(*slot)).collect();
+            let mut order: Vec<usize> =
+                (0..leaves.len()).filter(|slot| !other_axis(*slot) && writes[*slot] != Direct::F64High).collect();
+            // Highest first: an item written from its first byte up had 64 bytes less native
+            // code, but Bench's Entities wrote about 1% slower.
             order.sort_by_key(|slot| std::cmp::Reverse(leaves[*slot].position));
             for slot in order {
                 let offset = leaves[slot].position / 8;
@@ -164,8 +185,10 @@ impl<'a> Writer<'_, '_, 'a> {
         })
     }
 
-    /// A list of one-leaf items of one or two bytes: four bytes' worth of items are summed
-    /// into one `writeu32`, and the items left over are written one at a time.
+    /// A list of one-leaf items of one or two bytes: four bytes' worth of items are joined
+    /// into one `writeu32`, and the items left over are written one at a time. Joined with
+    /// `bit32.bor` and shifts rather than sums of products: 2000 bytes wrote in 3380 ns
+    /// against 3460 natively, and 19.2 µs against 21.9 interpreted.
     pub(super) fn write_grouped(
         &self,
         element: NodeId,
@@ -196,10 +219,10 @@ impl<'a> Writer<'_, '_, 'a> {
                 out
             }));
             let value = ast.name(stored.expect("an item of one leaf"));
-            let weight = 1u64 << (at * bits);
-            terms.push(if weight == 1 { value } else { ast.mul(value, ast.hex(weight)) });
+            let shift = at * bits;
+            terms.push(if shift == 0 { value } else { ast.invoke(LSHIFT, [value, ast.number(shift)]) });
         }
-        group.push(Stmt::Call(ast.invoke(WRITEU32, [self.stream(), ast.name(byte), ast.sum(terms)])));
+        group.push(Stmt::Call(ast.invoke(WRITEU32, [self.stream(), ast.name(byte), ast.invoke(BOR, terms)])));
         group.push(increase(ast.name(byte), ast.number(4)));
         emitter.bind(base, Base::Local(items.item));
         let mut single = vec![items.fetch(self)];
@@ -223,7 +246,7 @@ impl<'a> Reader<'_, '_, 'a> {
         if !context.start.is_aligned() {
             return Vec::new();
         }
-        self.emitter.layout.byte_vectors(node)
+        whole_vectors(self.emitter.layout, node)
     }
 
     /// Reads a whole vector into `name`, refusing NaN or infinity in any component.
@@ -238,9 +261,11 @@ impl<'a> Reader<'_, '_, 'a> {
         vec![assign(ast.name(name), ast.invoke(READVEC, [self.source(), offset])), check]
     }
 
-    /// Reads a padded list of one-leaf items of one or two bytes four bytes at a time, checking
-    /// the largest of each four once. Returns the loop and how many items it reads; the
-    /// caller reads the rest one at a time.
+    /// Reads a padded list of one-leaf items of one or two bytes four bytes at a time: one
+    /// `readu32`, split with shifts, checking the largest of each four once. Returns the loop
+    /// and how many items it reads; the caller reads the rest one at a time. One read rather
+    /// than one per item filled a list of 2000 bytes in 16.0 µs against 19.0 interpreted, and
+    /// the same 2.8 µs natively.
     pub(super) fn read_grouped(
         &self,
         context: ReadContext<'a>,
@@ -250,32 +275,38 @@ impl<'a> Reader<'_, '_, 'a> {
         list: Name<'a>,
     ) -> (Stmt<'a>, ExprId) {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
-        let bytes = emitter.layout.node(element).bits / 8;
-        let factor = 4 / bytes;
-        let (step, end, first) = (emitter.temp('P'), emitter.temp('E'), emitter.temp('F'));
+        let [leaf] = emitter.layout.leaves(element) else { panic!("a grouped item is one leaf") };
+        let bits = leaf.bits;
+        let factor = 32 / bits;
+        let (step, end, word) = (emitter.temp('P'), emitter.temp('E'), emitter.temp('W'));
         let start = ast.minus(ast.name(end), f64::from(factor - 1));
-        let offset = if bytes == 1 { start } else { ast.mul(start, ast.number(bytes)) };
+        let offset = if bits == 8 { start } else { ast.mul(start, ast.number(bits / 8)) };
         let mut group = vec![
             local(end, ast.mul(ast.name(step), ast.number(factor))),
-            local(first, ast.add(ast.name(base), offset)),
+            Stmt::Local(
+                word,
+                Some("number".into()),
+                Some(ast.invoke(READU32, [self.source(), ast.add(ast.name(base), offset)])),
+            ),
         ];
-        let check_max = emitter.layout.leaves(element)[0].check_max;
         let mut raws = Vec::new();
         for at in 0..factor {
-            let byte = if at == 0 { ast.name(first) } else { ast.add(ast.name(first), ast.number(at * bytes)) };
-            let mut item = ReadContext { start: Start::ItemByte(byte), ..context };
-            if check_max.is_some() {
-                let raw = emitter.temp('R');
-                group.push(Stmt::Local(raw, Some("number".into()), None));
-                item.raw = Some(raw);
-                raws.push(ast.name(raw));
-            }
-            let value = self.node_read(item, element, HeadCheck::Done, None, &mut group);
+            let shift = at * bits;
+            let split = match shift {
+                0 => ast.invoke(BAND, [ast.name(word), ast.hex(mask(bits))]),
+                _ if shift + bits == 32 => ast.invoke(RSHIFT, [ast.name(word), ast.number(shift)]),
+                _ => ast.invoke(EXTRACT, [ast.name(word), ast.number(shift), ast.number(bits)]),
+            };
+            let raw = emitter.temp('R');
+            group.push(Stmt::Local(raw, Some("number".into()), Some(split)));
+            raws.push(ast.name(raw));
+            let shape = emitter.layout.node(element).shape;
+            let value = self.shape_value(shape, &[self.leaf_value(context, leaf, ast.name(raw))], &[], &[], None);
             let ahead = f64::from(factor - 1 - at);
             let index = if ahead == 0.0 { ast.name(end) } else { ast.minus(ast.name(end), ahead) };
             group.push(assign(ast.index(ast.name(list), index), value));
         }
-        if let Some(max) = check_max {
+        if let Some(max) = leaf.check_max {
             let pairs: Vec<ExprId> = raws.chunks(2).map(|pair| ast.invoke(MAX, [pair[0], pair[1]])).collect();
             let highest = if let [one, two] = pairs[..] { ast.invoke(MAX, [one, two]) } else { pairs[0] };
             group.push(when(ast.gt(highest, ast.number(max as f64)), vec![self.refuse()]));

@@ -4,22 +4,31 @@
 //! and its lists, maps, strings, optionals, unions and instances are tails that follow. Small
 //! leaves are then packed into groups (see `packing`).
 
-use super::numbers::{IdCodes, bits_for, float_steps, mask, rotation_steps};
+use std::collections::HashMap;
+use std::ops::Range;
+
+use super::numbers::{IdCodes, bits_for, float_steps, mask, rotation_steps, unit_steps};
+use super::order::{MAX_ARRANGED_BITS, arrange};
 use super::packing::{Chunk, group_bits, groups};
 use super::types::{
     BytesKind, Channel, Codec, Count, Digit, EventLayout, Group, GroupId, InstanceKind, Layout, Leaf, LeafKind,
-    LeafSlot, Node, NodeId, Path, PathId, Remote, Shape, ShapeField, ShapeId, Tail, TailSlot,
+    LeafSlot, Node, NodeId, Path, PathId, Remote, SORTED_K_BITS, Shape, ShapeField, ShapeId, Tail, TailSlot,
 };
 use crate::error::{Error, LayoutError};
-use crate::schema::{Bounds, Event, Field, Schema, Side, Type, TypeId, UnionId};
+use crate::schema::{Bounds, Event, Field, ListForm, Schema, Side, Type, TypeId, UnionId};
 
 /// The Exp-Golomb order of a coded count: strings and buffers tend to be longer than lists.
 const BYTES_K: u32 = 3;
 const ARRAY_K: u32 = 2;
 
-/// An event that holds a list or map that may be longer than this is aligned: its head starts
-/// on a byte, so its lists of whole-byte items can be padded and copied byte by byte.
-const MAX_UNALIGNED_ITEMS: u32 = 64;
+/// A list of whole-byte items that may hold this many bits is padded: it starts on a byte, so
+/// each item is written and read with buffer calls rather than shifted into words. A shorter
+/// one is packed, and spends none of the up to 7 bits of padding, unless its items hold
+/// floats, which a buffer call reads without converting their bits: Arrays' Doubles, with
+/// lists of two f64s, wrote 12% slower packed, and its SmallArrays wrote in 331 ns padded
+/// against 1043 packed, in the same bytes. Bench's State, 64 units with a vector each, was not
+/// padded under the earlier rule of 64 items, and wrote 42% faster padded.
+const MIN_PADDED_BITS: u64 = 512;
 
 /// The layout of every event of the schema.
 pub fn layout<'a>(schema: &'a Schema) -> Result<Layout<'a>, Error> {
@@ -31,35 +40,6 @@ pub fn layout<'a>(schema: &'a Schema) -> Result<Layout<'a>, Error> {
         }
     }
     Ok(builder.layout)
-}
-
-/// Whether a value of this type may hold a list or map longer than `MAX_UNALIGNED_ITEMS`.
-fn holds_long_list(schema: &Schema, ty: TypeId) -> bool {
-    let any = |fields: &[Field]| fields.iter().any(|field| holds_long_list(schema, field.ty));
-    match schema.ty(ty) {
-        Type::Array { bounds, .. } | Type::Map { bounds, .. }
-            if bounds.max.is_none_or(|max| max > MAX_UNALIGNED_ITEMS) =>
-        {
-            true
-        }
-        Type::Array { element: inner, .. } | Type::Optional(inner) => holds_long_list(schema, *inner),
-        Type::Map { key, value, .. } => holds_long_list(schema, *key) || holds_long_list(schema, *value),
-        Type::Struct(id) => any(&schema.structure(*id).fields),
-        Type::Union(id) => schema.union(*id).variants.iter().any(|variant| any(&variant.fields)),
-        Type::Bool
-        | Type::Int { .. }
-        | Type::Float { .. }
-        | Type::Vector { .. }
-        | Type::Real { .. }
-        | Type::RealVector
-        | Type::Rotation { .. }
-        | Type::CFrame { .. }
-        | Type::Enum(_)
-        | Type::Text(_)
-        | Type::Buffer(_)
-        | Type::Instance { .. }
-        | Type::Handle => false,
-    }
 }
 
 /// The size of one value of a type, for the editor.
@@ -85,14 +65,14 @@ pub fn measure(schema: &Schema, ty: TypeId) -> Result<Measure, Error> {
     let laid = builder.layout.node(node);
     let laid_out = &builder.layout;
     let (per_item, item_varies) = match laid_out.tails(node).first() {
-        Some(Tail::Array { element, chunk: None, .. }) => {
+        Some(Tail::Array { element, chunk: None, form: ListForm { sorted: false, .. }, .. }) => {
             (Some(laid_out.node(*element).min_bits), varies(laid_out, *element))
         }
         Some(Tail::Map { key, value, .. }) => (
             Some(laid_out.node(*key).min_bits + laid_out.node(*value).min_bits),
             varies(laid_out, *key) || varies(laid_out, *value),
         ),
-        Some(Tail::Array { chunk: Some(_), .. })
+        Some(Tail::Array { .. })
         | Some(Tail::Optional { .. } | Tail::Bytes { .. } | Tail::Instance { .. } | Tail::Union { .. })
         | None => (None, false),
     };
@@ -110,7 +90,9 @@ pub fn measure(schema: &Schema, ty: TypeId) -> Result<Measure, Error> {
 pub fn varies(layout: &Layout, node: NodeId) -> bool {
     layout.tails(node).iter().any(|tail| match tail {
         Tail::Instance { .. } => false,
-        Tail::Array { count: Count::Fixed(_), element, padded: false, .. } => varies(layout, *element),
+        Tail::Array {
+            count: Count::Fixed(_), element, padded: false, form: ListForm { sorted: false, .. }, ..
+        } => varies(layout, *element),
         Tail::Array { .. } | Tail::Optional { .. } | Tail::Map { .. } | Tail::Bytes { .. } | Tail::Union { .. } => true,
     })
 }
@@ -133,8 +115,11 @@ struct Builder<'a> {
     spare: Vec<Open<'a>>,
     /// The names down to the current field, for error messages.
     trail: Vec<&'a str>,
-    /// The current event is aligned, so its lists may be padded.
-    aligned: bool,
+    /// Lists may be padded here: not inside a map.
+    may_pad: bool,
+    /// The groups found for the maximums of a node's leaves. Finding them tries every split of
+    /// up to 14 leaves, about 3 ms, and a struct sent in many events has the same leaves.
+    grouped: HashMap<Vec<u64>, Vec<Vec<usize>>>,
 }
 
 impl<'a> Builder<'a> {
@@ -145,37 +130,29 @@ impl<'a> Builder<'a> {
             open: Vec::new(),
             spare: Vec::new(),
             trail: Vec::new(),
-            aligned: false,
+            may_pad: true,
+            grouped: HashMap::new(),
         }
     }
 
-    /// Lays out the events `from` sends over `remote`, numbered among themselves.
+    /// Lays out the events `from` sends over `remote`, numbered among themselves: the
+    /// heaviest first, so a reader tests them first, then in the order declared.
     fn channel(&mut self, from: Side, remote: Remote) -> Result<Channel, Error> {
         let schema = self.schema;
         let sent = |event: &Event| event.from == from && Remote::of(event) == remote;
-        let events: Vec<usize> = (0..schema.events.len()).filter(|index| sent(&schema.events[*index])).collect();
-        let ids = IdCodes::new(events.len() as u64);
+        let mut events: Vec<usize> = (0..schema.events.len()).filter(|index| sent(&schema.events[*index])).collect();
+        events.sort_by(|a, b| schema.events[*b].weight.total_cmp(&schema.events[*a].weight));
+        let weights: Vec<f64> = events.iter().map(|index| schema.events[*index].weight).collect();
+        let ids = IdCodes::new(&weights);
         let mut laid = Vec::with_capacity(events.len());
         for (position, &index) in events.iter().enumerate() {
             let event = &schema.events[index];
             let (code, code_bits) = ids.code(position as u32 + 1);
-            let aligned = event.fields.iter().any(|field| holds_long_list(schema, field.ty));
             self.trail.push(&event.name);
-            self.aligned = aligned;
             let base = self.path(None, None);
-            // An aligned event's id goes before the padding, not in its head.
-            let offset = if aligned { 0 } else { code_bits };
-            let node = self.node(offset, base, |builder, base| builder.fields(&event.fields, base))?;
+            let node = self.node(code_bits, base, |builder, base| builder.event_fields(event, base))?;
             self.trail.pop();
-            laid.push(EventLayout {
-                event: index,
-                id: position as u32 + 1,
-                code,
-                code_bits,
-                aligned,
-                role: event.role,
-                node,
-            });
+            laid.push(EventLayout { event: index, id: position as u32 + 1, code, code_bits, role: event.role, node });
         }
         Ok(Channel { from, remote, ids, events: laid })
     }
@@ -237,16 +214,14 @@ impl<'a> Builder<'a> {
     }
 
     /// Packs a finished node's small leaves into groups, then places its other leaves and
-    /// its groups' words from bit `offset`. Returns the node's groups.
-    fn pack(&mut self, open: &mut Open<'a>, offset: u32) -> std::ops::Range<u32> {
+    /// its groups' words from bit `offset`, in the order `order::arrange` gives if the head is
+    /// at most `MAX_ARRANGED_BITS`. Returns the node's groups.
+    fn pack(&mut self, open: &mut Open<'a>, offset: u32) -> Range<u32> {
         let start = self.layout.groups.len() as u32;
         let maxes: Vec<u64> =
             open.leaves.iter().map(|leaf| leaf.check_max.unwrap_or_else(|| mask(leaf.bits))).collect();
-        let found = groups(&maxes);
-        if found.is_empty() {
-            return start..start;
-        }
-        let mut gathered = Vec::with_capacity(found.len());
+        let found = self.grouped.entry(maxes.clone()).or_insert_with_key(|maxes| groups(maxes)).clone();
+        let path = open.leaves.first().map(|leaf| leaf.path);
         for (index, members) in found.iter().enumerate() {
             let group = GroupId(start + index as u32);
             let mut place = 1u64;
@@ -259,26 +234,29 @@ impl<'a> Builder<'a> {
                 leaf.check_max = None;
                 place *= base;
             }
-            gathered.push((place, members.iter().map(|&index| LeafSlot(index as u32)).collect::<Vec<_>>()));
-        }
-        let mut position = offset;
-        for leaf in open.leaves.iter_mut().filter(|leaf| leaf.is_placed()) {
-            leaf.position = position;
-            position += leaf.bits;
-        }
-        let path = open.leaves[0].path;
-        for (index, (product, members)) in gathered.into_iter().enumerate() {
-            let group = GroupId(start + index as u32);
-            let bits = group_bits(product);
+            let path = path.expect("a group has members");
+            let bits = group_bits(place);
             let mut part = |part: u8, width: u32| {
                 let kind = LeafKind::Group { group, part };
-                open.leaves.push(Leaf { kind, bits: width, position, check_max: None, path, digit: None });
-                position += width;
+                open.leaves.push(Leaf { kind, bits: width, position: 0, check_max: None, path, digit: None });
                 LeafSlot(open.leaves.len() as u32 - 1)
             };
             let low = part(0, bits.min(32));
             let high = (bits > 32).then(|| part(1, bits - 32));
-            self.layout.groups.push(Group { product, bits, low, high, members });
+            let members = members.iter().map(|&index| LeafSlot(index as u32)).collect();
+            self.layout.groups.push(Group { product: place, bits, low, high, members });
+        }
+        let atoms = atoms(&self.layout, &open.leaves);
+        let widths: Vec<u32> = atoms.iter().map(|atom| atom.clone().map(|slot| open.leaves[slot].bits).sum()).collect();
+        let total = offset + widths.iter().sum::<u32>();
+        let order: Vec<usize> =
+            if total <= MAX_ARRANGED_BITS { arrange(&widths, offset) } else { (0..atoms.len()).collect() };
+        let mut position = offset;
+        for atom in order {
+            for slot in atoms[atom].clone() {
+                open.leaves[slot].position = position;
+                position += open.leaves[slot].bits;
+            }
         }
         open.bits = position;
         start..self.layout.groups.len() as u32
@@ -310,11 +288,34 @@ impl<'a> Builder<'a> {
     }
 
     fn fields(&mut self, fields: &'a [Field], base: PathId) -> Result<ShapeId, Error> {
+        self.fields_where(fields, base, |_| false)
+    }
+
+    /// An event's fields. A delta event's field it may leave out is sent as a tail when its
+    /// `Changed` flag is set, as an optional's value is when present.
+    fn event_fields(&mut self, event: &'a Event, base: PathId) -> Result<ShapeId, Error> {
+        let schema = self.schema;
+        self.fields_where(&event.fields, base, |field| event.delta && schema.delta_keeps(field.ty))
+    }
+
+    /// Fields, each where `kept` says so a tail sent when it changed.
+    fn fields_where(
+        &mut self,
+        fields: &'a [Field],
+        base: PathId,
+        kept: impl Fn(&Field) -> bool,
+    ) -> Result<ShapeId, Error> {
         let mut shapes = Vec::with_capacity(fields.len());
         for field in fields {
             self.trail.push(&field.name);
             let path = self.path(Some(base), Some(&field.name));
-            let shape = self.add(field.ty, path)?;
+            let shape = if kept(field) {
+                let present = self.leaf(LeafKind::Changed, 1, path)?;
+                let node = self.node(0, path, |builder, base| builder.add(field.ty, base))?;
+                self.tail(Tail::Optional { path, present, node, delta: true })
+            } else {
+                self.add(field.ty, path)?
+            };
             self.trail.pop();
             shapes.push(ShapeField { name: &field.name, shape });
         }
@@ -360,6 +361,15 @@ impl<'a> Builder<'a> {
             *slot = self.leaf(LeafKind::Rotation { part, steps }, largest, path)?;
         }
         Ok(self.shape(Shape::Rotation { parts, position, steps }))
+    }
+
+    fn unit(&mut self, degrees: f64, path: PathId) -> Result<ShapeId, Error> {
+        let steps = unit_steps(degrees);
+        let mut parts = [LeafSlot(0); 2];
+        for (part, slot) in (0u8..).zip(parts.iter_mut()) {
+            *slot = self.leaf(LeafKind::Unit { part, steps }, u64::from(steps), path)?;
+        }
+        Ok(self.shape(Shape::Unit { parts, steps }))
     }
 
     fn union(&mut self, union: UnionId, optional: bool, path: PathId) -> Result<ShapeId, Error> {
@@ -420,10 +430,10 @@ impl<'a> Builder<'a> {
             &Type::Map { key, value, bounds } => {
                 let count = self.count(bounds, ARRAY_K, path)?;
                 // Nothing inside a map is padded.
-                let aligned = std::mem::replace(&mut self.aligned, false);
+                let may_pad = std::mem::replace(&mut self.may_pad, false);
                 let key = self.entry(key, "[key]");
                 let value = self.entry(value, "[value]");
-                self.aligned = aligned;
+                self.may_pad = may_pad;
                 let (key, value) = (key?, value?);
                 let entry_bits = self.layout.node(key).min_bits + self.layout.node(value).min_bits;
                 if entry_bits == 0 {
@@ -435,6 +445,7 @@ impl<'a> Builder<'a> {
                 Ok(self.tail(Tail::Map { path, count, key, value }))
             }
             &Type::Rotation { degrees } => self.rotation(degrees, None, path),
+            &Type::Unit { degrees } => self.unit(degrees, path),
             &Type::CFrame { min, max, step, degrees } => {
                 let position = self.axes((min, max, step), path)?;
                 self.rotation(degrees, Some(position), path)
@@ -459,21 +470,23 @@ impl<'a> Builder<'a> {
                 | Type::Real { .. }
                 | Type::RealVector
                 | Type::Rotation { .. }
+                | Type::Unit { .. }
                 | Type::CFrame { .. }
                 | Type::Struct(_)
                 | Type::Optional(_)
                 | Type::Array { .. }
                 | Type::Map { .. }
                 | Type::Text(_)
+                | Type::Ascii(_)
                 | Type::Buffer(_)
                 | Type::Instance { .. }
                 | Type::Handle => {
                     let present = self.leaf(LeafKind::Presence, 1, path)?;
                     let node = self.node(0, path, |builder, base| builder.add(inner, base))?;
-                    Ok(self.tail(Tail::Optional { path, present, node }))
+                    Ok(self.tail(Tail::Optional { path, present, node, delta: false }))
                 }
             },
-            &Type::Array { element, bounds } => {
+            &Type::Array { element, bounds, form } => {
                 let count = self.count(bounds, ARRAY_K, path)?;
                 self.trail.push("[]");
                 let base = self.path(None, None);
@@ -485,32 +498,81 @@ impl<'a> Builder<'a> {
                 }
                 let element_bits = element_node.min_bits;
                 let chunk = match (self.layout.leaves(node), self.layout.tails(node).is_empty()) {
+                    _ if form.sorted || form.columns || form.view => None,
                     ([leaf], true) if leaf.is_placed() => Chunk::new(leaf.check_max.unwrap_or_else(|| mask(leaf.bits))),
                     _ => None,
                 };
                 self.trail.pop();
+                // A view finds an item by its position alone: each takes the same bits.
+                if form.view && !self.layout.tails(node).is_empty() {
+                    return Err(self.fail(LayoutError::ViewElement));
+                }
                 if let Count::Fixed(fixed) = count {
                     let bits = match chunk {
+                        // The first item whole, the gaps' order, then a bit at least per gap.
+                        _ if form.sorted && fixed > 0 => element_bits + SORTED_K_BITS + (fixed - 1),
+                        _ if form.sorted => 0,
                         Some(chunk) => chunk.bits_for_count(u64::from(fixed)) as u32,
                         None => fixed * element_bits,
                     };
                     self.current().min_bits += bits;
                 }
-                let padded = self.aligned
+                let floats = self
+                    .layout
+                    .leaves(node)
+                    .iter()
+                    .any(|leaf| matches!(leaf.kind, LeafKind::Value(Codec::F32 | Codec::F64 { .. })));
+                let long = count.max().is_none_or(|max| u64::from(max) * u64::from(element_bits) >= MIN_PADDED_BITS);
+                let padded = self.may_pad
+                    && !form.sorted
+                    && !form.view
+                    && (long || floats)
                     && chunk.is_none()
                     && self.layout.tails(node).is_empty()
                     && element_bits > 0
                     && (element_bits.is_multiple_of(8) || self.layout.packs_bools(count, node));
-                Ok(self.tail(Tail::Array { path, count, element: node, chunk, padded }))
+                Ok(self.tail(Tail::Array { path, count, element: node, chunk, padded, form }))
             }
             Type::Instance { class } => {
                 Ok(self.tail(Tail::Instance { path, kind: InstanceKind::Instance { class: class.as_deref() } }))
             }
             Type::Handle => Ok(self.tail(Tail::Instance { path, kind: InstanceKind::Handle })),
             &Type::Text(bounds) => self.bytes(bounds, BytesKind::Text, path),
+            &Type::Ascii(bounds) => self.bytes(bounds, BytesKind::Ascii, path),
             &Type::Buffer(bounds) => self.bytes(bounds, BytesKind::Buffer, path),
         }
     }
+}
+
+/// The runs of placed leaves that stay together on the wire, as slots: a double's two
+/// words, a vector's three axes, a rotation's or unit vector's parts and a group's words. Each other placed
+/// leaf is a run of its own.
+fn atoms(layout: &Layout, leaves: &[Leaf]) -> Vec<Range<usize>> {
+    let parent = |leaf: &Leaf| layout.path(leaf.path).parent;
+    let field = |leaf: &Leaf| layout.path(leaf.path).field;
+    let joined = |before: &Leaf, leaf: &Leaf| match (before.kind, leaf.kind) {
+        (LeafKind::Value(Codec::F64 { high: false }), LeafKind::Value(Codec::F64 { high: true })) => true,
+        (LeafKind::Rotation { part: before, .. }, LeafKind::Rotation { part, .. }) => part == before + 1,
+        (LeafKind::Unit { part: 0, .. }, LeafKind::Unit { part: 1, .. }) => true,
+        (LeafKind::Group { group: before, .. }, LeafKind::Group { group, part: 1 }) => group == before,
+        _ => {
+            let axes = [field(before), field(leaf)];
+            parent(before) == parent(leaf)
+                && parent(leaf).is_some()
+                && matches!(axes, [Some("X"), Some("Y")] | [Some("Y"), Some("Z")])
+        }
+    };
+    let mut out: Vec<Range<usize>> = Vec::new();
+    for (slot, leaf) in leaves.iter().enumerate() {
+        if !leaf.is_placed() {
+            continue;
+        }
+        match out.last_mut() {
+            Some(run) if run.end == slot && joined(&leaves[slot - 1], leaf) => run.end += 1,
+            _ => out.push(slot..slot + 1),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -522,10 +584,11 @@ mod tests {
     fn heads_pack_after_the_event_id() {
         let schema = parse("event A from Server { X: u18, F: bool, Y: u14 } event B from Server {}").expect("valid");
         let layout = layout(&schema).expect("lays out");
-        assert_eq!(layout.channels[0].ids, IdCodes { bits: 2, short: 1 });
+        assert_eq!([0, 1, 2].map(|symbol| layout.channels[0].ids.code(symbol).1), [1, 2, 2]);
         let node = layout.channels[0].events[0].node;
         let positions: Vec<(u32, u32)> = layout.leaves(node).iter().map(|leaf| (leaf.position, leaf.bits)).collect();
-        assert_eq!(positions, [(2, 18), (20, 1), (21, 14)]);
+        // The flag and X fill as much of the first word as fits, the flag first; Y crosses.
+        assert_eq!(positions, [(3, 18), (2, 1), (21, 14)]);
         assert_eq!(layout.node(node).bits, 35);
     }
 
@@ -572,8 +635,67 @@ mod tests {
             counts,
             [Count::Fixed(3), Count::Head { leaf: LeafSlot(0), min: 2, max: 9 }, Count::Coded { k: ARRAY_K }]
         );
-        assert!(layout.channels[0].events[0].aligned);
-        assert_eq!(layout.node(node).min_bits, 3 + 24 + 3);
+        let padded: Vec<bool> =
+            layout.tails(node).iter().map(|tail| matches!(tail, Tail::Array { padded: true, .. })).collect();
+        assert_eq!(padded, [false, false, true]);
+        assert_eq!(layout.node(node).min_bits, 1 + 3 + 24 + 3);
+    }
+
+    #[test]
+    fn doubles_vectors_rotations_and_group_words_are_atoms() {
+        let text = "event A from Server { F: bool, D: f64, V: vector, R: rotation(1), G: int(0..99999), H: int(0..99999), I: int(0..99999), Q: vector(0..255, 1) }";
+        let schema = parse(text).expect("valid");
+        let layout = layout(&schema).expect("lays out");
+        let leaves = layout.leaves(layout.channels[0].events[0].node);
+        let runs: Vec<usize> = atoms(&layout, leaves).iter().map(|run| run.len()).collect();
+        // The flag; the double; the vector; the rotation; the quantized vector; the group's words.
+        assert_eq!(runs, [1, 2, 3, 4, 3, 2], "{leaves:?}");
+    }
+
+    #[test]
+    fn ordering_keeps_doubles_vectors_rotations_and_groups_together() {
+        let text = "event A from Server { F: bool, D: f64, T: u3, V: vector, R: rotation(1), G: int(0..99999), H: int(0..99999), I: int(0..99999), K: u5 }";
+        let schema = parse(text).expect("valid");
+        let layout = layout(&schema).expect("lays out");
+        let leaves = layout.leaves(layout.channels[0].events[0].node);
+        let follows = |kind: fn(&LeafKind) -> bool, count: usize| {
+            let start = leaves.iter().position(|leaf| kind(&leaf.kind)).expect("the leaf is laid out");
+            for slot in start + 1..start + count {
+                assert_eq!(leaves[slot].position, leaves[slot - 1].position + leaves[slot - 1].bits, "{leaves:?}");
+            }
+        };
+        follows(|kind| matches!(kind, LeafKind::Value(Codec::F64 { high: false })), 2);
+        follows(|kind| matches!(kind, LeafKind::Value(Codec::F32)), 3);
+        follows(|kind| matches!(kind, LeafKind::Rotation { part: 0, .. }), 4);
+        follows(|kind| matches!(kind, LeafKind::Group { part: 0, .. }), 2);
+        assert!(leaves.iter().any(|leaf| matches!(leaf.kind, LeafKind::Group { part: 1, .. })));
+        // The leaves were moved: the double no longer follows the flag.
+        let double = leaves.iter().find(|leaf| matches!(leaf.kind, LeafKind::Value(Codec::F64 { high: false })));
+        assert_ne!(double.map(|leaf| leaf.position), Some(leaves[0].position + 1));
+    }
+
+    #[test]
+    fn lists_are_padded_from_512_bits() {
+        let text = "event A from Server { A: u8[..63], B: u8[..64], C: bool[..511], D: bool[512], E: u8[100][..2] }
+            event B from Server { M: map(u8, u8[], ..4), F: f32[..2], G: f64[1] }";
+        let schema = parse(text).expect("valid");
+        let layout = layout(&schema).expect("lays out");
+        let padded = |node: NodeId| -> Vec<bool> {
+            let lists = layout.tails(node).iter().filter(|tail| matches!(tail, Tail::Array { .. }));
+            lists
+                .map(|tail| layout.tail_holds(tail, &|tail| matches!(tail, Tail::Array { padded: true, .. })))
+                .collect()
+        };
+        let [first, second] = &layout.channels[0].events[..] else { panic!("two events") };
+        // `E` is a short list of padded lists.
+        assert_eq!(padded(first.node), [false, true, false, true, true]);
+        let Tail::Array { padded: outer, .. } = layout.tails(first.node)[4] else { panic!("a list") };
+        assert!(!outer);
+        // Nothing inside a map is padded; short lists of floats are.
+        let [map, floats @ ..] = layout.tails(second.node) else { panic!("a map and lists") };
+        assert!(!layout.tail_holds(map, &|tail| matches!(tail, Tail::Array { padded: true, .. })));
+        assert_eq!(floats.len(), 2);
+        assert!(floats.iter().all(|tail| matches!(tail, Tail::Array { padded: true, .. })));
     }
 
     #[test]
@@ -602,6 +724,11 @@ mod tests {
         match layout(&schema) {
             Err(Error::Layout { path, problem: LayoutError::LeafTooWide(_) }) => assert_eq!(path, "A.S"),
             other => panic!("expected a layout error, got {other:?}"),
+        }
+        let schema = parse("struct P { X: u8, N: string } event A from Server { V: P[] @view }").expect("valid");
+        match layout(&schema) {
+            Err(Error::Layout { path, problem: LayoutError::ViewElement }) => assert_eq!(path, "A.V"),
+            other => panic!("expected a view's items to need a fixed size, got {other:?}"),
         }
     }
 }

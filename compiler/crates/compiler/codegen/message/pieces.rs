@@ -184,13 +184,17 @@ impl<'a> Writer<'_, '_, 'a> {
         match kind {
             LeafKind::Value(Codec::Bool | Codec::Enum { optional: true, .. }) => false,
             LeafKind::Value(Codec::Enum { id, .. }) => !is_chained(self.emitter.schema, id),
-            LeafKind::Value(_) | LeafKind::Count { .. } | LeafKind::Group { .. } | LeafKind::Rotation { .. } => true,
-            LeafKind::Presence | LeafKind::Tag { .. } => false,
+            LeafKind::Value(_)
+            | LeafKind::Count { .. }
+            | LeafKind::Group { .. }
+            | LeafKind::Rotation { .. }
+            | LeafKind::Unit { .. } => true,
+            LeafKind::Presence | LeafKind::Changed | LeafKind::Tag { .. } => false,
         }
     }
 
     /// For each leaf, the first leaf of the atom it is stored with: a cframe's position and
-    /// rotation, or a double's two words, come from one call.
+    /// rotation, a unit vector's two parts, or a double's two words, come from one call.
     fn atoms(&self, node: NodeId) -> Vec<usize> {
         let layout = self.emitter.layout;
         let leaves = layout.leaves(node);
@@ -203,10 +207,12 @@ impl<'a> Writer<'_, '_, 'a> {
         for (slot, leaf) in leaves.iter().enumerate() {
             match leaf.kind {
                 LeafKind::Rotation { part, .. } if part > 0 => atoms[slot] = slot - part as usize,
-                LeafKind::Value(Codec::F64 { high: true }) => atoms[slot] = slot - 1,
+                LeafKind::Value(Codec::F64 { high: true }) | LeafKind::Unit { part: 1, .. } => atoms[slot] = slot - 1,
                 LeafKind::Rotation { .. }
+                | LeafKind::Unit { .. }
                 | LeafKind::Value(_)
                 | LeafKind::Presence
+                | LeafKind::Changed
                 | LeafKind::Count { .. }
                 | LeafKind::Tag { .. }
                 | LeafKind::Group { .. } => {}
