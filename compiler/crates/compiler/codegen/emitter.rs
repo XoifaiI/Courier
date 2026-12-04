@@ -10,7 +10,7 @@ use std::cell::{Cell, RefCell};
 
 use super::pieces::{Piece, Pieces};
 use crate::layout::{Layout, PathId};
-use crate::luau::{Ast, Block, Expr, ExprId, Name, Stmt, local};
+use crate::luau::{Ast, Block, Branch, Expr, ExprId, Name, Stmt, local};
 use crate::schema::Schema;
 
 /// Where a node's value comes from in the function being generated.
@@ -27,6 +27,8 @@ pub enum Binding<'a> {
     Column { column: Name<'a>, position: Name<'a> },
 }
 
+/// A field read the function emitted: the value it reads, its expression, and the scope it is
+/// in. `hoisted` once a local stands in for it.
 #[derive(Debug, Clone, Copy)]
 struct FieldRead {
     path: PathId,
@@ -35,6 +37,7 @@ struct FieldRead {
     hoisted: bool,
 }
 
+/// A block that reads the node whose value is `base`, inside its `parent`.
 #[derive(Debug, Clone, Copy)]
 struct Scope {
     parent: Option<u32>,
@@ -68,23 +71,20 @@ fn fill_slots<'a>(block: &mut Block<'a>, hoisted_locals: &mut [Block<'a>]) {
             continue;
         }
         match &mut block[index] {
-            Stmt::If(branches, otherwise) => {
-                for (_, body) in branches.iter_mut() {
+            Stmt::If { branches, otherwise } => {
+                for Branch { body, .. } in branches.iter_mut() {
                     fill_slots(body, hoisted_locals);
                 }
                 if let Some(body) = otherwise {
                     fill_slots(body, hoisted_locals);
                 }
             }
-            Stmt::While(_, body)
-            | Stmt::For { variable: _, from: _, to: _, body }
-            | Stmt::ForIn(_, _, body)
-            | Stmt::Do(body) => {
+            Stmt::While { body, .. } | Stmt::For { body, .. } | Stmt::ForIn { body, .. } | Stmt::Do(body) => {
                 fill_slots(body, hoisted_locals);
             }
             Stmt::Function { body, .. } => fill_slots(body, hoisted_locals),
             Stmt::Local { .. }
-            | Stmt::Locals(..)
+            | Stmt::Locals { .. }
             | Stmt::Declare(..)
             | Stmt::Assign(..)
             | Stmt::Compound(..)
@@ -140,6 +140,7 @@ impl<'e, 'a> Emitter<'e, 'a> {
         self.pieces.get()
     }
 
+    /// Forgets the state of the function before, for the next one.
     pub fn begin_function(&self) {
         self.temporaries.set(0);
         self.bindings.borrow_mut().clear();

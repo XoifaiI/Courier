@@ -6,7 +6,7 @@
 
 use std::ops::Range;
 
-use super::values::{cframe_axes, is_stored_early};
+use super::values::{CFrameAxis, cframe_axes, is_stored_early};
 use super::write::Writer;
 use crate::layout::{Codec, Layout, LeafKind, NodeId};
 use crate::luau::limits::MAX_LOCALS;
@@ -34,6 +34,21 @@ pub(super) struct Segments {
     pub(super) owners: Vec<usize>,
     /// The leaves stored in one segment and used by another, so declared before every segment.
     pub(super) predeclared: Vec<bool>,
+}
+
+/// A local that one call's result is stored in: a leaf's own, when `slot` names the leaf, or
+/// one of the call's other results.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Target<'a> {
+    pub(super) name: Name<'a>,
+    pub(super) slot: Option<usize>,
+}
+
+impl<'a> Target<'a> {
+    /// The local of the leaf at `slot`.
+    pub(super) fn leaf(locals: &[Name<'a>], slot: usize) -> Target<'a> {
+        Target { name: locals[slot], slot: Some(slot) }
+    }
 }
 
 /// The word holding the last bit of a leaf of `bits` bits at `position`.
@@ -142,7 +157,7 @@ impl<'a> Writer<'_, '_, 'a> {
         let leaves = layout.leaves(node);
         let mut atoms: Vec<usize> = (0..leaves.len()).collect();
         for (slot, axis) in cframe_axes(layout, node).into_iter().enumerate() {
-            if let Some((rotation, _)) = axis {
+            if let Some(CFrameAxis { rotation, .. }) = axis {
                 atoms[slot] = rotation;
             }
         }
@@ -224,7 +239,7 @@ impl<'a> Writer<'_, '_, 'a> {
     /// local; a predeclared one gets a temporary that is then assigned to it.
     pub(super) fn unpack(
         &self,
-        targets: &[(Name<'a>, Option<usize>)],
+        targets: &[Target<'a>],
         value: ExprId,
         locals: &[Name<'a>],
         predeclared: &[bool],
@@ -232,7 +247,7 @@ impl<'a> Writer<'_, '_, 'a> {
         let ast = self.emitter.ast;
         let mut names = Vec::with_capacity(targets.len());
         let mut stores = Vec::new();
-        for &(name, slot) in targets {
+        for &Target { name, slot } in targets {
             match slot {
                 Some(slot) if predeclared.get(slot).copied().unwrap_or(false) => {
                     let temporary = self.emitter.temp('T');
@@ -242,7 +257,7 @@ impl<'a> Writer<'_, '_, 'a> {
                 Some(_) | None => names.push(name),
             }
         }
-        let mut out = vec![Stmt::Locals(names, Some("number".into()), value)];
+        let mut out = vec![Stmt::Locals { names, ty: Some("number".into()), value }];
         out.extend(stores);
         out
     }

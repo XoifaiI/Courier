@@ -45,7 +45,9 @@ impl<'a> Writer<'_, '_, 'a> {
         Stmt::Call(copy)
     }
 
-    /// `count_local` holds the length when it is sent.
+    /// Writes the string, ASCII or buffer at `path`, `total` long, to the back of the stream,
+    /// with its length at the front if the length is coded. `count_local` holds the length
+    /// when it is sent.
     pub(super) fn write_bytes(
         &self,
         path: PathId,

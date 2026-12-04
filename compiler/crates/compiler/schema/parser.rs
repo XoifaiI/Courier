@@ -4,8 +4,7 @@
 //! A unit is every schema of one folder, read as one text in the order given, so a type may be
 //! used in any file and before it is declared. For that, the tokens are first scanned for every
 //! enum, struct and union to give each its id, and only then parsed. The checks that need the
-//! whole unit, a type that holds itself and an unreliable event that carries Instances, run
-//! after parsing.
+//! whole unit run after parsing (`checks`).
 //!
 //! ```text
 //! Schema   := { Enum | Struct | Union | Event | Function }
@@ -37,18 +36,26 @@ use std::collections::HashMap;
 
 use super::attribute::{AttributeName, AttributePlace};
 use super::built_in_type::{BuiltInType, SizedInt};
+use super::checks::UnitChecks;
 use super::keyword::{DeclarationKind, Keyword};
-use super::lexer::{Token, tokenize_file};
+use super::lexer::{SpannedToken, Token, tokenize_file};
 use super::names::{is_luau_keyword, is_reserved_declaration};
 use super::types::{
     Bounds, CALL_ID, COLD_WEIGHT, DEFAULT_WEIGHT, Declaration, Enum, EnumId, Event, Field, Function, HOT_WEIGHT,
-    ListForm, MAX_SIZE, MAX_SORTED_SPAN, Role, Schema, Side, Struct, StructId, Type, TypeId, UNION_TAG, Union, UnionId,
-    Variant, reply_event_name, result_union_name,
+    ListForm, MAX_SIZE, MAX_SORTED_SPAN, MAX_WEIGHT, Role, Schema, Side, Struct, StructId, Type, TypeId, UNION_TAG,
+    Union, UnionId, Variant, reply_event_name, result_union_name,
 };
 use crate::error::{Error, SchemaError, Span};
 
 /// The result of one parsing step. The error carries where it was found.
 type Parsed<T> = Result<T, (Span, SchemaError)>;
+
+/// `min..max, step`: the range a float, vector or cframe holds and the step it is sent in.
+struct QuantizedRange {
+    min: f64,
+    max: f64,
+    step: f64,
+}
 
 /// An attribute as written: its name, where, and the numbers in its brackets.
 struct Attribute {
@@ -70,7 +77,7 @@ enum FieldsOf {
 /// The state of parsing one unit: the tokens, the place reached, and what has been declared.
 struct Parser<'s> {
     /// Every token of the unit, ending with one `End`.
-    tokens: Vec<(Token<'s>, Span)>,
+    tokens: Vec<SpannedToken<'s>>,
     /// The index in `tokens` of the next token to read.
     position: usize,
     /// What has been parsed so far.
@@ -82,17 +89,8 @@ struct Parser<'s> {
     declared_names: HashMap<Cow<'s, str>, Span>,
     /// The unit's file names, indexed by `Span::file`.
     file_names: Vec<String>,
-    /// Where each struct and union was declared, for the checks after parsing.
-    declaration_spans: HashMap<Declaration, Span>,
-    /// Each unreliable event's index in `schema.events` and where it was declared, for the
-    /// checks after parsing.
-    unreliable_events: Vec<(usize, Span)>,
-    /// The struct of each `@soa` list and where the attribute was written, checked after
-    /// parsing for fields that may be nil, since it may be declared later.
-    column_structs: Vec<(StructId, Span)>,
-    /// Each delta event's index in `schema.events` and where `@delta` was written, checked
-    /// after parsing to have a field it can leave out.
-    delta_events: Vec<(usize, Span)>,
+    /// What the checks after parsing need, recorded as the unit is read.
+    checks: UnitChecks,
 }
 
 /// What an event's or function's attributes say.
@@ -102,34 +100,47 @@ struct EventAttributes {
     delta: Option<Span>,
 }
 
-/// Parses one schema on its own. Its spans name file 0.
-pub fn parse(source: &str) -> Result<Schema<'_>, Error> {
-    parse_unit(&[("", source)])
+/// One file of a unit: its name, which messages use, and its text.
+#[derive(Debug, Clone, Copy)]
+pub struct SourceFile<'s> {
+    pub name: &'s str,
+    pub text: &'s str,
 }
 
-/// Parses a unit, given as `(file name, source)` pairs, as one text in the order given. Spans
-/// name a file by its index in `files`.
+impl<'s> SourceFile<'s> {
+    pub const fn new(name: &'s str, text: &'s str) -> SourceFile<'s> {
+        SourceFile { name, text }
+    }
+}
+
+/// Parses one schema on its own. Its spans name file 0.
+pub fn parse(source: &str) -> Result<Schema<'_>, Error> {
+    parse_unit(&[SourceFile::new("", source)])
+}
+
+/// Parses a unit, its files read as one text in the order given. Spans name a file by its index
+/// in `files`.
 ///
 /// # Errors
 ///
 /// The first mistake found, as `Error::Schema`.
-pub fn parse_unit<'s>(files: &[(&str, &'s str)]) -> Result<Schema<'s>, Error> {
+pub fn parse_unit<'s>(files: &[SourceFile<'s>]) -> Result<Schema<'s>, Error> {
     let schema_error = |(span, error)| Error::Schema(span, error);
     let tokens = tokenize_unit(files).map_err(schema_error)?;
-    let file_names = files.iter().map(|(name, _)| name.to_string()).collect();
+    let file_names = files.iter().map(|file| file.name.to_string()).collect();
     let mut parser = Parser::new(tokens, file_names);
     parser.parse_schema().map_err(schema_error)?;
-    parser.check().map_err(schema_error)?;
+    parser.checks.run(&parser.schema).map_err(schema_error)?;
     let mut schema = parser.schema;
     schema.desugar();
     Ok(schema)
 }
 
 /// The tokens of every file in order, with one `End` at the very end.
-fn tokenize_unit<'s>(files: &[(&str, &'s str)]) -> Parsed<Vec<(Token<'s>, Span)>> {
+fn tokenize_unit<'s>(files: &[SourceFile<'s>]) -> Parsed<Vec<SpannedToken<'s>>> {
     let mut tokens = Vec::new();
-    for (index, (_, source)) in files.iter().enumerate() {
-        let mut file_tokens = tokenize_file(source, index as u32)?;
+    for (index, file) in files.iter().enumerate() {
+        let mut file_tokens = tokenize_file(file.text, index as u32)?;
         let is_last = index + 1 == files.len();
         if !is_last {
             file_tokens.pop();
@@ -138,7 +149,7 @@ fn tokenize_unit<'s>(files: &[(&str, &'s str)]) -> Parsed<Vec<(Token<'s>, Span)>
     }
     // Only when there are no files at all.
     if tokens.is_empty() {
-        tokens.push((Token::End, Span { file: 0, line: 1, column: 1 }));
+        tokens.push(SpannedToken { token: Token::End, span: Span { file: 0, line: 1, column: 1 } });
     }
     Ok(tokens)
 }
@@ -146,23 +157,23 @@ fn tokenize_unit<'s>(files: &[(&str, &'s str)]) -> Parsed<Vec<(Token<'s>, Span)>
 /// Finds each enum, struct and union declared in `tokens`, and the id it will get, without
 /// parsing. The ids count up per kind in the order of the declarations, as the parser gives
 /// them. Where two share a name the first wins here, and the parser refuses the second.
-fn declared_type_names<'s>(tokens: &[(Token<'s>, Span)]) -> HashMap<&'s str, Declaration> {
+fn declared_type_names<'s>(tokens: &[SpannedToken<'s>]) -> HashMap<&'s str, Declaration> {
     let mut names = HashMap::new();
     let mut depth = 0usize;
     let (mut enums, mut structs, mut unions) = (0, 0, 0);
-    for (index, (token, _)) in tokens.iter().enumerate() {
-        match *token {
+    for (index, spanned) in tokens.iter().enumerate() {
+        match spanned.token {
             Token::Symbol("{") => depth += 1,
             Token::Symbol("}") => depth = depth.saturating_sub(1),
             Token::Keyword(Keyword::Declaration(kind)) if depth == 0 => {
                 // In `event union from Server {}`, "union" is the name being declared.
                 let is_declared_name = index
                     .checked_sub(1)
-                    .is_some_and(|before| matches!(tokens[before].0, Token::Keyword(Keyword::Declaration(_))));
+                    .is_some_and(|before| matches!(tokens[before].token, Token::Keyword(Keyword::Declaration(_))));
                 if is_declared_name {
                     continue;
                 }
-                let Some(name) = tokens.get(index + 1).and_then(|(next, _)| next.word()) else { continue };
+                let Some(name) = tokens.get(index + 1).and_then(|next| next.token.word()) else { continue };
                 let declaration = match kind {
                     DeclarationKind::Enum => Declaration::Enum(EnumId(next_id(&mut enums))),
                     DeclarationKind::Struct => Declaration::Struct(StructId(next_id(&mut structs))),
@@ -171,7 +182,7 @@ fn declared_type_names<'s>(tokens: &[(Token<'s>, Span)]) -> HashMap<&'s str, Dec
                 };
                 names.entry(name).or_insert(declaration);
             }
-            Token::Name(_) | Token::Keyword(_) | Token::Number(_) | Token::Text(_) | Token::Symbol(_) | Token::End => {}
+            Token::Name(_) | Token::Keyword(_) | Token::Number(_) | Token::Symbol(_) | Token::End => {}
         }
     }
     names
@@ -184,8 +195,8 @@ fn next_id(count: &mut u32) -> u32 {
 }
 
 /// An error saying `wanted` was expected where `found` is.
-fn expected<T>((found, span): (Token<'_>, Span), wanted: impl Into<String>) -> Parsed<T> {
-    Err((span, SchemaError::Expected { expected: wanted.into(), found: found.describe() }))
+fn expected<T>(found: SpannedToken, wanted: impl Into<String>) -> Parsed<T> {
+    Err((found.span, SchemaError::Expected { expected: wanted.into(), found: found.token.describe() }))
 }
 
 /// The keywords quoted and joined as a choice, for an error: `"a", "b" or "c"`.
@@ -234,7 +245,7 @@ fn is_key_type(ty: &Type) -> bool {
 }
 
 impl<'s> Parser<'s> {
-    fn new(tokens: Vec<(Token<'s>, Span)>, file_names: Vec<String>) -> Self {
+    fn new(tokens: Vec<SpannedToken<'s>>, file_names: Vec<String>) -> Self {
         Parser {
             type_names: declared_type_names(&tokens),
             tokens,
@@ -242,20 +253,17 @@ impl<'s> Parser<'s> {
             schema: Schema::default(),
             declared_names: HashMap::new(),
             file_names,
-            declaration_spans: HashMap::new(),
-            unreliable_events: Vec::new(),
-            column_structs: Vec::new(),
-            delta_events: Vec::new(),
+            checks: UnitChecks::default(),
         }
     }
 
     /// The next token, without reading it.
-    fn peek(&self) -> (Token<'s>, Span) {
+    fn peek(&self) -> SpannedToken<'s> {
         self.tokens[self.position]
     }
 
     /// Reads the next token. It stays on the final `End`, so reading on keeps returning `End`.
-    fn next(&mut self) -> (Token<'s>, Span) {
+    fn next(&mut self) -> SpannedToken<'s> {
         let token = self.peek();
         if self.position + 1 < self.tokens.len() {
             self.position += 1;
@@ -264,7 +272,7 @@ impl<'s> Parser<'s> {
     }
 
     fn at(&self, symbol: &str) -> bool {
-        matches!(self.peek().0, Token::Symbol(found) if found == symbol)
+        matches!(self.peek().token, Token::Symbol(found) if found == symbol)
     }
 
     /// Reads `symbol` if it comes next, and says whether it did.
@@ -278,25 +286,25 @@ impl<'s> Parser<'s> {
 
     fn expect_symbol(&mut self, symbol: &'static str) -> Parsed<Span> {
         match self.next() {
-            (Token::Symbol(found), span) if found == symbol => Ok(span),
-            token => expected(token, format!("\"{symbol}\"")),
+            SpannedToken { token: Token::Symbol(found), span } if found == symbol => Ok(span),
+            other => expected(other, format!("\"{symbol}\"")),
         }
     }
 
     /// Reads a name, or a keyword as a name; `what` names it in the error if something else comes
     /// next.
     fn expect_name(&mut self, what: &'static str) -> Parsed<(&'s str, Span)> {
-        let (token, span) = self.next();
-        match token.word() {
-            Some(name) => Ok((name, span)),
-            None => expected((token, span), what),
+        let next = self.next();
+        match next.token.word() {
+            Some(name) => Ok((name, next.span)),
+            None => expected(next, what),
         }
     }
 
     fn expect_number(&mut self) -> Parsed<f64> {
         match self.next() {
-            (Token::Number(number), _) => Ok(number),
-            token => expected(token, "a number"),
+            SpannedToken { token: Token::Number(number), .. } => Ok(number),
+            other => expected(other, "a number"),
         }
     }
 
@@ -334,9 +342,9 @@ impl<'s> Parser<'s> {
     fn parse_schema(&mut self) -> Parsed<()> {
         loop {
             let kind = match self.next() {
-                (Token::End, _) => return Ok(()),
-                (Token::Keyword(Keyword::Declaration(kind)), _) => kind,
-                token => return expected(token, one_of(&DeclarationKind::ALL.map(DeclarationKind::keyword))),
+                SpannedToken { token: Token::End, .. } => return Ok(()),
+                SpannedToken { token: Token::Keyword(Keyword::Declaration(kind)), .. } => kind,
+                other => return expected(other, one_of(&DeclarationKind::ALL.map(DeclarationKind::keyword))),
             };
             match kind {
                 DeclarationKind::Enum => self.enum_declaration()?,
@@ -379,7 +387,7 @@ impl<'s> Parser<'s> {
         }
         self.schema.structs.push(Struct { name: Cow::Borrowed(name), fields });
         self.schema.declarations.push(Declaration::Struct(id));
-        self.declaration_spans.insert(Declaration::Struct(id), span);
+        self.checks.declared(Declaration::Struct(id), span);
         Ok(())
     }
 
@@ -405,22 +413,24 @@ impl<'s> Parser<'s> {
         }
         self.schema.unions.push(Union { name: Cow::Borrowed(name), variants });
         self.schema.declarations.push(Declaration::Union(id));
-        self.declaration_spans.insert(Declaration::Union(id), span);
+        self.checks.declared(Declaration::Union(id), span);
         Ok(())
     }
 
     fn event_declaration(&mut self) -> Parsed<()> {
         let (name, span) = self.expect_name("an event name")?;
         self.declare(Cow::Borrowed(name), span)?;
+        let index = self.schema.events.len();
         let from = self.sending_side()?;
-        let reliable = self.peek().0 != Token::Keyword(Keyword::Unreliable);
+        let reliable = self.peek().token != Token::Keyword(Keyword::Unreliable);
         if !reliable {
             self.next();
-            // Checked after parsing, since a field may name a type declared further on.
-            self.unreliable_events.push((self.schema.events.len(), span));
+            self.checks.unreliable_event(index, span);
         }
         let EventAttributes { weight, delta } = self.event_attributes()?;
-        if let Some(delta) = delta.filter(|_| !reliable) {
+        if let Some(delta) = delta
+            && !reliable
+        {
             return Err((delta, SchemaError::DeltaUnreliable));
         }
         let fields = self.fields(FieldsOf::Event)?;
@@ -434,8 +444,7 @@ impl<'s> Parser<'s> {
             delta: delta.is_some(),
         });
         if let Some(span) = delta {
-            // Checked after parsing, since a field may name a type declared further on.
-            self.delta_events.push((self.schema.events.len() - 1, span));
+            self.checks.delta_event(index, span);
         }
         Ok(())
     }
@@ -477,7 +486,7 @@ impl<'s> Parser<'s> {
                 AttributeName::Cold => COLD_WEIGHT,
                 AttributeName::Weight => {
                     let weight = attribute.arguments[0];
-                    if !(weight > 0.0 && weight <= 1_000_000.0) {
+                    if !(weight > 0.0 && weight <= MAX_WEIGHT) {
                         return Err((attribute.span, SchemaError::Weight(weight)));
                     }
                     weight
@@ -498,12 +507,12 @@ impl<'s> Parser<'s> {
     /// `"from" Side`.
     fn sending_side(&mut self) -> Parsed<Side> {
         match self.next() {
-            (Token::Keyword(Keyword::From), _) => {}
-            token => return expected(token, format!("\"{}\"", Keyword::From)),
+            SpannedToken { token: Token::Keyword(Keyword::From), .. } => {}
+            other => return expected(other, format!("\"{}\"", Keyword::From)),
         }
         match self.next() {
-            (Token::Keyword(Keyword::Side(side)), _) => Ok(side),
-            token => expected(token, one_of(&Side::BOTH.map(Keyword::Side))),
+            SpannedToken { token: Token::Keyword(Keyword::Side(side)), .. } => Ok(side),
+            other => expected(other, one_of(&Side::BOTH.map(Keyword::Side))),
         }
     }
 
@@ -539,7 +548,7 @@ impl<'s> Parser<'s> {
     fn attributes(&mut self, place: AttributePlace) -> Parsed<Vec<Attribute>> {
         let mut attributes: Vec<Attribute> = Vec::new();
         while self.at("@") {
-            let (_, span) = self.next();
+            let span = self.next().span;
             let (text, _) = self.expect_name("an attribute name")?;
             let name = match AttributeName::from_text(text) {
                 Some(name) if name.place() == place => name,
@@ -601,7 +610,7 @@ impl<'s> Parser<'s> {
                     let Type::Struct(id) = *self.schema.ty(element) else {
                         return Err((attribute.span, SchemaError::ColumnElements));
                     };
-                    self.column_structs.push((id, attribute.span));
+                    self.checks.column_struct(id, attribute.span);
                     form.columns = true;
                 }
                 AttributeName::View => form.view = true,
@@ -620,7 +629,7 @@ impl<'s> Parser<'s> {
         let base = self.base_type()?;
         let mut ty = self.schema.intern(base);
         loop {
-            let (_, span) = self.peek();
+            let span = self.peek().span;
             let is_optional = matches!(self.schema.ty(ty), Type::Optional(_));
             if self.eat("?") {
                 if is_optional {
@@ -651,11 +660,12 @@ impl<'s> Parser<'s> {
             BuiltInType::Handle => Type::Handle,
             BuiltInType::Int => self.int_type(span)?,
             BuiltInType::Float => {
-                let (min, max, step) = self.parenthesized_quantized_range(BuiltInType::Float, span)?;
+                let QuantizedRange { min, max, step } = self.parenthesized_quantized_range(BuiltInType::Float, span)?;
                 Type::Float { min, max, step }
             }
             BuiltInType::Vector if self.at("(") => {
-                let (min, max, step) = self.parenthesized_quantized_range(BuiltInType::Vector, span)?;
+                let QuantizedRange { min, max, step } =
+                    self.parenthesized_quantized_range(BuiltInType::Vector, span)?;
                 Type::Vector { min, max, step }
             }
             BuiltInType::Vector => Type::RealVector,
@@ -685,8 +695,8 @@ impl<'s> Parser<'s> {
         Ok(Type::Int { min: min as i64, max: max as i64, wraps: false })
     }
 
-    /// `min..max, step`, as `(min, max, step)`. `kind` names the type in the error.
-    fn quantized_range(&mut self, kind: BuiltInType, span: Span) -> Parsed<(f64, f64, f64)> {
+    /// `min..max, step`. `kind` names the type in the error.
+    fn quantized_range(&mut self, kind: BuiltInType, span: Span) -> Parsed<QuantizedRange> {
         let min = self.expect_number()?;
         self.expect_symbol("..")?;
         let max = self.expect_number()?;
@@ -695,11 +705,11 @@ impl<'s> Parser<'s> {
         if min >= max || step <= 0.0 {
             return Err((span, SchemaError::QuantizedRange { kind: kind.text(), min, max, step }));
         }
-        Ok((min, max, step))
+        Ok(QuantizedRange { min, max, step })
     }
 
     /// `(min..max, step)`, after `float` or `vector`.
-    fn parenthesized_quantized_range(&mut self, kind: BuiltInType, span: Span) -> Parsed<(f64, f64, f64)> {
+    fn parenthesized_quantized_range(&mut self, kind: BuiltInType, span: Span) -> Parsed<QuantizedRange> {
         self.expect_symbol("(")?;
         let range = self.quantized_range(kind, span)?;
         self.expect_symbol(")")?;
@@ -726,7 +736,7 @@ impl<'s> Parser<'s> {
     /// `(min..max, step, degrees)`, after `cframe`.
     fn cframe_type(&mut self, span: Span) -> Parsed<Type<'s>> {
         self.expect_symbol("(")?;
-        let (min, max, step) = self.quantized_range(BuiltInType::CFrame, span)?;
+        let QuantizedRange { min, max, step } = self.quantized_range(BuiltInType::CFrame, span)?;
         self.expect_symbol(",")?;
         let degrees = self.error_degrees(span)?;
         self.expect_symbol(")")?;
@@ -736,7 +746,7 @@ impl<'s> Parser<'s> {
     /// `Bounds`, or no bounds at all when `closing` comes next. `..max` means `0..max`, and a
     /// lone number is an exact count.
     fn bounds(&mut self, closing: &str) -> Parsed<Bounds> {
-        let (_, span) = self.peek();
+        let span = self.peek().span;
         if self.at(closing) {
             return Ok(Bounds::UNBOUNDED);
         }
@@ -800,119 +810,6 @@ impl<'s> Parser<'s> {
             Some(Declaration::Union(id)) => Ok(Type::Union(*id)),
             None => Err((span, SchemaError::UnknownType(name.to_string()))),
         }
-    }
-}
-
-/// The checks that need the whole unit parsed.
-impl Parser<'_> {
-    fn check(&self) -> Parsed<()> {
-        // First, since `holds_instance` would never finish on a type that holds itself.
-        self.check_no_type_holds_itself()?;
-        self.check_unreliable_events()?;
-        self.check_column_structs()?;
-        self.check_delta_events()
-    }
-
-    /// A delta event needs a field it can leave out when it is unchanged.
-    fn check_delta_events(&self) -> Parsed<()> {
-        for &(index, span) in &self.delta_events {
-            if !self.schema.events[index].fields.iter().any(|field| self.schema.delta_keeps(field.ty)) {
-                return Err((span, SchemaError::DeltaFields));
-            }
-        }
-        Ok(())
-    }
-
-    /// A list held as a struct of lists finds its length in its first field's list, and each
-    /// field's list must be as long, so none may hold a nil. A struct always has a field.
-    fn check_column_structs(&self) -> Parsed<()> {
-        for &(id, span) in &self.column_structs {
-            let fields = &self.schema.structure(id).fields;
-            if fields.iter().any(|field| matches!(self.schema.ty(field.ty), Type::Optional(_) | Type::Instance { .. }))
-            {
-                return Err((span, SchemaError::ColumnElements));
-            }
-        }
-        Ok(())
-    }
-
-    fn check_no_type_holds_itself(&self) -> Parsed<()> {
-        for &declaration in &self.schema.declarations {
-            let name = match declaration {
-                Declaration::Struct(id) => &self.schema.structure(id).name,
-                Declaration::Union(id) => &self.schema.union(id).name,
-                Declaration::Enum(_) => continue,
-            };
-            let holds_itself =
-                self.field_types(declaration).into_iter().any(|ty| self.type_holds(ty, declaration, &mut Vec::new()));
-            if holds_itself {
-                return Err((self.declaration_spans[&declaration], SchemaError::HoldsItself(name.to_string())));
-            }
-        }
-        Ok(())
-    }
-
-    fn check_unreliable_events(&self) -> Parsed<()> {
-        for &(index, span) in &self.unreliable_events {
-            let event = &self.schema.events[index];
-            if event.fields.iter().any(|field| self.schema.holds_instance(field.ty)) {
-                return Err((span, SchemaError::UnreliableInstances(event.name.to_string())));
-            }
-        }
-        Ok(())
-    }
-
-    /// The types of a declaration's fields, every variant's for a union.
-    fn field_types(&self, declaration: Declaration) -> Vec<TypeId> {
-        match declaration {
-            Declaration::Struct(id) => self.schema.structure(id).fields.iter().map(|field| field.ty).collect(),
-            Declaration::Union(id) => self
-                .schema
-                .union(id)
-                .variants
-                .iter()
-                .flat_map(|variant| &variant.fields)
-                .map(|field| field.ty)
-                .collect(),
-            Declaration::Enum(_) => Vec::new(),
-        }
-    }
-
-    /// Whether a value of type `ty` can contain a `target`, looking through optionals, arrays,
-    /// maps and the fields of structs and unions. `seen` lists the declarations already looked
-    /// into, so a cycle that does not pass through `target` ends.
-    fn type_holds(&self, ty: TypeId, target: Declaration, seen: &mut Vec<Declaration>) -> bool {
-        let declaration = match self.schema.ty(ty) {
-            Type::Optional(inner) | Type::Array { element: inner, .. } => return self.type_holds(*inner, target, seen),
-            Type::Map { key, value, .. } => {
-                return self.type_holds(*key, target, seen) || self.type_holds(*value, target, seen);
-            }
-            Type::Struct(id) => Declaration::Struct(*id),
-            Type::Union(id) => Declaration::Union(*id),
-            Type::Bool
-            | Type::Int { .. }
-            | Type::Float { .. }
-            | Type::Vector { .. }
-            | Type::Real { .. }
-            | Type::RealVector
-            | Type::Rotation { .. }
-            | Type::Unit { .. }
-            | Type::CFrame { .. }
-            | Type::Enum(_)
-            | Type::String(_)
-            | Type::Ascii(_)
-            | Type::Buffer(_)
-            | Type::Instance { .. }
-            | Type::Handle => return false,
-        };
-        if declaration == target {
-            return true;
-        }
-        if seen.contains(&declaration) {
-            return false;
-        }
-        seen.push(declaration);
-        self.field_types(declaration).into_iter().any(|inner| self.type_holds(inner, target, seen))
     }
 }
 
@@ -1019,17 +916,22 @@ struct T { Z: u8? }",
 
     #[test]
     fn a_unit_reads_its_files_as_one() {
-        let files =
-            [("A.courier", "event Hit from Server { W: Weapon, S: Spot }"), ("B.courier", "struct Spot { X: u8 }")];
+        let files = [
+            SourceFile::new("A.courier", "event Hit from Server { W: Weapon, S: Spot }"),
+            SourceFile::new("B.courier", "struct Spot { X: u8 }"),
+        ];
         let schema = parse_unit(&files).map(|schema| schema.structs.len());
         assert!(matches!(schema, Err(Error::Schema(Span { file: 0, .. }, SchemaError::UnknownType(_)))));
         let files = [
-            ("A.courier", "event Hit from Server { W: Weapon, S: Spot }"),
-            ("B.courier", "struct Spot { X: u8 }\nenum Weapon { Sword, Bow }"),
+            SourceFile::new("A.courier", "event Hit from Server { W: Weapon, S: Spot }"),
+            SourceFile::new("B.courier", "struct Spot { X: u8 }\nenum Weapon { Sword, Bow }"),
         ];
         let schema = parse_unit(&files).expect("valid unit");
         assert_eq!((schema.enums[0].name.as_ref(), schema.structs[0].name.as_ref()), ("Weapon", "Spot"));
-        let files = [("A.courier", "event Hit from Server {}"), ("B.courier", "\nevent Hit from Client {}")];
+        let files = [
+            SourceFile::new("A.courier", "event Hit from Server {}"),
+            SourceFile::new("B.courier", "\nevent Hit from Client {}"),
+        ];
         let Err(Error::Schema(span, SchemaError::AlreadyDeclared { at, .. })) = parse_unit(&files) else {
             panic!("a repeated name")
         };

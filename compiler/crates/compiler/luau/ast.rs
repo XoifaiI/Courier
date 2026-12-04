@@ -99,19 +99,20 @@ pub struct Entry<'a> {
     pub value: ExprId,
 }
 
+/// A name with its type: a function's parameter, or a local declared without a value.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Parameter<'a> {
+pub struct TypedName<'a> {
     pub name: Name<'a>,
     pub ty: TypeText<'a>,
 }
 
-impl<'a> Parameter<'a> {
-    pub fn new(name: Name<'a>, ty: impl Into<TypeText<'a>>) -> Parameter<'a> {
-        Parameter { name, ty: ty.into() }
+impl<'a> TypedName<'a> {
+    pub fn new(name: Name<'a>, ty: impl Into<TypeText<'a>>) -> TypedName<'a> {
+        TypedName { name, ty: ty.into() }
     }
 
-    pub fn vararg() -> Parameter<'a> {
-        Parameter { name: Name::Fixed("..."), ty: Cow::Borrowed("any") }
+    pub fn vararg() -> TypedName<'a> {
+        TypedName { name: Name::Fixed("..."), ty: Cow::Borrowed("any") }
     }
 
     pub fn is_vararg(&self) -> bool {
@@ -134,7 +135,7 @@ pub enum Compile {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Function<'a> {
     pub compile: Compile,
-    pub parameters: Vec<Parameter<'a>>,
+    pub parameters: Vec<TypedName<'a>>,
     /// The return type; `None` leaves it to Luau to infer.
     pub returns: Option<TypeText<'a>>,
     pub body: Block<'a>,
@@ -142,10 +143,28 @@ pub struct Function<'a> {
 
 pub type Block<'a> = Vec<Stmt<'a>>;
 
+/// What a type alias stands for.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypeBody<'a> {
+    /// A type printed on the alias's line.
     Inline(TypeText<'a>),
-    Fields(Vec<(Cow<'a, str>, TypeText<'a>)>),
+    /// A table type, a field to a line.
+    Fields(Vec<TypeField<'a>>),
+}
+
+/// A field of a table type: `name: ty`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeField<'a> {
+    pub name: Cow<'a, str>,
+    pub ty: TypeText<'a>,
+}
+
+/// One test of an `if` and the block it runs: `if condition then body` or
+/// `elseif condition then body`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Branch<'a> {
+    pub condition: ExprId,
+    pub body: Block<'a>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -155,17 +174,28 @@ pub enum Stmt<'a> {
         ty: Option<TypeText<'a>>,
         value: Option<ExprId>,
     },
-    /// `local a, b: T = f()`: several results of one value.
-    Locals(Vec<Name<'a>>, Option<TypeText<'a>>, ExprId),
+    /// `local a, b: T = f()`: several results of one value, each of type `ty`.
+    Locals {
+        names: Vec<Name<'a>>,
+        ty: Option<TypeText<'a>>,
+        value: ExprId,
+    },
     /// `local a: A, b: B`, with no values.
-    Declare(Vec<(Name<'a>, TypeText<'a>)>),
+    Declare(Vec<TypedName<'a>>),
     Assign(Vec<ExprId>, Vec<ExprId>),
     Compound(ExprId, BinOp, ExprId),
     Call(ExprId),
     /// A call with each argument on its own line.
     CallLines(ExprId),
-    If(Vec<(ExprId, Block<'a>)>, Option<Block<'a>>),
-    While(ExprId, Block<'a>),
+    /// `if`, then an `elseif` for each later branch, then `else otherwise` if there is one.
+    If {
+        branches: Vec<Branch<'a>>,
+        otherwise: Option<Block<'a>>,
+    },
+    While {
+        condition: ExprId,
+        body: Block<'a>,
+    },
     /// `for variable = from, to do body end`.
     For {
         variable: Name<'a>,
@@ -173,14 +203,19 @@ pub enum Stmt<'a> {
         to: ExprId,
         body: Block<'a>,
     },
-    ForIn(Vec<Name<'a>>, Vec<ExprId>, Block<'a>),
+    /// `for names in values do body end`.
+    ForIn {
+        names: Vec<Name<'a>>,
+        values: Vec<ExprId>,
+        body: Block<'a>,
+    },
     Do(Block<'a>),
     Return(Vec<ExprId>),
     Break,
     Function {
         compile: Compile,
         name: Name<'a>,
-        parameters: Vec<Parameter<'a>>,
+        parameters: Vec<TypedName<'a>>,
         /// As `Function::returns`.
         returns: Option<TypeText<'a>>,
         body: Block<'a>,
@@ -446,7 +481,7 @@ impl<'a> Ast<'a> {
     pub fn function(
         &self,
         compile: Compile,
-        parameters: Vec<Parameter<'a>>,
+        parameters: Vec<TypedName<'a>>,
         returns: Option<TypeText<'a>>,
         body: Block<'a>,
     ) -> ExprId {
@@ -486,7 +521,12 @@ pub fn assign<'a>(target: ExprId, value: ExprId) -> Stmt<'a> {
 
 /// `if condition then body end`.
 pub fn when<'a>(condition: ExprId, body: Block<'a>) -> Stmt<'a> {
-    Stmt::If(vec![(condition, body)], None)
+    Stmt::If { branches: vec![Branch { condition, body }], otherwise: None }
+}
+
+/// `if condition then body else otherwise end`.
+pub fn when_else<'a>(condition: ExprId, body: Block<'a>, otherwise: Block<'a>) -> Stmt<'a> {
+    Stmt::If { branches: vec![Branch { condition, body }], otherwise: Some(otherwise) }
 }
 
 /// `target += by`.

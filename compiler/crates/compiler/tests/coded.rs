@@ -14,7 +14,7 @@ use common::{Execution, run};
 
 use courier_compiler::codegen::{Mode, Options, Runtime};
 use courier_compiler::compile_schema;
-use courier_compiler::schema::parse_unit;
+use courier_compiler::schema::{SourceFile, parse_unit};
 
 const HARNESS: &str = include_str!("coded/harness.luau");
 
@@ -36,7 +36,7 @@ fn declaration(module: &str, name: &str) -> String {
 #[test]
 fn long_codes_match_the_reference() {
     let source = "event Coded from Client { Items: u8[] }";
-    let schema = parse_unit(&[("Coded.courier", source)]).expect("the schema parses");
+    let schema = parse_unit(&[SourceFile::new("Coded.courier", source)]).expect("the schema parses");
     let options = Options { mode: Mode::Codec, runtime: Runtime::Bundled };
     let files = compile_schema(&schema, &options).expect("the schema compiles");
     let [generated] = files.as_slice() else { panic!("codec mode writes one file") };

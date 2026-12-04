@@ -4,10 +4,11 @@
 //! In `Mode::Codec` that is one file with no runtime to require. In `Mode::Api` it is
 //! `Implementation.luau` beside an `init.luau` that holds the public types.
 
-use super::api::{api, bindings, middleware_types};
+use super::api::{ApiTable, api, bindings, middleware_types};
 use super::declarations::{alias, declarations, handler_names, schema_types};
 use super::emitter::Emitter;
 use super::message::{ChannelNames, Reader, chunk_tables, writer, writer_name};
+use super::options::{ApiFile, Mode, Options, Runtime, Storage};
 use super::pieces::{Piece, PieceSettings, declare};
 use crate::Error;
 use crate::layout::{Layout, WIRE_FORMAT};
@@ -24,58 +25,10 @@ const MAX_CHECKED_FUNCTION: usize = 1_000;
 /// The runtime functions a stream's owner calls itself.
 const STREAM_FUNCTIONS: [Piece; 4] = [Piece::NewStream, Piece::SetOnFull, Piece::IsEmpty, Piece::Finish];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    /// Plain write and read functions with handler tables, in one file.
-    Codec,
-    /// An `API` table with an object per event (`Fire`, `On`, `AddMiddleware`) and per
-    /// function (`Invoke`), on top of the Courier runtime.
-    Api,
-}
-
-impl Mode {
-    /// How many levels up from a writer's `error` the code that sent the message is: the
-    /// caller of `Write*` in a codec, and the caller of `Fire` in the API.
-    pub fn sender_level(self) -> u32 {
-        match self {
-            Mode::Codec => 2,
-            Mode::Api => 3,
-        }
-    }
-}
-
-/// Where a module keeps its writer and reader functions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Storage {
-    /// Each in a local of its own, called directly.
-    Locals,
-    /// In the `WRITERS` and `READERS` tables, for a module whose functions would be more
-    /// locals than Luau allows.
-    Tables,
-}
-
-/// The file of an `Api` module being written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ApiFile {
-    /// `init.luau`: the public types, in front of the implementation.
-    Init,
-    /// `Implementation.luau`.
-    Implementation,
-}
-
-/// Where an `Api` module finds the Courier runtime.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Runtime {
-    /// Beside the module.
-    Bundled,
-    /// The value of this Luau expression.
-    Expression(String),
-}
-
-#[derive(Debug, Clone)]
-pub struct Options {
-    pub mode: Mode,
-    pub runtime: Runtime,
+/// A module's statements, and in `Api` mode the `Api` type that `init.luau` declares.
+struct Module<'a> {
+    statements: Vec<Stmt<'a>>,
+    api_type: Option<Stmt<'a>>,
 }
 
 /// A generated file. Its path is relative to the module's folder; empty for a module that is
@@ -87,7 +40,7 @@ pub struct File {
 }
 
 /// The runtime pieces the module's code used, after all of it is made.
-fn runtime<'a>(emitter: &Emitter<'_, 'a>, mode: Mode) -> Vec<Stmt<'a>> {
+fn runtime_pieces<'a>(emitter: &Emitter<'_, 'a>, mode: Mode) -> Vec<Stmt<'a>> {
     let layout = emitter.layout;
     let max_words = layout.events().map(|(_, event)| layout.node(event.node).words()).max().unwrap_or(0);
     let max_id_bits = layout.channels.iter().map(|channel| channel.ids.bits).max().unwrap_or(1);
@@ -223,7 +176,7 @@ fn too_large(oversized: Oversized) -> Error {
 }
 
 /// The writers, the readers and the exports.
-fn code<'a>(emitter: &Emitter<'_, 'a>, mode: Mode, storage: Storage) -> (Vec<Stmt<'a>>, Option<Stmt<'a>>) {
+fn code<'a>(emitter: &Emitter<'_, 'a>, mode: Mode, storage: Storage) -> Module<'a> {
     let ast = emitter.ast;
     let mut out = Vec::new();
     if storage == Storage::Tables {
@@ -261,15 +214,15 @@ fn code<'a>(emitter: &Emitter<'_, 'a>, mode: Mode, storage: Storage) -> (Vec<Stm
     match mode {
         Mode::Codec => {
             out.push(codec_exports(emitter, storage));
-            (out, None)
+            Module { statements: out, api_type: None }
         }
         Mode::Api => {
-            let (alias, table) = api(emitter);
+            let ApiTable { alias, statements } = api(emitter);
             out.extend([alias.clone(), Stmt::Blank]);
-            out.extend(table);
+            out.extend(statements);
             out.extend([Stmt::Blank, bind(emitter), Stmt::Blank]);
             out.push(Stmt::Return(vec![ast.fixed("API")]));
-            (out, Some(alias))
+            Module { statements: out, api_type: Some(alias) }
         }
     }
 }
@@ -294,12 +247,8 @@ fn longest_function(text: &str) -> usize {
     longest
 }
 
-/// The module's statements, and in `Api` mode the `Api` type for `init.luau`.
-fn assemble<'a>(
-    emitter: &Emitter<'_, 'a>,
-    options: &'a Options,
-    storage: Storage,
-) -> (Vec<Stmt<'a>>, Option<Stmt<'a>>) {
+/// The whole module: its header, the declarations, the runtime pieces and the code.
+fn assemble<'a>(emitter: &Emitter<'_, 'a>, options: &'a Options, storage: Storage) -> Module<'a> {
     let (mode, ast) = (options.mode, emitter.ast);
     let mut out = vec![Stmt::Verbatim("--!strict\n--!optimize 2\n".into()), Stmt::Blank];
     if mode == Mode::Api {
@@ -309,47 +258,50 @@ fn assemble<'a>(
     }
     out.extend(declarations(emitter, mode));
     let tables = chunk_tables(emitter);
-    let (code, api_type) = code(emitter, mode, storage);
+    let code = code(emitter, mode, storage);
     // The runtime comes before the code that uses it, but is known only once the code is made.
-    out.extend(runtime(emitter, mode));
+    out.extend(runtime_pieces(emitter, mode));
     out.extend(tables);
-    out.extend(code);
-    (out, api_type)
+    out.extend(code.statements);
+    Module { statements: out, api_type: code.api_type }
 }
 
-fn implementation<'a>(
-    schema: &'a Schema<'a>,
-    layout: &Layout<'a>,
-    options: &'a Options,
-) -> Result<(String, Option<Stmt<'a>>), Error> {
+/// A module printed: its text, and in `Api` mode the `Api` type that `init.luau` declares.
+struct Printed<'a> {
+    text: String,
+    api_type: Option<Stmt<'a>>,
+}
+
+/// The module, as the codec's one file or `Implementation.luau`.
+fn implementation<'a>(schema: &'a Schema<'a>, layout: &Layout<'a>, options: &'a Options) -> Result<Printed<'a>, Error> {
     let mut ast = Ast::default();
-    let (mut out, mut api_type) = assemble(&Emitter::new(schema, layout, &ast), options, Storage::Locals);
+    let mut module = assemble(&Emitter::new(schema, layout, &ast), options, Storage::Locals);
     // Functions kept in locals need room at the top level for all of them; failing that, they
     // go into tables, built again in the same tree.
-    if !Usage::of(&ast, &[], &out).fits() {
+    if !Usage::of(&ast, &[], &module.statements).fits() {
         ast.clear();
-        (out, api_type) = assemble(&Emitter::new(schema, layout, &ast), options, Storage::Tables);
+        module = assemble(&Emitter::new(schema, layout, &ast), options, Storage::Tables);
     }
-    if let Some(oversized) = limits::check(&ast, &out).into_iter().next() {
+    if let Some(oversized) = limits::check(&ast, &module.statements).into_iter().next() {
         return Err(too_large(oversized));
     }
-    let text = print(&ast.finish(), &out);
+    let mut text = print(&ast.finish(), &module.statements);
     let lines = text.bytes().filter(|&byte| byte == b'\n').count();
     if lines > MAX_CHECKED_LINES || longest_function(&text) > MAX_CHECKED_FUNCTION {
-        return Ok((text.replacen("--!strict", "--!nocheck", 1), api_type));
+        text = text.replacen("--!strict", "--!nocheck", 1);
     }
-    Ok((text, api_type))
+    Ok(Printed { text, api_type: module.api_type })
 }
 
 /// The Luau files of a laid out schema.
 pub fn generate(schema: &Schema, layout: &Layout, options: &Options) -> Result<Vec<File>, Error> {
-    let (implementation, api_type) = implementation(schema, layout, options)?;
+    let Printed { text, api_type } = implementation(schema, layout, options)?;
     let Some(api_type) = api_type else {
-        return Ok(vec![File { path: "", text: implementation }]);
+        return Ok(vec![File { path: "", text }]);
     };
     Ok(vec![
         File { path: "init.luau", text: init_file(schema, layout, options, api_type) },
-        File { path: "Implementation.luau", text: implementation },
+        File { path: "Implementation.luau", text },
     ])
 }
 

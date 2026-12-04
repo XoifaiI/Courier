@@ -11,8 +11,7 @@ use super::BITS_PAST_CURSOR;
 use super::read::Reader;
 use super::write::{Context, Writer};
 use crate::codegen::pieces::Piece;
-use crate::layout::Layout;
-use crate::layout::{Codec, LeafKind, MAX_SORTED_K, NodeId, PathId, SORTED_K_BITS, bits_for, mask};
+use crate::layout::{Codec, Layout, LeafKind, MAX_SORTED_K, NodeId, PathId, SORTED_K_BITS, bits_for, mask};
 use crate::luau::builtins::{BAND, COUNTLZ, LSHIFT, MAX, MIN, RSHIFT, TABLE_CREATE};
 use crate::luau::{BinOp, Block, ExprId, Name, Stmt, TableStyle, assign, increase, local, when};
 

@@ -12,8 +12,6 @@ pub enum Token<'s> {
     Keyword(Keyword),
     /// A decimal number, which may start with `-` and have a fraction. It has no exponent.
     Number(f64),
-    /// The text between two double quotes on one line, without them.
-    Text(&'s str),
     /// One of `SYMBOLS`.
     Symbol(&'static str),
     /// The end of the file. Always the last token, and only there.
@@ -27,7 +25,6 @@ impl<'s> Token<'s> {
             Token::Name(name) => format!("\"{name}\""),
             Token::Keyword(keyword) => format!("\"{keyword}\""),
             Token::Number(number) => number.to_string(),
-            Token::Text(text) => format!("\"{text}\""),
             Token::Symbol(symbol) => format!("\"{symbol}\""),
             Token::End => "end of file".to_string(),
         }
@@ -39,16 +36,23 @@ impl<'s> Token<'s> {
         match *self {
             Token::Name(name) => Some(name),
             Token::Keyword(keyword) => Some(keyword.text()),
-            Token::Number(_) | Token::Text(_) | Token::Symbol(_) | Token::End => None,
+            Token::Number(_) | Token::Symbol(_) | Token::End => None,
         }
     }
 }
 
+/// A token and where it starts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpannedToken<'s> {
+    pub token: Token<'s>,
+    pub span: Span,
+}
+
 /// Tried before numbers, so `->` is not read as a minus sign.
-const SYMBOLS: [&str; 13] = ["..", "->", "{", "}", "(", ")", "[", "]", ":", ",", "?", "=", "@"];
+const SYMBOLS: [&str; 12] = ["..", "->", "{", "}", "(", ")", "[", "]", ":", ",", "?", "@"];
 
 /// Tokenizes one file, whose spans name file 0.
-pub fn tokenize(source: &str) -> Result<Vec<(Token<'_>, Span)>, (Span, SchemaError)> {
+pub fn tokenize(source: &str) -> Result<Vec<SpannedToken<'_>>, (Span, SchemaError)> {
     tokenize_file(source, 0)
 }
 
@@ -56,9 +60,8 @@ pub fn tokenize(source: &str) -> Result<Vec<(Token<'_>, Span)>, (Span, SchemaErr
 ///
 /// # Errors
 ///
-/// A character no token starts with, a number that does not parse (a lone `-`), or text with no
-/// closing quote on its line.
-pub fn tokenize_file(source: &str, file: u32) -> Result<Vec<(Token<'_>, Span)>, (Span, SchemaError)> {
+/// A character no token starts with, or a number that does not parse (a lone `-`).
+pub fn tokenize_file(source: &str, file: u32) -> Result<Vec<SpannedToken<'_>>, (Span, SchemaError)> {
     let bytes = source.as_bytes();
     let mut tokens = Vec::with_capacity(source.len() / 4);
     let mut index = 0;
@@ -80,16 +83,8 @@ pub fn tokenize_file(source: &str, file: u32) -> Result<Vec<(Token<'_>, Span)>, 
             index += 1;
         } else if rest.starts_with("--") {
             index += rest.find('\n').unwrap_or(rest.len());
-        } else if byte == b'"' {
-            let text = &rest[1..];
-            let length = match text.find(['"', '\n']) {
-                Some(end) if text.as_bytes()[end] == b'"' => end,
-                _ => return Err((span, SchemaError::UnterminatedText)),
-            };
-            tokens.push((Token::Text(&text[..length]), span));
-            index += length + 2;
         } else if let Some(symbol) = SYMBOLS.iter().find(|symbol| rest.starts_with(**symbol)) {
-            tokens.push((Token::Symbol(symbol), span));
+            tokens.push(SpannedToken { token: Token::Symbol(symbol), span });
             index += symbol.len();
         } else if byte.is_ascii_alphabetic() || byte == b'_' {
             let length = rest.bytes().take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_').count();
@@ -98,20 +93,20 @@ pub fn tokenize_file(source: &str, file: u32) -> Result<Vec<(Token<'_>, Span)>, 
                 Some(keyword) => Token::Keyword(keyword),
                 None => Token::Name(word),
             };
-            tokens.push((token, span));
+            tokens.push(SpannedToken { token, span });
             index += length;
         } else if byte.is_ascii_digit() || byte == b'-' {
             let length = number_length(rest.as_bytes());
             let text = &rest[..length];
             let number = text.parse().map_err(|_| (span, SchemaError::NotANumber(text.to_string())))?;
-            tokens.push((Token::Number(number), span));
+            tokens.push(SpannedToken { token: Token::Number(number), span });
             index += length;
         } else {
             let character = rest.chars().next().expect("`rest` is not empty while `index` is inside `source`");
             return Err((span, SchemaError::UnexpectedCharacter(character)));
         }
     }
-    tokens.push((Token::End, span_at(index, line, line_start)));
+    tokens.push(SpannedToken { token: Token::End, span: span_at(index, line, line_start) });
     Ok(tokens)
 }
 
@@ -129,7 +124,7 @@ mod tests {
     use super::*;
 
     fn kinds(source: &str) -> Vec<Token<'_>> {
-        tokenize(source).expect("valid source").into_iter().map(|(token, _)| token).collect()
+        tokenize(source).expect("valid source").into_iter().map(|spanned| spanned.token).collect()
     }
 
     #[test]
@@ -146,13 +141,7 @@ mod tests {
     #[test]
     fn spans_count_lines_and_columns_from_one() {
         let tokens = tokenize("a\n  b").expect("valid source");
-        assert_eq!(tokens[1].1, Span { file: 0, line: 2, column: 3 });
-    }
-
-    #[test]
-    fn text_runs_between_quotes() {
-        assert_eq!(kinds("x = \"a.b\""), [Token::Name("x"), Token::Symbol("="), Token::Text("a.b"), Token::End]);
-        assert!(matches!(tokenize("\"a\nb\""), Err((_, SchemaError::UnterminatedText))));
+        assert_eq!(tokens[1].span, Span { file: 0, line: 2, column: 3 });
     }
 
     #[test]

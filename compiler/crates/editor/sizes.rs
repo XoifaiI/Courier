@@ -61,6 +61,7 @@ fn sized_text(bits: u32, noun: &str) -> String {
     format!("{} {bits} bit {noun}", article(bits.into()))
 }
 
+/// `bits` in bytes, to a tenth: `1 byte`, `3 bytes`, `1.1 bytes`.
 fn bytes_text(bits: u32) -> String {
     let bytes = f64::from(bits) / 8.0;
     if bytes == 1.0 {
@@ -245,6 +246,7 @@ fn interned_type_text<'s>(mut copy: Schema<'s>, ty: Type<'s>) -> String {
     type_text(&copy, id)
 }
 
+/// How a value of the declared type is sent.
 fn declared_size(schema: &Schema, declared: DeclaredType) -> String {
     let ty = match declared {
         DeclaredType::Struct(id) => Type::Struct(id),

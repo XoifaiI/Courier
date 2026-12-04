@@ -2,8 +2,8 @@
 //! and middleware calls. Types only; the tables the module declares are named in
 //! `declarations`.
 
-use super::module::Mode;
-use crate::luau::{Name, Parameter};
+use super::options::Mode;
+use crate::luau::{Name, TypedName};
 use crate::schema::{Event, Field, Role, Schema, Side, Type, TypeId};
 
 /// Whose view of a value a Luau type describes.
@@ -101,6 +101,7 @@ pub struct Typed<'a> {
 }
 
 impl<'a> Typed<'a> {
+    /// A parameter held in a local of its own name.
     pub fn new(name: &'a str, ty: impl Into<String>) -> Typed<'a> {
         Typed { name, local: Name::Fixed(name), ty: ty.into() }
     }
@@ -110,24 +111,29 @@ impl<'a> Typed<'a> {
         Typed { name, local: Name::Field(name), ty: ty.into() }
     }
 
-    pub fn parameter(&self) -> Parameter<'a> {
-        Parameter::new(self.local, self.ty.clone())
+    /// The function parameter that holds it.
+    pub fn parameter(&self) -> TypedName<'a> {
+        TypedName::new(self.local, self.ty.clone())
     }
 }
 
+/// Each field with its Luau type, as `perspective` sees it.
 pub fn fields_typed<'a>(schema: &Schema, fields: &'a [Field], perspective: Perspective) -> Vec<Typed<'a>> {
     fields.iter().map(|field| Typed::field(&field.name, luau_type(schema, field.ty, perspective))).collect()
 }
 
-pub fn parameters<'a>(typed: &[Typed<'a>]) -> Vec<Parameter<'a>> {
+/// The function parameters that hold `typed`.
+pub fn parameters<'a>(typed: &[Typed<'a>]) -> Vec<TypedName<'a>> {
     typed.iter().map(Typed::parameter).collect()
 }
 
+/// `(Name: Type, ...) -> results`.
 pub fn function_type(typed: &[Typed], results: &str) -> String {
     let labelled: Vec<String> = typed.iter().map(|each| format!("{}: {}", each.name, each.ty)).collect();
     format!("({}) -> {results}", labelled.join(", "))
 }
 
+/// The types of `fields` as a function returns them: `(Type, ...)`.
 pub fn returns(schema: &Schema, fields: &[Field], perspective: Perspective) -> String {
     let types: Vec<String> = fields.iter().map(|field| luau_type(schema, field.ty, perspective)).collect();
     format!("({})", types.join(", "))

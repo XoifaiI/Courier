@@ -47,6 +47,7 @@ pub enum Execution {
 impl Execution {
     pub const BOTH: [Execution; 2] = [Execution::Interpreted, Execution::Native];
 
+    /// The luau.exe flags that run a script this way.
     pub fn flags(self) -> &'static [&'static str] {
         match self {
             Execution::Interpreted => &[],
@@ -79,6 +80,7 @@ pub fn run_in(folder: &Path, script: &str, execution: Execution, what: &str) {
     check(&mut command, &folder.join(script), execution, what);
 }
 
+/// Runs `command` and fails unless it succeeds and prints `ok`, showing what it printed.
 fn check(command: &mut Command, script: &Path, execution: Execution, what: &str) {
     let output = command.output().unwrap_or_else(|problem| {
         panic!("could not run luau ({problem}); set LUAU to a Luau interpreter or put luau on PATH")

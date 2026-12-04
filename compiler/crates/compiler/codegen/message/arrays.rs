@@ -19,6 +19,7 @@
 use super::HeadCheck;
 use super::columns::Columns;
 use super::head::FirstWord;
+use super::packed::ItemPart;
 use super::read::{NonFiniteSums, ReadContext, Reader, Start};
 use super::whole::Direct;
 use super::write::{Context, Writer};
@@ -54,6 +55,18 @@ impl<'a> Items<'a> {
         let (emitter, ast) = (writer.emitter, writer.emitter.ast);
         local(self.item, ast.index(emitter.read(self.path), ast.name(self.position)))
     }
+}
+
+/// How a reader reads a list's or map's items once their table is made.
+#[derive(Clone, Copy)]
+pub(super) struct ItemReading<'a> {
+    /// The context each item is read in.
+    pub(super) context: ReadContext<'a>,
+    /// Where the items' heads end, when this list hoisted them.
+    pub(super) head_end: Option<Name<'a>>,
+    /// The byte the items are indexed from, when a padded list's items are read by their
+    /// position rather than at the cursor.
+    pub(super) base: Option<Name<'a>>,
 }
 
 /// Whether a node's every tail is a string or buffer with an uncoded length, so its head has
@@ -116,11 +129,16 @@ impl<'a> Writer<'_, '_, 'a> {
         }
         if !flat && self.packs_with_strings(&[element]) {
             let fetch = items.fetch(self);
-            out.extend(self.write_packed_with_strings(&[(element, context)], total, Some(&items), |written| {
-                let mut each = vec![fetch];
-                each.extend(written);
-                Stmt::For { variable: items.position, from: ast.number(1), to: total, body: each }
-            }));
+            out.extend(self.write_packed_with_strings(
+                &[ItemPart { node: element, context }],
+                total,
+                Some(&items),
+                |written| {
+                    let mut each = vec![fetch];
+                    each.extend(written);
+                    Stmt::For { variable: items.position, from: ast.number(1), to: total, body: each }
+                },
+            ));
             return out;
         }
         let mut body = vec![items.fetch(self)];
@@ -198,15 +216,14 @@ impl<'a> Reader<'_, '_, 'a> {
     }
 
     /// Sets a padded list of items with no tails to be read at a byte per item, with no
-    /// cursor: each item at `base` plus its position times its bytes. Returns the items'
-    /// context and `base`.
+    /// cursor: each item at `base` plus its position times its bytes.
     fn index_items(
         &self,
         context: ReadContext<'a>,
         element: NodeId,
         position: Name<'a>,
         out: &mut Block<'a>,
-    ) -> (ReadContext<'a>, Name<'a>) {
+    ) -> ItemReading<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let sums = self.nonfinite_sums(context, element, out);
         let base = emitter.temp('B');
@@ -214,7 +231,7 @@ impl<'a> Reader<'_, '_, 'a> {
         out.push(local(base, ast.sub(self.cursor_byte(), ast.number(bytes))));
         let step = if bytes == 1 { ast.name(position) } else { ast.mul(ast.name(position), ast.number(bytes)) };
         let start = Start::ItemByte(ast.add(ast.name(base), step));
-        (ReadContext { sums, start, ..context }, base)
+        ItemReading { context: ReadContext { sums, start, ..context }, head_end: None, base: Some(base) }
     }
 
     /// Refuses the frame unless every value the sums cover was finite.
@@ -406,9 +423,7 @@ impl<'a> Reader<'_, '_, 'a> {
 
     /// Makes the table that a list's or a map's `total` items, each of `nodes` side by side,
     /// are read into, with `create`. Where every item's head can be checked in a first pass,
-    /// the pass runs first, so a bad message cannot make the server allocate the table. Returns
-    /// the context to read the items in, and the local where their heads end if the heads were
-    /// hoisted.
+    /// the pass runs first, so a bad message cannot make the server allocate the table.
     pub(super) fn check_and_create(
         &self,
         context: ReadContext<'a>,
@@ -416,7 +431,7 @@ impl<'a> Reader<'_, '_, 'a> {
         total: ExprId,
         create: impl Fn() -> Block<'a>,
         out: &mut Block<'a>,
-    ) -> (ReadContext<'a>, Option<Name<'a>>) {
+    ) -> ItemReading<'a> {
         let validated = self.validatable(nodes);
         if !validated {
             out.extend(create());
@@ -428,7 +443,7 @@ impl<'a> Reader<'_, '_, 'a> {
             out.extend(create());
         }
         let items = ReadContext { head_end: head_end.or(context.head_end), checked: validated, ..context };
-        (items, head_end)
+        ItemReading { context: items, head_end, base: None }
     }
 
     /// Reads the list `array`, a `Tail::Array` of `total` items, into the local `list`. A
@@ -463,11 +478,8 @@ impl<'a> Reader<'_, '_, 'a> {
         };
         let has_tails = !layout.tails(element).is_empty();
         let position = emitter.temp('I');
-        // `base` is set when a padded list's items are read by their index, and `head_end`
-        // when the items' heads are hoisted.
-        let (items, base, head_end) = if has_tails {
-            let (items, head_end) = self.check_and_create(context, &[element], total, create, out);
-            (items, None, head_end)
+        let reading = if has_tails {
+            self.check_and_create(context, &[element], total, create, out)
         } else {
             // Items without strings are checked as they are read, after the list is allocated. A
             // first pass to refuse a bad item before `table.create` read a valid message of 270
@@ -476,13 +488,13 @@ impl<'a> Reader<'_, '_, 'a> {
             out.extend(create());
             let items = ReadContext { checked: false, ..context };
             if context.start.is_aligned() {
-                let (items, base) = self.index_items(items, element, position, out);
-                (items, Some(base), None)
+                self.index_items(items, element, position, out)
             } else {
-                (items, None, None)
+                ItemReading { context: items, head_end: None, base: None }
             }
         };
-        let check = if has_tails && head_end.is_none() { HeadCheck::Needed } else { HeadCheck::Done };
+        let items = reading.context;
+        let check = if has_tails && reading.head_end.is_none() { HeadCheck::Needed } else { HeadCheck::Done };
         let mut body = Vec::new();
         if let Some(columns) = &columns {
             self.read_into_columns(items, element, check, columns, position, &mut body);
@@ -492,16 +504,16 @@ impl<'a> Reader<'_, '_, 'a> {
         }
 
         let small = |leaf: &Leaf| matches!(self.direct(context, leaf), Some(Direct::U8 | Direct::U16));
-        match base {
+        match reading.base {
             Some(base) if columns.is_none() && matches!(layout.leaves(element), [leaf] if small(leaf)) => {
-                let (word_loop, done) = self.read_by_word(items, element, total, base, list);
-                out.push(word_loop);
-                out.push(Stmt::For { variable: position, from: ast.add(done, ast.number(1)), to: total, body });
+                let words = self.read_by_word(items, element, total, base, list);
+                out.push(words.body);
+                out.push(Stmt::For { variable: position, from: ast.add(words.done, ast.number(1)), to: total, body });
             }
             Some(_) | None => out.push(Stmt::For { variable: position, from: ast.number(1), to: total, body }),
         }
         out.extend(self.check_sums(items.sums));
-        if base.is_some() {
+        if reading.base.is_some() {
             out.push(increase(self.cursor(), ast.mul(total, ast.number(layout.node(element).bits))));
         }
         if let Some(columns) = &columns {

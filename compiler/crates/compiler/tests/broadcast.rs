@@ -15,7 +15,7 @@ use common::{Execution, SHIMS, run, with_test_globals};
 
 use courier_compiler::codegen::{Mode, Options, Runtime};
 use courier_compiler::compile_schema;
-use courier_compiler::schema::parse_unit;
+use courier_compiler::schema::{SourceFile, parse_unit};
 
 const HARNESS: &str = include_str!("broadcast/harness.luau");
 const RUNTIME: &str = include_str!("broadcast/courier.luau");
@@ -37,7 +37,7 @@ event Large from Server { Data: buffer(..300) }
 
 #[test]
 fn broadcasts_send_what_fire_sends() {
-    let schema = parse_unit(&[("Broadcast.courier", SCHEMA)]).expect("the schema parses");
+    let schema = parse_unit(&[SourceFile::new("Broadcast.courier", SCHEMA)]).expect("the schema parses");
     let options = Options { mode: Mode::Api, runtime: Runtime::Bundled };
     let files = compile_schema(&schema, &options).expect("the schema compiles");
     let implementation = files.iter().find(|file| file.path == "Implementation.luau").expect("the API has its code");

@@ -2,7 +2,7 @@
 //! uses. It is read from the tokens alone, so it works while the schema does not parse.
 
 use courier_compiler::Span;
-use courier_compiler::schema::{DeclarationKind, Field, Keyword, Role, Schema, Token, TypeId};
+use courier_compiler::schema::{DeclarationKind, Field, Keyword, Role, Schema, SpannedToken, Token, TypeId};
 
 /// A declaration found in a file's tokens. `span` is where its name starts.
 #[derive(Debug, Clone, Copy)]
@@ -14,20 +14,21 @@ pub(crate) struct Declaration<'s> {
 
 /// The kind of declaration whose name is the token at `index`, when the token before it is a
 /// declaring keyword.
-pub(crate) fn declared_kind(tokens: &[(Token, Span)], index: usize) -> Option<DeclarationKind> {
+pub(crate) fn declared_kind(tokens: &[SpannedToken], index: usize) -> Option<DeclarationKind> {
     let previous = index.checked_sub(1)?;
-    let Token::Keyword(Keyword::Declaration(kind)) = tokens[previous].0 else { return None };
+    let Token::Keyword(Keyword::Declaration(kind)) = tokens[previous].token else { return None };
     Some(kind)
 }
 
 /// Whether the token at `index` names a field: a name followed by `:`.
-pub(crate) fn is_field_name(tokens: &[(Token, Span)], index: usize) -> bool {
-    tokens.get(index + 1).is_some_and(|(next, _)| *next == Token::Symbol(":"))
+pub(crate) fn is_field_name(tokens: &[SpannedToken], index: usize) -> bool {
+    tokens.get(index + 1).is_some_and(|next| next.token == Token::Symbol(":"))
 }
 
-pub(crate) fn declarations<'s>(tokens: &[(Token<'s>, Span)]) -> Vec<Declaration<'s>> {
+/// Every declaration in a file's tokens, in order.
+pub(crate) fn declarations<'s>(tokens: &[SpannedToken<'s>]) -> Vec<Declaration<'s>> {
     let mut found = Vec::new();
-    for (index, (token, span)) in tokens.iter().enumerate().skip(1) {
+    for (index, SpannedToken { token, span }) in tokens.iter().enumerate().skip(1) {
         if let Some(name) = token.word()
             && let Some(kind) = declared_kind(tokens, index)
         {
@@ -58,8 +59,9 @@ pub(crate) enum FieldOwner<'s> {
     Results(&'s str),
 }
 
-pub(crate) fn name_use<'s>(tokens: &[(Token<'s>, Span)], index: usize) -> Option<NameUse<'s>> {
-    let name = tokens[index].0.word()?;
+/// How the name at `index` is used; `None` when the token is no name.
+pub(crate) fn name_use<'s>(tokens: &[SpannedToken<'s>], index: usize) -> Option<NameUse<'s>> {
+    let name = tokens[index].token.word()?;
     if let Some(kind) = declared_kind(tokens, index) {
         return Some(NameUse::Declaration { kind, name });
     }
@@ -72,15 +74,15 @@ pub(crate) fn name_use<'s>(tokens: &[(Token<'s>, Span)], index: usize) -> Option
 /// What declares the field named at `index`, found by reading the tokens before it: the top level
 /// declaration it is in, the variant for a union's field (the name before a `{` one level in), and
 /// for a function whether a `->` came first, making it a result.
-fn field_owner<'s>(tokens: &[(Token<'s>, Span)], index: usize) -> Option<FieldOwner<'s>> {
+fn field_owner<'s>(tokens: &[SpannedToken<'s>], index: usize) -> Option<FieldOwner<'s>> {
     let mut declaration: Option<(DeclarationKind, &str)> = None;
     let mut variant = None;
     let mut in_results = false;
     let mut depth = 0;
     for before in 0..index {
-        match tokens[before].0 {
+        match tokens[before].token {
             Token::Keyword(Keyword::Declaration(kind)) if depth == 0 => {
-                if let Some(name) = tokens.get(before + 1).and_then(|(next, _)| next.word()) {
+                if let Some(name) = tokens.get(before + 1).and_then(|next| next.token.word()) {
                     declaration = Some((kind, name));
                     variant = None;
                     in_results = false;
@@ -88,7 +90,7 @@ fn field_owner<'s>(tokens: &[(Token<'s>, Span)], index: usize) -> Option<FieldOw
             }
             Token::Symbol("{") => {
                 if depth == 1
-                    && let Some(name) = before.checked_sub(1).and_then(|previous| tokens[previous].0.word())
+                    && let Some(name) = before.checked_sub(1).and_then(|previous| tokens[previous].token.word())
                 {
                     variant = Some(name);
                 }
@@ -96,7 +98,7 @@ fn field_owner<'s>(tokens: &[(Token<'s>, Span)], index: usize) -> Option<FieldOw
             }
             Token::Symbol("}") => depth -= 1,
             Token::Symbol("->") if depth == 0 => in_results = true,
-            Token::Name(_) | Token::Keyword(_) | Token::Number(_) | Token::Text(_) | Token::Symbol(_) | Token::End => {}
+            Token::Name(_) | Token::Keyword(_) | Token::Number(_) | Token::Symbol(_) | Token::End => {}
         }
     }
     let (kind, name) = declaration?;
@@ -110,6 +112,7 @@ fn field_owner<'s>(tokens: &[(Token<'s>, Span)], index: usize) -> Option<FieldOw
     }
 }
 
+/// The fields `owner` declares, in the parsed schema.
 fn owner_fields<'a>(schema: &'a Schema, owner: FieldOwner) -> Option<&'a [Field<'a>]> {
     match owner {
         FieldOwner::Event(name) => schema
@@ -139,11 +142,11 @@ fn owner_fields<'a>(schema: &'a Schema, owner: FieldOwner) -> Option<&'a [Field<
 
 /// The index of the field name whose type holds the token at `index`: the name before the nearest
 /// `:` behind it, looking no further back than a brace.
-pub(crate) fn enclosing_field(tokens: &[(Token, Span)], index: usize) -> Option<usize> {
+pub(crate) fn enclosing_field(tokens: &[SpannedToken], index: usize) -> Option<usize> {
     for before in (1..index).rev() {
-        let token = tokens[before].0;
+        let token = tokens[before].token;
         if token == Token::Symbol(":") {
-            return tokens[before - 1].0.word().is_some().then_some(before - 1);
+            return tokens[before - 1].token.word().is_some().then_some(before - 1);
         }
         if matches!(token, Token::Symbol("{" | "}")) {
             return None;
@@ -152,7 +155,8 @@ pub(crate) fn enclosing_field(tokens: &[(Token, Span)], index: usize) -> Option<
     None
 }
 
-pub(crate) fn field_type(schema: &Schema, tokens: &[(Token, Span)], index: usize) -> Option<TypeId> {
+/// The type of the field named at `index`.
+pub(crate) fn field_type(schema: &Schema, tokens: &[SpannedToken], index: usize) -> Option<TypeId> {
     let Some(NameUse::Field { owner, name }) = name_use(tokens, index) else { return None };
     owner_fields(schema, owner)?.iter().find(|field| field.name == name).map(|field| field.ty)
 }
@@ -166,8 +170,8 @@ mod tests {
     const SCHEMA: &str = "struct Point { X: u8 }\nunion Shape { Dot { Size: u8 }, Line }\nevent Hit from Server { At: Point, Items: u8[..4] }\nfunction Ask from Client { Question: u8 } -> { Answer: u16 }";
 
     /// The index of the `nth` token spelled `word`, from 0.
-    fn find(tokens: &[(Token, Span)], word: &str, nth: usize) -> usize {
-        let mut found = tokens.iter().enumerate().filter(|(_, (token, _))| token.word() == Some(word));
+    fn find(tokens: &[SpannedToken], word: &str, nth: usize) -> usize {
+        let mut found = tokens.iter().enumerate().filter(|(_, spanned)| spanned.token.word() == Some(word));
         found.nth(nth).map(|(index, _)| index).expect("the word is in the schema")
     }
 
@@ -211,7 +215,7 @@ mod tests {
     #[test]
     fn a_token_in_a_fields_type_finds_the_field_but_not_past_a_brace() {
         let tokens = tokenize(SCHEMA).expect("the schema tokenizes");
-        let bound = tokens.iter().position(|(token, _)| *token == Token::Number(4.0)).expect("the bound");
+        let bound = tokens.iter().position(|spanned| spanned.token == Token::Number(4.0)).expect("the bound");
         assert_eq!(enclosing_field(&tokens, bound), Some(find(&tokens, "Items", 0)));
         let line = find(&tokens, "Line", 0);
         assert_eq!(enclosing_field(&tokens, line), None, "the variant comes after the brace closing Dot");

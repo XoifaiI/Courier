@@ -3,7 +3,7 @@
 use std::fmt;
 
 use crate::luau::limits::{MAX_LOCALS, MAX_REGISTERS};
-use crate::schema::{AttributeName, AttributePlace, CALL_ID, MAX_SIZE, UNION_TAG};
+use crate::schema::{AttributeName, AttributePlace, CALL_ID, MAX_SIZE, MAX_WEIGHT, UNION_TAG};
 
 /// A place in a schema. `file` is the file's index among those compiled together; the
 /// message names it only when it differs from the file being reported.
@@ -83,8 +83,6 @@ pub enum SchemaError {
     MapKey,
     #[error("a map cannot hold optional values, since a Luau table cannot hold nil")]
     OptionalMapValues,
-    #[error("text needs a closing \" on the same line")]
-    UnterminatedText,
     #[error("an enum needs at least two values")]
     TooFewValues,
     #[error("a struct needs at least one field")]
@@ -99,27 +97,42 @@ pub enum SchemaError {
     AttributeArguments { name: &'static str, expected: usize },
     #[error("\"@{0}\" needs a list")]
     ListAttribute(&'static str),
-    #[error("\"@sorted\" needs a list of ints whose range spans less than 2^31")]
+    #[error("\"@{sorted}\" needs a list of ints whose range spans less than 2^31", sorted = AttributeName::Sorted)]
     SortedElements,
-    #[error("\"@distinct\" needs a list of bools, numbers, enums, strings or ascii")]
+    #[error("\"@{distinct}\" needs a list of bools, numbers, enums, strings or ascii", distinct = AttributeName::Distinct)]
     DistinctElements,
-    #[error("\"@soa\" needs a list of structs with no field optional or an Instance")]
+    #[error("\"@{soa}\" needs a list of structs with no field optional or an Instance", soa = AttributeName::Soa)]
     ColumnElements,
-    #[error("\"@view\" may only be written on an event's own fields")]
+    #[error("\"@{view}\" may only be written on an event's own fields", view = AttributeName::View)]
     ViewPlace,
-    #[error("\"@view\" cannot be written with \"@sorted\", \"@distinct\" or \"@soa\"")]
+    #[error(
+        "\"@{view}\" cannot be written with \"@{sorted}\", \"@{distinct}\" or \"@{soa}\"",
+        view = AttributeName::View,
+        sorted = AttributeName::Sorted,
+        distinct = AttributeName::Distinct,
+        soa = AttributeName::Soa
+    )]
     ViewWith,
-    #[error("\"@delta\" needs a reliable event: a lost message would leave its receiver with the wrong values")]
+    #[error(
+        "\"@{delta}\" needs a reliable event: a lost message would leave its receiver with the wrong values",
+        delta = AttributeName::Delta
+    )]
     DeltaUnreliable,
-    #[error("\"@delta\" may only be written on an event, not a function")]
+    #[error("\"@{delta}\" may only be written on an event, not a function", delta = AttributeName::Delta)]
     DeltaFunction,
     #[error(
-        "\"@delta\" needs a field it can leave out when unchanged: a number, enum, vector, rotation, unit, CFrame, string or ascii, or an optional of one or of a bool"
+        "\"@{delta}\" needs a field it can leave out when unchanged: a number, enum, vector, rotation, unit, CFrame, string or ascii, or an optional of one or of a bool",
+        delta = AttributeName::Delta
     )]
     DeltaFields,
-    #[error("an event or function takes one of \"@hot\", \"@cold\" and \"@weight\"")]
+    #[error(
+        "an event or function takes one of \"@{hot}\", \"@{cold}\" and \"@{weight}\"",
+        hot = AttributeName::Hot,
+        cold = AttributeName::Cold,
+        weight = AttributeName::Weight
+    )]
     WeightTwice,
-    #[error("a weight must be a positive number up to 1000000, got {0}")]
+    #[error("a weight must be a positive number up to {MAX_WEIGHT}, got {0}")]
     Weight(f64),
 }
 

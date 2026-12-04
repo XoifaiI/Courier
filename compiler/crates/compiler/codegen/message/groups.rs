@@ -51,17 +51,23 @@ impl<'a> Writer<'_, '_, 'a> {
     }
 }
 
+/// Groups split back into their digits: the statements that split them, and for each leaf its
+/// digit's value, if it is a member.
+pub(super) struct GroupReads<'a> {
+    pub(super) statements: Block<'a>,
+    pub(super) digits: Vec<Option<ExprId>>,
+}
+
 impl<'a> Reader<'_, '_, 'a> {
     /// Splits each group back into its digits, refusing a sum past the group's largest.
-    /// `part` reads a low or high leaf; `only` picks one group, for a wide head. Returns the
-    /// statements and, for each leaf, its digit's value if it is a member.
+    /// `part` reads a low or high leaf; `only` picks one group, for a wide head.
     pub(super) fn group_reads(
         &self,
         node: NodeId,
         part: impl Fn(LeafSlot) -> ExprId,
         refuse: impl Fn() -> Block<'a>,
         only: Option<usize>,
-    ) -> (Block<'a>, Vec<Option<ExprId>>) {
+    ) -> GroupReads<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let mut out = Vec::new();
         let mut digits = vec![None; emitter.layout.leaves(node).len()];
@@ -91,7 +97,7 @@ impl<'a> Reader<'_, '_, 'a> {
                 quotient = next;
             }
         }
-        (out, digits)
+        GroupReads { statements: out, digits }
     }
 
     /// Reads a node's groups into their members' locals, once its low and high leaves are read.
@@ -113,7 +119,8 @@ impl<'a> Reader<'_, '_, 'a> {
         let mut out = Vec::new();
         for pass in passes {
             let part = |slot: LeafSlot| ast.name(locals[slot.0 as usize]);
-            let (mut split, digits) = self.group_reads(node, part, || vec![self.refuse()], pass);
+            let GroupReads { statements: mut split, digits } =
+                self.group_reads(node, part, || vec![self.refuse()], pass);
             for ((leaf, name), digit) in leaves.iter().zip(locals).zip(digits) {
                 if let Some(digit) = digit {
                     split.push(assign(ast.name(*name), self.leaf_value(context, leaf, digit)));

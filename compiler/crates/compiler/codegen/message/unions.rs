@@ -8,7 +8,7 @@ use super::read::{ReadContext, Reader};
 use super::write::{Context, WriteLocals, Writer, number};
 use crate::codegen::declarations::{index_table_name, is_matched_in_turn};
 use crate::layout::{NodeId, Tail};
-use crate::luau::{Block, Name, Stmt, assign, local};
+use crate::luau::{Block, Branch, Name, Stmt, assign, local};
 use crate::schema::{RESULT_OK, UNION_TAG, UnionId};
 
 impl<'a> Writer<'_, '_, 'a> {
@@ -72,11 +72,11 @@ impl<'a> Writer<'_, '_, 'a> {
             let statements = write(*variant);
             // A variant with no fields leaves only its scope's slot.
             if !statements.iter().all(|statement| matches!(statement, Stmt::Slot(_))) {
-                let test = ast.eq(ast.name(tag), ast.number(first + position as u32));
-                branches.push((test, statements));
+                let condition = ast.eq(ast.name(tag), ast.number(first + position as u32));
+                branches.push(Branch { condition, body: statements });
             }
         }
-        (!branches.is_empty()).then_some(Stmt::If(branches, None))
+        (!branches.is_empty()).then_some(Stmt::If { branches, otherwise: None })
     }
 }
 
@@ -100,9 +100,9 @@ impl<'a> Reader<'_, '_, 'a> {
             let mut body = Vec::new();
             let read = self.node_read(context, *node, HeadCheck::Needed, Some(&variant.name), &mut body);
             body.push(assign(ast.name(value), read));
-            let test = ast.eq(ast.name(tag), ast.number(first + position as u32));
-            branches.push((test, body));
+            let condition = ast.eq(ast.name(tag), ast.number(first + position as u32));
+            branches.push(Branch { condition, body });
         }
-        vec![local(value, ast.cast(ast.nil(), "any")), Stmt::If(branches, None)]
+        vec![local(value, ast.cast(ast.nil(), "any")), Stmt::If { branches, otherwise: None }]
     }
 }

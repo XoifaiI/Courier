@@ -14,7 +14,7 @@ use crate::layout::{BytesKind, Count, NodeId, PathId, Tail};
 use crate::luau::builtins::{
     BAND, BUFFER_LEN, COUNTLZ, COUNTRZ, EXTRACT, LSHIFT, MIN, READU8, READU32, RSHIFT, STRING_LEN, WRITEU32,
 };
-use crate::luau::{BinOp, Block, ExprId, Name, Stmt, assign, increase, local, when};
+use crate::luau::{BinOp, Block, ExprId, Name, Stmt, assign, increase, local, when, when_else};
 
 impl<'a> Writer<'_, '_, 'a> {
     /// Each sent count into its local, clamped to the schema maximum, and checks that no
@@ -60,6 +60,7 @@ impl<'a> Writer<'_, '_, 'a> {
         out
     }
 
+    /// Raises an error when `count` is below the schema's `min` for the value at `path`.
     pub(super) fn too_short(&self, context: Context, count: ExprId, min: u32, path: PathId, unit: &str) -> Stmt<'a> {
         let ast = self.emitter.ast;
         let place = self.place(context, path);
@@ -85,7 +86,7 @@ impl<'a> Writer<'_, '_, 'a> {
 
     /// Writes a coded count at the cursor; nothing for any other count.
     pub(super) fn write_coded_count(&self, count: Count, count_local: Option<Name<'a>>) -> Block<'a> {
-        let Count::Coded { k, .. } = count else { return Vec::new() };
+        let Count::Coded { k } = count else { return Vec::new() };
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let value = count_local.expect("a coded count has a local");
         let (shifted, top, byte) = (emitter.temp('H'), emitter.temp('N'), emitter.temp('B'));
@@ -114,7 +115,7 @@ impl<'a> Writer<'_, '_, 'a> {
             local(shifted, ast.add(ast.name(value), ast.number(1u32 << k))),
             local(top, ast.sub(ast.number(31), ast.invoke(COUNTLZ, [ast.name(shifted)]))),
             self.room(Some(length())),
-            Stmt::If(vec![(fits, short)], Some(long)),
+            when_else(fits, short, long),
         ])]
     }
 }
@@ -148,7 +149,7 @@ impl<'a> Reader<'_, '_, 'a> {
             local(window, ast.invoke(RSHIFT, [read, ast.invoke(BAND, [self.cursor(), ast.number(7)])])),
             local(zeros, ast.invoke(COUNTRZ, [ast.name(window)])),
             local(top, ast.add(ast.name(zeros), ast.number(k))),
-            Stmt::If(vec![(fits, short)], Some(long)),
+            when_else(fits, short, long),
         ]));
         // ReadCoded returns a negative count for a code that runs past 32 bits.
         out.push(when(ast.lt(ast.name(value), ast.number(0)), vec![self.refuse()]));

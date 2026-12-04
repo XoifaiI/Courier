@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 
 use super::read::{ReadContext, Reader};
+use super::segments::Target;
 use super::whole::{Direct, is_raw_int};
 use super::write::{Context, WriteLocals, Writer, number};
 use crate::codegen::declarations::{enum_names, index_table_name, is_matched_in_turn};
@@ -59,6 +60,12 @@ pub(super) struct Limit<'a> {
     pub(super) max: u64,
 }
 
+/// A placed leaf read into its local, and the check it still needs.
+pub(super) struct LeafRead<'a> {
+    pub(super) statements: Block<'a>,
+    pub(super) check: Option<Check<'a>>,
+}
+
 /// Range checks gathered in order, so that up to `LIMITS_TOGETHER` in a row with the same
 /// largest value are made at once.
 #[derive(Default)]
@@ -92,8 +99,15 @@ pub(super) fn is_stored_early(schema: &Schema, kind: LeafKind) -> bool {
     }
 }
 
-/// For each leaf that is a cframe's position axis, its rotation's first slot and which axis it is.
-pub(super) fn cframe_axes(layout: &Layout, node: NodeId) -> Vec<Option<(usize, usize)>> {
+/// A cframe's position axis: its rotation's first slot, and which axis it is, from 0.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CFrameAxis {
+    pub(super) rotation: usize,
+    pub(super) axis: usize,
+}
+
+/// For each leaf, the cframe position axis it is, if it is one.
+pub(super) fn cframe_axes(layout: &Layout, node: NodeId) -> Vec<Option<CFrameAxis>> {
     let leaves = layout.leaves(node);
     let mut axes = vec![None; leaves.len()];
     for (slot, leaf) in leaves.iter().enumerate() {
@@ -101,7 +115,7 @@ pub(super) fn cframe_axes(layout: &Layout, node: NodeId) -> Vec<Option<(usize, u
             let position =
                 leaves[..slot].iter().enumerate().filter(|(_, axis)| layout.path(axis.path).parent == Some(leaf.path));
             for (axis, (other, _)) in position.enumerate() {
-                axes[other] = Some((slot, axis));
+                axes[other] = Some(CFrameAxis { rotation: slot, axis });
             }
         }
     }
@@ -225,8 +239,8 @@ impl<'a> Writer<'_, '_, 'a> {
                 panic!("a rotation starts at its first part");
             };
             let packed = self.emitter.call(Piece::PackCFrame, [emitter.read(leaves[rotation].path), ast.number(steps)]);
-            let mut targets: Vec<(Name<'a>, Option<usize>)> = position.iter().map(|name| (*name, None)).collect();
-            targets.extend((rotation..rotation + 4).map(|slot| (locals.leaves[slot], Some(slot))));
+            let mut targets: Vec<Target<'a>> = position.iter().map(|name| Target { name: *name, slot: None }).collect();
+            targets.extend((rotation..rotation + 4).map(|slot| Target { name: locals.leaves[slot], slot: Some(slot) }));
             self.unpack(&targets, packed, &locals.leaves, stores.predeclared)
         };
         let mut out = Vec::new();
@@ -240,7 +254,7 @@ impl<'a> Writer<'_, '_, 'a> {
                 out.extend(self.finite_checks(context, &std::mem::take(&mut floats)));
             }
             let value = match axes[slot] {
-                Some((rotation, axis)) => {
+                Some(CFrameAxis { rotation, axis }) => {
                     if axis == 0 {
                         let position = [emitter.temp('K'), emitter.temp('K'), emitter.temp('K')];
                         out.extend(pack(rotation, position));
@@ -273,7 +287,7 @@ impl<'a> Writer<'_, '_, 'a> {
                 }
                 LeafKind::Unit { part: 0, steps } => {
                     let packed = self.emitter.call(Piece::PackUnit, [value, ast.number(steps / 2)]);
-                    let targets = [(locals.leaves[slot], Some(slot)), (locals.leaves[slot + 1], Some(slot + 1))];
+                    let targets = [Target::leaf(&locals.leaves, slot), Target::leaf(&locals.leaves, slot + 1)];
                     out.extend(self.unpack(&targets, packed, &locals.leaves, stores.predeclared));
                     out.push(self.direction_check(context, ast.name(locals.leaves[slot]), leaf.path));
                     continue;
@@ -365,7 +379,7 @@ impl<'a> Writer<'_, '_, 'a> {
             ],
             Codec::F64 { high: false } => {
                 floats.push(FloatBits { bits: locals[slot + 1], exponent: F64_EXPONENT, path: leaf.path });
-                let targets = [(locals[slot], Some(slot)), (locals[slot + 1], Some(slot + 1))];
+                let targets = [Target::leaf(locals, slot), Target::leaf(locals, slot + 1)];
                 self.unpack(&targets, self.emitter.call(Piece::F64Bits, [value]), locals, stores.predeclared)
             }
         }
@@ -545,7 +559,7 @@ impl<'a> Reader<'_, '_, 'a> {
         if matches!(leaf.kind, LeafKind::Value(Codec::F32)) && context.sums.floats.is_none() {
             return self.lone_float_assign(context, leaf, name);
         }
-        let (mut statements, check) = self.leaf_read(context, leaf, name);
+        let LeafRead { mut statements, check } = self.leaf_read(context, leaf, name);
         let refused = match check {
             Some(Check::Limit(limit)) => limit_exceeded(ast, &[limit.stored], limit.max),
             Some(Check::Finite(float)) => any_non_finite(ast, &[float]),
@@ -557,24 +571,22 @@ impl<'a> Reader<'_, '_, 'a> {
 
     /// Reads a placed leaf into its local, and returns the check it still needs, which the
     /// caller may make together with its neighbours'.
-    pub(super) fn leaf_read(
-        &self,
-        context: ReadContext<'a>,
-        leaf: &Leaf,
-        name: Name<'a>,
-    ) -> (Block<'a>, Option<Check<'a>>) {
+    pub(super) fn leaf_read(&self, context: ReadContext<'a>, leaf: &Leaf, name: Name<'a>) -> LeafRead<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let target = ast.name(name);
         if leaf.is_flag() {
-            return (vec![assign(target, self.flag_value(leaf))], None);
+            return LeafRead { statements: vec![assign(target, self.flag_value(leaf))], check: None };
         }
         let whole_double = self.direct(context, leaf) == Some(Direct::F64);
         if matches!(leaf.kind, LeafKind::Value(Codec::F32)) || whole_double {
             let read = assign(target, self.leaf_value(context, leaf, self.extract(context, leaf)));
             return match context.sums.floats {
                 // One check after the list's loop.
-                Some(sum) => (vec![read, increase(ast.name(sum), ast.mul(target, ast.number(0)))], None),
-                None => (vec![read], Some(Check::Finite(name))),
+                Some(sum) => LeafRead {
+                    statements: vec![read, increase(ast.name(sum), ast.mul(target, ast.number(0)))],
+                    check: None,
+                },
+                None => LeafRead { statements: vec![read], check: Some(Check::Finite(name)) },
             };
         }
         let stored = emitter.temp('S');
@@ -584,10 +596,14 @@ impl<'a> Reader<'_, '_, 'a> {
                 assign(ast.name(raw), self.extract(context, leaf)),
                 assign(target, self.leaf_value(context, leaf, ast.name(raw))),
             ];
-            return (statements, None);
+            return LeafRead { statements, check: None };
         }
+        let unchecked = || LeafRead {
+            statements: vec![assign(target, self.leaf_value(context, leaf, self.extract(context, leaf)))],
+            check: None,
+        };
         if context.checked && leaf.check_max.is_some() {
-            return (vec![assign(target, self.leaf_value(context, leaf, self.extract(context, leaf)))], None);
+            return unchecked();
         }
         match leaf.check_max {
             Some(max) => {
@@ -595,9 +611,9 @@ impl<'a> Reader<'_, '_, 'a> {
                     local(stored, self.extract(context, leaf)),
                     assign(target, self.leaf_value(context, leaf, ast.name(stored))),
                 ];
-                (statements, Some(Check::Limit(Limit { stored, max })))
+                LeafRead { statements, check: Some(Check::Limit(Limit { stored, max })) }
             }
-            None => (vec![assign(target, self.leaf_value(context, leaf, self.extract(context, leaf)))], None),
+            None => unchecked(),
         }
     }
 }

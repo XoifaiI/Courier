@@ -27,7 +27,7 @@
 //! The counts follow the Luau compiler closely but not exactly: where they differ, they
 //! count more than the compiler, so a function that fits here loads.
 
-use super::ast::{Ast, BinOp, Block, Expr, ExprId, Name, Parameter, Stmt};
+use super::ast::{Ast, BinOp, Block, Branch, Expr, ExprId, Name, Stmt, TypedName};
 
 /// The most locals, parameters included, a function may have alive at once.
 pub const MAX_LOCALS: u32 = 200;
@@ -71,7 +71,9 @@ struct Measured<'a> {
 
 /// A local of the function being measured.
 struct Local {
+    /// The step it is declared at.
     declared: u32,
+    /// The last step that reads it, or that it must live to.
     last_use: u32,
     /// How many loops were open where it was declared.
     loop_depth: usize,
@@ -145,6 +147,7 @@ impl<'t, 'a> Walker<'t, 'a> {
         }
     }
 
+    /// The most locals alive at any step, and the most registers.
     fn usage(&self) -> Usage {
         let steps = self.step as usize + 1;
         let mut change = vec![0i64; steps + 1];
@@ -161,11 +164,13 @@ impl<'t, 'a> Walker<'t, 'a> {
         Usage { locals, registers }
     }
 
+    /// Starts the next statement's step, which holds the open loops' registers.
     fn next_step(&mut self) {
         self.step += 1;
         self.extra.push(self.loop_registers);
     }
 
+    /// Records that this step holds `registers` above the live locals.
     fn needs(&mut self, registers: u32) {
         let extra = &mut self.extra[self.step as usize];
         *extra = (*extra).max(self.loop_registers + registers);
@@ -185,6 +190,7 @@ impl<'t, 'a> Walker<'t, 'a> {
         }
     }
 
+    /// Declares a local in the innermost block at this step.
     fn declare(&mut self, name: Name<'a>) {
         self.declare_as(Declared::Name(name));
     }
@@ -200,6 +206,7 @@ impl<'t, 'a> Walker<'t, 'a> {
         self.scopes.last_mut().expect("a block is open").push((declared, local));
     }
 
+    /// The local `name` reads here: the innermost declared, as Luau scopes it.
     fn resolve(&self, name: Name<'a>) -> Option<usize> {
         self.scopes
             .iter()
@@ -227,7 +234,7 @@ impl<'t, 'a> Walker<'t, 'a> {
     }
 
     /// Measures a function inside this one, on its own, and counts what it captures.
-    fn nested(&mut self, name: String, parameters: &[Parameter<'a>], body: &Block<'a>) {
+    fn nested(&mut self, name: String, parameters: &[TypedName<'a>], body: &Block<'a>) {
         let measured = measure(self.ast, parameters, body);
         if !measured.usage.fits() {
             self.oversized.push(Oversized { function: Some(name), usage: measured.usage });
@@ -289,15 +296,15 @@ impl<'t, 'a> Walker<'t, 'a> {
                 self.needs(needed.saturating_sub(1));
                 self.declare(*name);
             }
-            Stmt::Locals(names, _, value) => {
+            Stmt::Locals { names, ty: _, value } => {
                 let needed = self.value(*value);
                 self.needs(needed.saturating_sub(names.len() as u32));
                 for name in names {
                     self.declare(*name);
                 }
             }
-            Stmt::Declare(names) => {
-                for (name, _) in names {
+            Stmt::Declare(declared) => {
+                for TypedName { name, .. } in declared {
                     self.declare(*name);
                 }
             }
@@ -314,8 +321,8 @@ impl<'t, 'a> Walker<'t, 'a> {
                 let needed = self.value(*call);
                 self.needs(needed);
             }
-            Stmt::If(branches, otherwise) => {
-                for (condition, body) in branches {
+            Stmt::If { branches, otherwise } => {
+                for Branch { condition, body } in branches {
                     let needed = self.value(*condition);
                     self.needs(needed);
                     self.scoped_block(body);
@@ -324,7 +331,7 @@ impl<'t, 'a> Walker<'t, 'a> {
                     self.scoped_block(body);
                 }
             }
-            Stmt::While(condition, body) => {
+            Stmt::While { condition, body } => {
                 self.open_loop();
                 let needed = self.value(*condition);
                 self.needs(needed);
@@ -341,8 +348,8 @@ impl<'t, 'a> Walker<'t, 'a> {
                 self.close_block();
                 self.close_loop();
             }
-            Stmt::ForIn(names, iterable, body) => {
-                let needed = self.values(iterable);
+            Stmt::ForIn { names, values, body } => {
+                let needed = self.values(values);
                 self.needs(needed);
                 self.open_loop();
                 self.open_block();
@@ -375,6 +382,7 @@ impl<'t, 'a> Walker<'t, 'a> {
         }
     }
 
+    /// Whether `expr` is one of this function's locals.
     fn is_local(&self, expr: ExprId) -> bool {
         matches!(self.ast.expr(expr), Expr::Name(name) if self.resolve(name).is_some())
     }
@@ -390,6 +398,7 @@ impl<'t, 'a> Walker<'t, 'a> {
         needed
     }
 
+    /// Registers an assignment holds; a function assigned is named after its target.
     fn assignment(&mut self, targets: &[ExprId], values: &[ExprId]) -> u32 {
         if let ([target], [value]) = (targets, values)
             && matches!(self.ast.expr(*value), Expr::Function(_))
@@ -558,7 +567,7 @@ impl<'t, 'a> Walker<'t, 'a> {
 }
 
 /// Measures one function on its own. Its parameters are its first locals; `...` is not one.
-fn measure<'a>(ast: &Ast<'a>, parameters: &[Parameter<'a>], body: &Block<'a>) -> Measured<'a> {
+fn measure<'a>(ast: &Ast<'a>, parameters: &[TypedName<'a>], body: &Block<'a>) -> Measured<'a> {
     let mut walker = Walker::new(ast);
     walker.open_block();
     for parameter in parameters.iter().filter(|parameter| !parameter.is_vararg()) {
@@ -572,7 +581,7 @@ fn measure<'a>(ast: &Ast<'a>, parameters: &[Parameter<'a>], body: &Block<'a>) ->
 impl Usage {
     /// What a function with these parameters and body uses. Functions inside it are
     /// measured on their own.
-    pub fn of<'a>(ast: &Ast<'a>, parameters: &[Parameter<'a>], body: &Block<'a>) -> Usage {
+    pub fn of<'a>(ast: &Ast<'a>, parameters: &[TypedName<'a>], body: &Block<'a>) -> Usage {
         measure(ast, parameters, body).usage
     }
 
@@ -599,8 +608,8 @@ mod tests {
     use super::*;
     use crate::luau::{Compile, Entry, TableStyle, local};
 
-    fn parameter(name: &'static str) -> Parameter<'static> {
-        Parameter::new(Name::Fixed(name), "number")
+    fn parameter(name: &'static str) -> TypedName<'static> {
+        TypedName::new(Name::Fixed(name), "number")
     }
 
     /// `local A0 = X + 0 ... local A{count-1} = X + count-1`.

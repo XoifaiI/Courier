@@ -34,6 +34,7 @@ fn element_fields<'e, 'a>(emitter: &Emitter<'e, 'a>, element: NodeId) -> &'e [Sh
 }
 
 impl<'a> Columns<'a> {
+    /// A new local for each field's column.
     pub(super) fn new(emitter: &Emitter<'_, 'a>, element: NodeId) -> Columns<'a> {
         let columns = element_fields(emitter, element)
             .iter()
@@ -50,8 +51,7 @@ impl<'a> Columns<'a> {
 
 impl<'a> Writer<'_, '_, 'a> {
     /// Writes the `total` items of the struct of lists at `path`, raising an error when its
-    /// columns differ in length.
-    /// `outer` is the list's context and `inner` its items'.
+    /// columns differ in length. `outer` is the list's context and `inner` its items'.
     pub(super) fn write_columns(
         &self,
         path: PathId,

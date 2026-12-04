@@ -7,8 +7,8 @@ use std::fmt;
 
 use courier_compiler::Span;
 use courier_compiler::schema::{
-    AttributeName, AttributePlace, BuiltInType, DeclarationKind, Keyword, Schema, Side, SizedInt, Token, parse_unit,
-    tokenize,
+    AttributeName, AttributePlace, BuiltInType, DeclarationKind, Keyword, Schema, Side, SizedInt, SourceFile,
+    SpannedToken, Token, parse_unit, tokenize,
 };
 use lsp_types::{CompletionItem, CompletionItemKind, InsertTextFormat, Position};
 
@@ -76,21 +76,21 @@ fn declaration_summary(kind: DeclarationKind) -> &'static str {
 
 /// The tokens that end at or before the cursor, leaving out a name that ends at the cursor, which
 /// is the word being completed.
-fn tokens_before<'s>(tokens: &[(Token<'s>, Span)], cursor: Span) -> Vec<(Token<'s>, Span)> {
-    let end = |(token, span): &(Token, Span)| (span.line, span.column + token_width(token));
+fn tokens_before<'s>(tokens: &[SpannedToken<'s>], cursor: Span) -> Vec<SpannedToken<'s>> {
+    let end = |spanned: &SpannedToken| (spanned.span.line, spanned.span.column + token_width(&spanned.token));
     let cursor_end = (cursor.line, cursor.column);
-    let mut before: Vec<(Token, Span)> =
-        tokens.iter().filter(|entry| entry.0 != Token::End && end(entry) <= cursor_end).copied().collect();
-    if before.last().is_some_and(|last| last.0.word().is_some() && end(last) == cursor_end) {
+    let mut before: Vec<SpannedToken> =
+        tokens.iter().filter(|spanned| spanned.token != Token::End && end(spanned) <= cursor_end).copied().collect();
+    if before.last().is_some_and(|last| last.token.word().is_some() && end(last) == cursor_end) {
         before.pop();
     }
     before
 }
 
 /// How many braces are open after `tokens`.
-fn brace_depth(tokens: &[(Token, Span)]) -> i32 {
+fn brace_depth(tokens: &[SpannedToken]) -> i32 {
     let mut depth = 0;
-    for (token, _) in tokens {
+    for SpannedToken { token, .. } in tokens {
         if *token == Token::Symbol("{") {
             depth += 1;
         } else if *token == Token::Symbol("}") {
@@ -102,10 +102,10 @@ fn brace_depth(tokens: &[(Token, Span)]) -> i32 {
 
 /// Whether `tokens` end in a function's head with no `->` yet: the last declaration keyword at the
 /// top level is `function`, and no `->` has come at the top level since.
-fn is_awaiting_results(tokens: &[(Token, Span)]) -> bool {
+fn is_awaiting_results(tokens: &[SpannedToken]) -> bool {
     let mut depth = 0;
     let mut is_awaiting = false;
-    for (token, _) in tokens {
+    for SpannedToken { token, .. } in tokens {
         match token {
             Token::Keyword(Keyword::Declaration(kind)) if depth == 0 => {
                 is_awaiting = *kind == DeclarationKind::Function;
@@ -113,24 +113,24 @@ fn is_awaiting_results(tokens: &[(Token, Span)]) -> bool {
             Token::Symbol("{") => depth += 1,
             Token::Symbol("}") => depth -= 1,
             Token::Symbol("->") if depth == 0 => is_awaiting = false,
-            Token::Name(_) | Token::Keyword(_) | Token::Number(_) | Token::Text(_) | Token::Symbol(_) | Token::End => {}
+            Token::Name(_) | Token::Keyword(_) | Token::Number(_) | Token::Symbol(_) | Token::End => {}
         }
     }
     is_awaiting
 }
 
 /// Whether the last `(` in `tokens` is still open and follows `map`.
-fn is_inside_map(tokens: &[(Token, Span)]) -> bool {
-    let Some(open) = tokens.iter().rposition(|(token, _)| *token == Token::Symbol("(")) else { return false };
-    let close = tokens.iter().rposition(|(token, _)| *token == Token::Symbol(")"));
-    close.is_none_or(|close| close < open) && open > 0 && tokens[open - 1].0 == Token::Name(BuiltInType::Map.text())
+fn is_inside_map(tokens: &[SpannedToken]) -> bool {
+    let Some(open) = tokens.iter().rposition(|spanned| spanned.token == Token::Symbol("(")) else { return false };
+    let close = tokens.iter().rposition(|spanned| spanned.token == Token::Symbol(")"));
+    close.is_none_or(|close| close < open) && open > 0 && tokens[open - 1].token == Token::Name(BuiltInType::Map.text())
 }
 
 /// What can be typed at `cursor`. Each symbol it reacts to is in `TRIGGER_CHARACTERS`.
-fn expected_at(tokens: &[(Token, Span)], cursor: Span) -> Expected {
+fn expected_at(tokens: &[SpannedToken], cursor: Span) -> Expected {
     let before = tokens_before(tokens, cursor);
     let depth = brace_depth(&before);
-    let from_end = |steps: usize| before.len().checked_sub(steps).map(|index| before[index].0);
+    let from_end = |steps: usize| before.len().checked_sub(steps).map(|index| before[index].token);
     let event = Token::Keyword(DeclarationKind::Event.keyword());
     match (from_end(2), from_end(1)) {
         (_, None) => Expected::Declaration,
@@ -232,7 +232,7 @@ fn declaration_detail(schema: &Schema, declaration: Declaration) -> Option<Strin
 
 /// The built-in types, then the enums, structs and unions the unit declares, each with its size
 /// when the unit parses.
-fn type_items(files: &[(&str, &str)]) -> Vec<CompletionItem> {
+fn type_items(files: &[SourceFile]) -> Vec<CompletionItem> {
     let mut items = built_in_type_items();
     let schema = parse_unit(files).ok();
     for tokens in tokenize_unit(files) {
@@ -292,8 +292,8 @@ fn attribute_items(place: AttributePlace) -> Vec<CompletionItem> {
 }
 
 /// Completion for what can be typed at `position`.
-pub fn completions_unit(files: &[(&str, &str)], current: usize, position: Position) -> Vec<CompletionItem> {
-    let Some((_, text)) = files.get(current) else { return Vec::new() };
+pub fn completions_unit(files: &[SourceFile], current: usize, position: Position) -> Vec<CompletionItem> {
+    let Some(text) = files.get(current).map(|file| file.text) else { return Vec::new() };
     let Ok(tokens) = tokenize(text) else { return Vec::new() };
     let keyword_item = |keyword: Keyword, detail: &str| {
         snippet(keyword.text(), CompletionItemKind::KEYWORD, keyword.text(), Some(detail.to_string()))
@@ -328,8 +328,9 @@ mod tests {
 
     #[test]
     fn completion_offers_what_fits_where_the_cursor_is() {
-        let complete =
-            |text: &str, character: u32| completions_unit(&[("A.courier", text)], 0, Position::new(0, character));
+        let complete = |text: &str, character: u32| {
+            completions_unit(&[SourceFile::new("A.courier", text)], 0, Position::new(0, character))
+        };
         assert!(labels(&complete("", 0)).contains(&"event"));
         assert!(labels(&complete("event Hit ", 10)).contains(&"from"));
         assert_eq!(labels(&complete("event Hit from ", 15)), ["Client", "Server"]);
@@ -345,19 +346,21 @@ mod tests {
 
     #[test]
     fn a_declared_type_shows_its_size_and_an_attribute_inserts_its_arguments() {
-        let files = [("A.courier", "struct Point { X: u8, Y: u8 }\nevent Hit from Server { A: u8 }")];
+        let files = [SourceFile::new("A.courier", "struct Point { X: u8, Y: u8 }\nevent Hit from Server { A: u8 }")];
         let types = completions_unit(&files, 0, Position::new(1, 27));
         let point = types.iter().find(|item| item.label == "Point").expect("the struct is offered");
         assert_eq!(point.detail.as_deref(), Some("struct: 16 bits"));
-        let attributes = completions_unit(&[("A.courier", "event Hit from Server @")], 0, Position::new(0, 23));
+        let attributes =
+            completions_unit(&[SourceFile::new("A.courier", "event Hit from Server @")], 0, Position::new(0, 23));
         let inserts: Vec<Option<&str>> = attributes.iter().map(|item| item.insert_text.as_deref()).collect();
         assert_eq!(inserts, [Some("delta"), Some("hot"), Some("cold"), Some("weight($1)")]);
     }
 
     #[test]
     fn after_a_functions_arguments_only_the_arrow_fits() {
-        let complete =
-            |text: &str, character: u32| completions_unit(&[("A.courier", text)], 0, Position::new(0, character));
+        let complete = |text: &str, character: u32| {
+            completions_unit(&[SourceFile::new("A.courier", text)], 0, Position::new(0, character))
+        };
         assert_eq!(labels(&complete("function Ask from Client { Q: u8 } ", 35)), ["->"]);
         assert_eq!(labels(&complete("function Ask from Client @hot { Q: u8 } ", 40)), ["->"]);
         let after_results = complete("function Ask from Client { Q: u8 } -> { A: u8 } ", 48);

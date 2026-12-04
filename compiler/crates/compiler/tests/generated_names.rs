@@ -10,7 +10,7 @@ use std::fs;
 
 use courier_compiler::codegen::{Mode, Options, Runtime};
 use courier_compiler::compile_schema;
-use courier_compiler::schema::{RESERVED_TYPES, parse_unit};
+use courier_compiler::schema::{RESERVED_TYPES, SourceFile, parse_unit};
 
 /// The names after `type ` or `type function ` at the start of a line, exported or not.
 fn declared_types(text: &str) -> Vec<&str> {
@@ -81,7 +81,7 @@ fn schemas() -> Vec<(String, String)> {
 fn top_level_names_are_declared_once() {
     let mut repeated = Vec::new();
     for (name, source) in schemas() {
-        let schema = parse_unit(&[("Test.courier", source.as_str())]).expect("a test schema parses");
+        let schema = parse_unit(&[SourceFile::new(&name, &source)]).expect("a test schema parses");
         for mode in [Mode::Codec, Mode::Api] {
             let options = Options { mode, runtime: Runtime::Bundled };
             for file in compile_schema(&schema, &options).expect("a test schema compiles") {
@@ -100,8 +100,8 @@ fn top_level_names_are_declared_once() {
 #[test]
 fn generated_types_are_reserved() {
     let mut unreserved = Vec::new();
-    for (_, source) in schemas() {
-        let schema = parse_unit(&[("Test.courier", source.as_str())]).expect("a test schema parses");
+    for (name, source) in schemas() {
+        let schema = parse_unit(&[SourceFile::new(&name, &source)]).expect("a test schema parses");
         let mut declared: Vec<&str> = Vec::new();
         declared.extend(schema.enums.iter().map(|declared| declared.name.as_ref()));
         declared.extend(schema.structs.iter().map(|declared| declared.name.as_ref()));

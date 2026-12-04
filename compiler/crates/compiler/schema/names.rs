@@ -6,7 +6,7 @@
 use super::built_in_type::{BuiltInType, SizedInt};
 
 /// Luau's keywords. No declaration or field may take one.
-pub const LUAU_KEYWORDS: [&str; 21] = [
+const LUAU_KEYWORDS: [&str; 21] = [
     "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "if", "in", "local", "nil", "not", "or",
     "repeat", "return", "then", "true", "until", "while",
 ];

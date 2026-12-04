@@ -10,7 +10,7 @@ use super::HeadCheck;
 use super::read::{ReadContext, ReadLocals, Reader};
 use crate::layout::{NodeId, Shape};
 use crate::luau::builtins::ERROR;
-use crate::luau::{BinOp, Block, Compile, Entry, ExprId, Name, Parameter, Stmt, TableStyle, increase, local, when};
+use crate::luau::{BinOp, Block, Compile, Entry, ExprId, Name, Stmt, TableStyle, TypedName, increase, local, when};
 use crate::schema::Side;
 
 impl<'a> Reader<'_, '_, 'a> {
@@ -64,7 +64,7 @@ impl<'a> Reader<'_, '_, 'a> {
         body.push(Stmt::Return(values));
         let read = ast.function(
             Compile::Native,
-            vec![Parameter::new(Name::Fixed("Index"), "number")],
+            vec![TypedName::new(Name::Fixed("Index"), "number")],
             Some("...any".into()),
             body,
         );

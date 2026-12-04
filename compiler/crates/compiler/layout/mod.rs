@@ -40,6 +40,6 @@ mod packing;
 mod types;
 
 pub use builder::{Measure, layout, measure, varies};
-pub use numbers::{IdCodes, bits_for, float_steps, mask, rotation_steps, unit_steps};
+pub use numbers::{IdCode, IdCodes, bits_for, float_steps, mask, rotation_steps, unit_steps};
 pub use packing::{Chunk, MAX_ADDED_BITS, MAX_PRODUCT, group_bits};
 pub use types::*;

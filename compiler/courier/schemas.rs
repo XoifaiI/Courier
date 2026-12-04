@@ -3,6 +3,8 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use courier_compiler::schema::SourceFile;
+
 use crate::command::Target;
 use crate::error::Error;
 
@@ -15,6 +17,20 @@ pub(crate) struct Unit {
     pub(crate) output: PathBuf,
 }
 
+/// A schema read in: its file name and its text.
+pub(crate) struct Source {
+    pub(crate) name: String,
+    pub(crate) text: String,
+}
+
+impl Source {
+    /// The schema as the compiler and editor functions take it.
+    pub(crate) fn file(&self) -> SourceFile<'_> {
+        SourceFile::new(&self.name, &self.text)
+    }
+}
+
+/// Whether `path` names a schema: a `.courier` file.
 pub(crate) fn is_schema(path: &Path) -> bool {
     path.extension().is_some_and(|extension| extension == "courier")
 }
@@ -97,6 +113,11 @@ pub(crate) fn schema_folders() -> Vec<PathBuf> {
     folders
 }
 
+/// The units `target` names, each with where it is written.
+///
+/// # Errors
+///
+/// `Error::NoSchemas` when a path names a folder with no schema in it.
 pub(crate) fn units(target: &Target) -> Result<Vec<Unit>, Error> {
     match target {
         Target::EveryFolder => Ok(schema_folders()

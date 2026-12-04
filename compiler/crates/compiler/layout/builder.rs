@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use super::numbers::{IdCodes, bits_for, float_steps, mask, rotation_steps, unit_steps};
+use super::numbers::{IdCode, IdCodes, bits_for, float_steps, mask, rotation_steps, unit_steps};
 use super::order::{MAX_ARRANGED_BITS, arrange};
 use super::packing::{Chunk, group_bits, groups};
 use super::types::{
@@ -153,7 +153,7 @@ impl<'a> Builder<'a> {
         let mut laid = Vec::with_capacity(events.len());
         for (position, &index) in events.iter().enumerate() {
             let event = &schema.events[index];
-            let (code, code_bits) = ids.code(position as u32 + 1);
+            let IdCode { code, width: code_bits } = ids.code(position as u32 + 1);
             self.trail.push(&event.name);
             let base = self.path(None, None);
             let node = self.node(code_bits, base, |builder, base| builder.event_fields(event, base))?;
@@ -317,7 +317,8 @@ impl<'a> Builder<'a> {
         self.fields_where(&event.fields, base, |field| event.delta && schema.delta_keeps(field.ty))
     }
 
-    /// Fields, each where `kept` says so a tail sent when it changed.
+    /// Fields as a struct. Each field `kept` picks out is sent as a tail behind a `Changed`
+    /// flag, rather than in place.
     fn fields_where(
         &mut self,
         fields: &'a [Field],
@@ -343,27 +344,22 @@ impl<'a> Builder<'a> {
         Ok(self.shape(Shape::Struct(start..self.layout.shape_fields.len() as u32)))
     }
 
-    fn axes(&mut self, (min, max, step): (f64, f64, f64), path: PathId) -> Result<[LeafSlot; 3], Error> {
-        let steps = float_steps(min, max, step);
+    /// A vector's three axes, each a leaf of `codec` up to `max`, kept together on the wire.
+    fn axes(&mut self, codec: Codec, max: u64, path: PathId) -> Result<[LeafSlot; 3], Error> {
         let first = self.current().leaves.len();
         let mut axes = [LeafSlot(0); 3];
         for (slot, axis) in axes.iter_mut().zip(["X", "Y", "Z"]) {
             let axis_path = self.path(Some(path), Some(axis));
-            *slot = self.leaf(LeafKind::Value(Codec::Float { min, step, steps }), steps, axis_path)?;
+            *slot = self.leaf(LeafKind::Value(codec), max, axis_path)?;
         }
         self.current().vectors.push(first..first + 3);
         Ok(axes)
     }
 
-    fn real_axes(&mut self, path: PathId) -> Result<[LeafSlot; 3], Error> {
-        let first = self.current().leaves.len();
-        let mut axes = [LeafSlot(0); 3];
-        for (slot, axis) in axes.iter_mut().zip(["X", "Y", "Z"]) {
-            let axis_path = self.path(Some(path), Some(axis));
-            *slot = self.leaf(LeafKind::Value(Codec::F32), u64::from(u32::MAX), axis_path)?;
-        }
-        self.current().vectors.push(first..first + 3);
-        Ok(axes)
+    /// The axes of a quantized vector, or of a CFrame's position.
+    fn quantized_axes(&mut self, min: f64, max: f64, step: f64, path: PathId) -> Result<[LeafSlot; 3], Error> {
+        let steps = float_steps(min, max, step);
+        self.axes(Codec::Float { min, step, steps }, steps, path)
     }
 
     /// A map's key or value, as a node of its own.
@@ -436,7 +432,7 @@ impl<'a> Builder<'a> {
                 leaf(self, Codec::Float { min, step, steps }, steps)
             }
             &Type::Vector { min, max, step } => {
-                let axes = self.axes((min, max, step), path)?;
+                let axes = self.quantized_axes(min, max, step, path)?;
                 Ok(self.shape(Shape::Vector(axes)))
             }
             Type::Real { wide: false } => leaf(self, Codec::F32, u64::from(u32::MAX)),
@@ -447,30 +443,14 @@ impl<'a> Builder<'a> {
                 Ok(self.shape(Shape::Leaf(high)))
             }
             Type::RealVector => {
-                let axes = self.real_axes(path)?;
+                let axes = self.axes(Codec::F32, u64::from(u32::MAX), path)?;
                 Ok(self.shape(Shape::Vector(axes)))
             }
-            &Type::Map { key, value, bounds } => {
-                let count = self.count(bounds, ARRAY_K, path)?;
-                // Nothing inside a map is padded.
-                let may_pad = std::mem::replace(&mut self.may_pad, false);
-                let key = self.entry(key, "[key]");
-                let value = self.entry(value, "[value]");
-                self.may_pad = may_pad;
-                let (key, value) = (key?, value?);
-                let entry_bits = self.layout.node(key).min_bits + self.layout.node(value).min_bits;
-                if entry_bits == 0 {
-                    return Err(self.fail(LayoutError::EmptyElement));
-                }
-                if let Count::Fixed(fixed) = count {
-                    self.add_min_bits(u64::from(fixed) * u64::from(entry_bits))?;
-                }
-                Ok(self.tail(Tail::Map { path, count, key, value }))
-            }
+            &Type::Map { key, value, bounds } => self.map(key, value, bounds, path),
             &Type::Rotation { degrees } => self.rotation(degrees, None, path),
             &Type::Unit { degrees } => self.unit(degrees, path),
             &Type::CFrame { min, max, step, degrees } => {
-                let position = self.axes((min, max, step), path)?;
+                let position = self.quantized_axes(min, max, step, path)?;
                 self.rotation(degrees, Some(position), path)
             }
             &Type::Enum(id) => {
@@ -479,95 +459,8 @@ impl<'a> Builder<'a> {
             }
             &Type::Union(id) => self.union(id, false, path),
             &Type::Struct(id) => self.fields(&schema.structure(id).fields, path),
-            // An optional enum or union keeps nil as tag 0; anything else takes a presence bit.
-            &Type::Optional(inner) => match *schema.ty(inner) {
-                Type::Enum(id) => {
-                    let count = schema.enumeration(id).values.len() as u64;
-                    leaf(self, Codec::Enum { id, optional: true }, count)
-                }
-                Type::Union(id) => self.union(id, true, path),
-                Type::Bool
-                | Type::Int { .. }
-                | Type::Float { .. }
-                | Type::Vector { .. }
-                | Type::Real { .. }
-                | Type::RealVector
-                | Type::Rotation { .. }
-                | Type::Unit { .. }
-                | Type::CFrame { .. }
-                | Type::Struct(_)
-                | Type::Optional(_)
-                | Type::Array { .. }
-                | Type::Map { .. }
-                | Type::String(_)
-                | Type::Ascii(_)
-                | Type::Buffer(_)
-                | Type::Instance { .. }
-                | Type::Handle => {
-                    let present = self.leaf(LeafKind::Presence, 1, path)?;
-                    let node = self.node(0, path, |builder, base| builder.add(inner, base))?;
-                    Ok(self.tail(Tail::Optional { path, present, node, delta: false }))
-                }
-            },
-            &Type::Array { element, bounds, form } => {
-                let count = self.count(bounds, ARRAY_K, path)?;
-                self.trail.push("[]");
-                let base = self.path(None, None);
-                let node = self.node(0, base, |builder, base| builder.add(element, base))?;
-                let element_node = self.layout.node(node);
-                let holds_instance = self.layout.tails(node).iter().any(|tail| matches!(tail, Tail::Instance { .. }));
-                if element_node.min_bits == 0 && !holds_instance {
-                    return Err(self.fail(LayoutError::EmptyElement));
-                }
-                let element_bits = u64::from(element_node.min_bits);
-                // A sorted list sends gaps, and a list of columns or a view reads its items one by
-                // one, so none of them is chunked.
-                let mut chunk = None;
-                if !form.sorted
-                    && !form.columns
-                    && !form.view
-                    && let ([leaf], true) = (self.layout.leaves(node), self.layout.tails(node).is_empty())
-                    && leaf.is_placed()
-                {
-                    chunk = Chunk::new(leaf.check_max.unwrap_or_else(|| mask(leaf.bits)));
-                }
-                self.trail.pop();
-                // A view finds an item by its position alone: each takes the same bits.
-                if form.view && !self.layout.tails(node).is_empty() {
-                    return Err(self.fail(LayoutError::ViewElement));
-                }
-                if let Count::Fixed(fixed) = count {
-                    let fixed = u64::from(fixed);
-                    let bits = if form.sorted {
-                        // The first item whole, the gaps' order, then a bit at least per gap.
-                        match fixed {
-                            0 => 0,
-                            _ => element_bits + u64::from(SORTED_K_BITS) + (fixed - 1),
-                        }
-                    } else {
-                        match chunk {
-                            Some(chunk) => chunk.bits_for_count(fixed),
-                            None => fixed * element_bits,
-                        }
-                    };
-                    self.add_min_bits(bits)?;
-                }
-                let floats = self
-                    .layout
-                    .leaves(node)
-                    .iter()
-                    .any(|leaf| matches!(leaf.kind, LeafKind::Value(Codec::F32 | Codec::F64 { .. })));
-                let long = count.max().is_none_or(|max| u64::from(max) * element_bits >= MIN_PADDED_BITS);
-                let padded = self.may_pad
-                    && !form.sorted
-                    && !form.view
-                    && (long || floats)
-                    && chunk.is_none()
-                    && self.layout.tails(node).is_empty()
-                    && element_bits > 0
-                    && (element_bits.is_multiple_of(8) || self.layout.packs_bools(count, node));
-                Ok(self.tail(Tail::Array { path, count, element: node, chunk, padded, form }))
-            }
+            &Type::Optional(inner) => self.optional(inner, path),
+            &Type::Array { element, bounds, form } => self.list(element, bounds, form, path),
             Type::Instance { class } => {
                 Ok(self.tail(Tail::Instance { path, kind: InstanceKind::Instance { class: class.as_deref() } }))
             }
@@ -576,6 +469,121 @@ impl<'a> Builder<'a> {
             &Type::Ascii(bounds) => self.bytes(bounds, BytesKind::Ascii, path),
             &Type::Buffer(bounds) => self.bytes(bounds, BytesKind::Buffer, path),
         }
+    }
+
+    /// An optional value. An optional enum or union keeps nil as tag 0; anything else takes a
+    /// presence bit, and its value is a node of its own sent when the bit is set.
+    fn optional(&mut self, inner: TypeId, path: PathId) -> Result<ShapeId, Error> {
+        match *self.schema.ty(inner) {
+            Type::Enum(id) => {
+                let count = self.schema.enumeration(id).values.len() as u64;
+                let slot = self.leaf(LeafKind::Value(Codec::Enum { id, optional: true }), count, path)?;
+                Ok(self.shape(Shape::Leaf(slot)))
+            }
+            Type::Union(id) => self.union(id, true, path),
+            Type::Bool
+            | Type::Int { .. }
+            | Type::Float { .. }
+            | Type::Vector { .. }
+            | Type::Real { .. }
+            | Type::RealVector
+            | Type::Rotation { .. }
+            | Type::Unit { .. }
+            | Type::CFrame { .. }
+            | Type::Struct(_)
+            | Type::Optional(_)
+            | Type::Array { .. }
+            | Type::Map { .. }
+            | Type::String(_)
+            | Type::Ascii(_)
+            | Type::Buffer(_)
+            | Type::Instance { .. }
+            | Type::Handle => {
+                let present = self.leaf(LeafKind::Presence, 1, path)?;
+                let node = self.node(0, path, |builder, base| builder.add(inner, base))?;
+                Ok(self.tail(Tail::Optional { path, present, node, delta: false }))
+            }
+        }
+    }
+
+    /// A list of `element`s: its count, then a node per item. Decides whether its items are
+    /// chunked or padded.
+    fn list(&mut self, element: TypeId, bounds: Bounds, form: ListForm, path: PathId) -> Result<ShapeId, Error> {
+        let count = self.count(bounds, ARRAY_K, path)?;
+        self.trail.push("[]");
+        let base = self.path(None, None);
+        let node = self.node(0, base, |builder, base| builder.add(element, base))?;
+        let element_node = self.layout.node(node);
+        let holds_instance = self.layout.tails(node).iter().any(|tail| matches!(tail, Tail::Instance { .. }));
+        if element_node.min_bits == 0 && !holds_instance {
+            return Err(self.fail(LayoutError::EmptyElement));
+        }
+        let element_bits = u64::from(element_node.min_bits);
+        // A list of one small leaf may be chunked. A sorted list sends gaps, and a list of columns
+        // or a view reads its items one by one, so none of them is.
+        let chunks = !form.sorted && !form.columns && !form.view && self.layout.tails(node).is_empty();
+        let chunk = match self.layout.leaves(node) {
+            [leaf] if chunks && leaf.is_placed() => Chunk::new(leaf.check_max.unwrap_or_else(|| mask(leaf.bits))),
+            _ => None,
+        };
+        self.trail.pop();
+        // A view finds an item by its position alone: each takes the same bits.
+        if form.view && !self.layout.tails(node).is_empty() {
+            return Err(self.fail(LayoutError::ViewElement));
+        }
+        if let Count::Fixed(fixed) = count {
+            let fixed = u64::from(fixed);
+            let bits = if form.sorted {
+                // The first item whole, the gaps' order, then a bit at least per gap.
+                match fixed {
+                    0 => 0,
+                    _ => element_bits + u64::from(SORTED_K_BITS) + (fixed - 1),
+                }
+            } else {
+                match chunk {
+                    Some(chunk) => chunk.bits_for_count(fixed),
+                    None => fixed * element_bits,
+                }
+            };
+            self.add_min_bits(bits)?;
+        }
+        let padded = chunk.is_none() && !form.sorted && !form.view && self.pads(count, node);
+        Ok(self.tail(Tail::Array { path, count, element: node, chunk, padded, form }))
+    }
+
+    /// Whether a list of `element`s, neither chunked, sorted nor a view, is padded: outside a
+    /// map, of items of whole bytes or of bools packed a byte at a time, and either long
+    /// (`MIN_PADDED_BITS`) or of floats.
+    fn pads(&self, count: Count, element: NodeId) -> bool {
+        let layout = &self.layout;
+        let element_bits = u64::from(layout.node(element).min_bits);
+        let whole_bytes = element_bits > 0
+            && layout.tails(element).is_empty()
+            && (element_bits.is_multiple_of(8) || layout.packs_bools(count, element));
+        let floats = layout
+            .leaves(element)
+            .iter()
+            .any(|leaf| matches!(leaf.kind, LeafKind::Value(Codec::F32 | Codec::F64 { .. })));
+        let long = count.max().is_none_or(|max| u64::from(max) * element_bits >= MIN_PADDED_BITS);
+        self.may_pad && whole_bytes && (long || floats)
+    }
+
+    /// A map: its count, then a node per key and per value. Nothing inside a map is padded.
+    fn map(&mut self, key: TypeId, value: TypeId, bounds: Bounds, path: PathId) -> Result<ShapeId, Error> {
+        let count = self.count(bounds, ARRAY_K, path)?;
+        let may_pad = std::mem::replace(&mut self.may_pad, false);
+        let key = self.entry(key, "[key]");
+        let value = self.entry(value, "[value]");
+        self.may_pad = may_pad;
+        let (key, value) = (key?, value?);
+        let entry_bits = self.layout.node(key).min_bits + self.layout.node(value).min_bits;
+        if entry_bits == 0 {
+            return Err(self.fail(LayoutError::EmptyElement));
+        }
+        if let Count::Fixed(fixed) = count {
+            self.add_min_bits(u64::from(fixed) * u64::from(entry_bits))?;
+        }
+        Ok(self.tail(Tail::Map { path, count, key, value }))
     }
 }
 
@@ -613,7 +621,7 @@ mod tests {
     fn heads_pack_after_the_event_id() {
         let schema = parse("event A from Server { X: u18, F: bool, Y: u14 } event B from Server {}").expect("valid");
         let layout = layout(&schema).expect("lays out");
-        assert_eq!([0, 1, 2].map(|symbol| layout.channels[0].ids.code(symbol).1), [1, 2, 2]);
+        assert_eq!([0, 1, 2].map(|symbol| layout.channels[0].ids.code(symbol).width), [1, 2, 2]);
         let node = layout.channels[0].events[0].node;
         let positions: Vec<(u32, u32)> = layout.leaves(node).iter().map(|leaf| (leaf.position, leaf.bits)).collect();
         // The flag and X fill as much of the first word as fits, the flag first; Y crosses.

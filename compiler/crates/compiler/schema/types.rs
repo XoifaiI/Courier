@@ -44,8 +44,9 @@ impl Bounds {
     }
 }
 
-/// What a list's attributes say of it. A server refuses a client's list that breaks `@sorted`
-/// or `@distinct`, and a sorted list is sent as the gaps between its items. A list of structs
+/// What a list's attributes say of it. A writer refuses a list that breaks `@sorted` or
+/// `@distinct`, and a server refuses one from a client; a sorted list is sent as the gaps
+/// between its items. A list of structs
 /// with `@soa` is held as a struct of lists, `columns`, and sent as any other list. A list
 /// with `@view` reaches its receiver as a `view` that reads each item when asked.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -62,6 +63,8 @@ pub const DEFAULT_WEIGHT: f64 = 1.0;
 pub const HOT_WEIGHT: f64 = 32.0;
 /// The weight `@cold` gives.
 pub const COLD_WEIGHT: f64 = 1.0 / 32.0;
+/// The largest weight `@weight(N)` may give.
+pub const MAX_WEIGHT: f64 = 1_000_000.0;
 
 /// The largest span of a sorted list's items, `max - min`: below 2^31, so a gap and the
 /// Exp-Golomb code's offset fit one 32-bit word.

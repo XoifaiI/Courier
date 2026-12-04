@@ -7,24 +7,29 @@
 //! `ByteCursor`. Each kind of tail is read by the module named for it; `frame.rs` holds the
 //! loop that reads a whole frame.
 
-use crate::codegen::pieces::Piece;
 use std::cell::Cell;
 use std::ops::Range;
 
 use super::delta::delta_fields;
 use super::head::FirstWord;
+use super::maps::MapEntry;
 use super::segments::{HeadSize, reach, read_segments};
-use super::values::{Check, LimitRun, any_non_finite};
+use super::values::{Check, LeafRead, LimitRun, any_non_finite};
 use super::whole::Direct;
 use super::{HeadCheck, align_cursor};
 use crate::codegen::emitter::Emitter;
 use crate::codegen::luau_types::sender_type;
-use crate::codegen::module::{Mode, Storage};
+use crate::codegen::options::{Mode, Storage};
+use crate::codegen::pieces::Piece;
 use crate::layout::{Codec, EventLayout, LeafKind, LeafSlot, NodeId, Shape, ShapeId, Tail};
 use crate::luau::builtins::{CFRAME_NEW, ERROR, RSHIFT, VECTOR3_NEW};
-use crate::luau::{Block, Compile, Entry, ExprId, Name, Parameter, Stmt, TableStyle, assign, increase, local, when};
+use crate::luau::{
+    Block, Branch, Compile, Entry, ExprId, Name, Stmt, TableStyle, TypedName, assign, increase, local, when, when_else,
+};
 use crate::schema::{RESULT_OK, Role, Side, UNION_TAG};
 
+/// What the readers of one side's frames generate their code from, and the state they keep
+/// while they do.
 pub struct Reader<'f, 'e, 'a> {
     pub(super) emitter: &'f Emitter<'e, 'a>,
     /// The side that sent the frames.
@@ -112,6 +117,7 @@ fn axis_of(vectors: &[[LeafSlot; 3]], slot: usize) -> Option<usize> {
     vectors.iter().find_map(|axes| axes.iter().position(|axis| axis.0 as usize == slot))
 }
 
+/// The name of `event`'s reader: `ReadHit`.
 pub(super) fn reader_name<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout) -> Name<'a> {
     emitter.ast.symbol("reader", format!("Read{}", emitter.schema.events[event.event].name))
 }
@@ -125,11 +131,13 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         self.emitter.ast.fixed("Cursor")
     }
 
+    /// The byte the cursor is in.
     pub(super) fn cursor_byte(&self) -> ExprId {
         let ast = self.emitter.ast;
         ast.invoke(RSHIFT, [self.cursor(), ast.number(3)])
     }
 
+    /// The frame being read.
     pub(super) fn source(&self) -> ExprId {
         self.emitter.ast.fixed("Source")
     }
@@ -316,10 +324,10 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         let leaves = self.emitter.layout.leaves(node);
         let declared = leaves.iter().zip(&locals.leaves).enumerate().filter_map(|(slot, (leaf, name))| {
             match axis_of(vectors, slot) {
-                Some(0) => Some((*name, "Vector3".into())),
+                Some(0) => Some(TypedName::new(*name, "Vector3")),
                 Some(_) => None,
                 None if self.direct(context, leaf) == Some(Direct::F64) => None,
-                None => Some((*name, self.leaf_type(leaf))),
+                None => Some(TypedName::new(*name, self.leaf_type(leaf))),
             }
         });
         Stmt::Declare(declared.collect())
@@ -393,7 +401,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
                 }
                 _ => None,
             };
-            if let Some((statements, Some(Check::Limit(limit)))) = read {
+            if let Some(LeafRead { statements, check: Some(Check::Limit(limit)) }) = read {
                 if !run.joins(limit) {
                     end_run(&mut body, &mut run, &mut run_reads);
                 }
@@ -402,7 +410,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
                 continue;
             }
             end_run(&mut body, &mut run, &mut run_reads);
-            if let Some((statements, check)) = read {
+            if let Some(LeafRead { statements, check }) = read {
                 if let Some(Check::Finite(float)) = check {
                     floats.push(float);
                 }
@@ -450,14 +458,14 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
                     body.push(assign(ast.name(value), read));
                     let present = ast.name(locals.leaves[present.0 as usize]);
                     if *delta {
-                        out.push(Stmt::If(vec![(present, body)], Some(self.kept_value(*path, value))));
+                        out.push(when_else(present, body, self.kept_value(*path, value)));
                     } else {
                         out.push(when(present, body));
                     }
                 }
                 Tail::Map { count, key, value: entry, .. } => {
                     let total = self.count_read(*count, locals, out);
-                    self.read_map(context, *count, (*key, *entry), total, value, out);
+                    self.read_map(context, *count, MapEntry { key: *key, value: *entry }, total, value, out);
                 }
                 Tail::Array { count, element, form, .. } if form.view => {
                     let total = self.count_read(*count, locals, out);
@@ -525,16 +533,16 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         body.push(Stmt::Return(vec![self.cursor(), ast.fixed("ByteCursor"), instance_cursor]));
 
         let mut parameters = vec![
-            Parameter::new(Name::Fixed("Source"), "buffer"),
-            Parameter::new(Name::Fixed("Cursor"), "number"),
-            Parameter::new(Name::Fixed("ByteCursor"), "number"),
+            TypedName::new(Name::Fixed("Source"), "buffer"),
+            TypedName::new(Name::Fixed("Cursor"), "number"),
+            TypedName::new(Name::Fixed("ByteCursor"), "number"),
         ];
         if instances {
-            parameters.push(Parameter::new(Name::Fixed("Instances"), "{ any }"));
-            parameters.push(Parameter::new(Name::Fixed("InstanceCursor"), "number"));
+            parameters.push(TypedName::new(Name::Fixed("Instances"), "{ any }"));
+            parameters.push(TypedName::new(Name::Fixed("InstanceCursor"), "number"));
         }
         if self.from == Side::Client {
-            parameters.push(Parameter::new(Name::Fixed("Sender"), sender_type(self.mode)));
+            parameters.push(TypedName::new(Name::Fixed("Sender"), sender_type(self.mode)));
         }
         let name = reader_name(emitter, event);
         Stmt::Function {
@@ -577,12 +585,13 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
                     &vectors,
                 ));
                 body.extend(self.deliver(event, values, Stmt::Call));
-                (ast.eq(tag, ast.number(position as u32)), body)
+                Branch { condition: ast.eq(tag, ast.number(position as u32)), body }
             })
             .collect();
-        out.push(Stmt::If(branches, None));
+        out.push(Stmt::If { branches, otherwise: None });
     }
 
+    /// Whether the node, or a node inside it, holds an Instance.
     pub(super) fn has_instances(&self, node: NodeId) -> bool {
         self.emitter.layout.any_tail(node, &|tail| matches!(tail, Tail::Instance { .. }))
     }

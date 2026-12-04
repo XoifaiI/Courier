@@ -17,7 +17,7 @@ use common::{Execution, SHIMS, run_in, with_test_globals};
 
 use courier_compiler::codegen::{Mode, Options, Runtime};
 use courier_compiler::compile_schema;
-use courier_compiler::schema::parse_unit;
+use courier_compiler::schema::{SourceFile, parse_unit};
 
 const HARNESS: &str = include_str!("api/harness.luau");
 const ROBLOX: &str = include_str!("api/roblox.luau");
@@ -53,7 +53,7 @@ fn with_engine(file: &str, stand_in: &str) -> String {
 
 #[test]
 fn a_server_and_a_client_talk_through_the_runtime() {
-    let schema = parse_unit(&[("Api.courier", SCHEMA)]).expect("the schema parses");
+    let schema = parse_unit(&[SourceFile::new("Api.courier", SCHEMA)]).expect("the schema parses");
     let options = Options { mode: Mode::Api, runtime: Runtime::Bundled };
     let files = compile_schema(&schema, &options).expect("the schema compiles");
 

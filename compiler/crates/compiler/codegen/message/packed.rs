@@ -26,10 +26,24 @@ enum Strings<'a> {
     Copied,
 }
 
+/// One of the nodes side by side in a packed item, such as a map entry's key, and where it is
+/// written.
+#[derive(Clone, Copy)]
+pub(super) struct ItemPart<'c> {
+    pub(super) node: NodeId,
+    pub(super) context: Context<'c>,
+}
+
+/// One packed item's statements, and the terms whose sum is its packed value.
+struct PackedItem<'a> {
+    statements: Block<'a>,
+    terms: Vec<ExprId>,
+}
+
 /// The items of a packed list being written.
 struct Packing<'n, 'a> {
     /// The nodes side by side in each item.
-    nodes: &'n [(NodeId, Context<'n>)],
+    parts: &'n [ItemPart<'n>],
     strings: Strings<'a>,
     /// The local holding where the list's bits end.
     end: Name<'a>,
@@ -63,6 +77,7 @@ impl<'a> Writer<'_, '_, 'a> {
             && nodes.iter().all(|node| layout.groups(*node).is_empty() && has_fixed_head(layout, *node))
     }
 
+    /// A list of items with no tails, each added to the word accumulator in turn.
     pub(super) fn write_packed(&self, element: NodeId, items: &Items<'a>, context: Context) -> Block<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let bits = emitter.layout.node(element).bits;
@@ -83,10 +98,14 @@ impl<'a> Writer<'_, '_, 'a> {
     }
 
     /// Strings are gathered for one `table.concat` unless an item also holds a buffer.
-    fn where_strings_go(&self, nodes: &[(NodeId, Context)], string_count: u32) -> Strings<'a> {
+    fn where_strings_go(&self, parts: &[ItemPart], string_count: u32) -> Strings<'a> {
         let emitter = self.emitter;
-        let holds_buffer = nodes.iter().any(|(node, _)| {
-            emitter.layout.tails(*node).iter().any(|tail| matches!(tail, Tail::Bytes { kind: BytesKind::Buffer, .. }))
+        let holds_buffer = parts.iter().any(|part| {
+            emitter
+                .layout
+                .tails(part.node)
+                .iter()
+                .any(|tail| matches!(tail, Tail::Bytes { kind: BytesKind::Buffer, .. }))
         });
         if string_count == 0 || holds_buffer {
             return Strings::Copied;
@@ -128,12 +147,12 @@ impl<'a> Writer<'_, '_, 'a> {
     }
 
     /// One item's statements, and the terms whose sum is its packed value.
-    fn packed_item(&self, packing: &Packing<'_, 'a>) -> (Block<'a>, Vec<ExprId>) {
+    fn packed_item(&self, packing: &Packing<'_, 'a>) -> PackedItem<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let mut item = Vec::new();
         let mut terms = Vec::new();
         let mut shift = 0;
-        for &(node, context) in packing.nodes {
+        for &ItemPart { node, context } in packing.parts {
             let node_bits = emitter.layout.node(node).bits;
             item.extend(emitter.scope(emitter.layout.node(node).base, || {
                 let locals = WriteLocals::new(emitter, node);
@@ -151,7 +170,7 @@ impl<'a> Writer<'_, '_, 'a> {
             }));
             shift += node_bits;
         }
-        (item, terms)
+        PackedItem { statements: item, terms }
     }
 
     /// A list of items of `bits` each, `items_per_step` of them per loop step, summed before they
@@ -167,7 +186,7 @@ impl<'a> Writer<'_, '_, 'a> {
     ) -> Block<'a> {
         let factor = items_per_step(bits);
         let (emitter, ast) = (self.emitter, self.emitter.ast);
-        let base = emitter.layout.node(packing.nodes[0].0).base;
+        let base = emitter.layout.node(packing.parts[0].node).base;
         let step = emitter.temp('P');
         let mut body = Vec::new();
         let mut words = Vec::new();
@@ -178,9 +197,9 @@ impl<'a> Writer<'_, '_, 'a> {
             let last = ast.mul(ast.name(step), ast.number(factor));
             let index = if back == 0.0 { last } else { ast.minus(last, back) };
             body.push(local(each, ast.index(emitter.read(items.path), index)));
-            let (code, terms) = self.packed_item(packing);
-            body.extend(code);
-            let value = ast.sum(terms);
+            let item = self.packed_item(packing);
+            body.extend(item.statements);
+            let value = ast.sum(item.terms);
             let weight = (1u64 << (at * bits)) as f64;
             words.push(if at == 0 { value } else { ast.mul(value, ast.number(weight)) });
         }
@@ -210,9 +229,9 @@ impl<'a> Writer<'_, '_, 'a> {
             || ast.invoke(TABLE_CONCAT, [ast.name(scratch), ast.string(String::new()), ast.number(1), all_strings]);
         let used = || ast.sub(ast.name(top), ast.fixed("Top"));
         let maxima: Vec<u32> = packing
-            .nodes
+            .parts
             .iter()
-            .flat_map(|(node, _)| emitter.layout.tails(*node))
+            .flat_map(|part| emitter.layout.tails(part.node))
             .filter_map(|tail| match tail {
                 Tail::Bytes { count, .. } if !matches!(count, Count::Fixed(0)) => count.max(),
                 Tail::Bytes { .. }
@@ -248,7 +267,7 @@ impl<'a> Writer<'_, '_, 'a> {
         when(ast.lt(ast.fixed("Top"), ast.name(top)), written)
     }
 
-    /// Writes `total` items, each made of `nodes` side by side (a map entry is its key and
+    /// Writes `total` items, each made of `parts` side by side (a map entry is its key and
     /// value), packed, with their strings. `iterate` wraps one item's statements in the loop
     /// over the items. A list (`items`) of very small items packs several per loop step.
     ///
@@ -256,18 +275,18 @@ impl<'a> Writer<'_, '_, 'a> {
     /// `table.concat` after the loop.
     pub(super) fn write_packed_with_strings(
         &self,
-        nodes: &[(NodeId, Context)],
+        parts: &[ItemPart],
         total: ExprId,
         items: Option<&Items<'a>>,
         iterate: impl FnOnce(Block<'a>) -> Stmt<'a>,
     ) -> Block<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
-        let bits: u32 = nodes.iter().map(|(node, _)| emitter.layout.node(*node).bits).sum();
+        let bits: u32 = parts.iter().map(|part| emitter.layout.node(part.node).bits).sum();
         let end = emitter.temp('H');
         let word = Accumulator::new(self);
-        let string_count: u32 = nodes.iter().map(|(node, _)| string_count(emitter.layout.tails(*node))).sum();
-        let packing = Packing { nodes, strings: self.where_strings_go(nodes, string_count), end };
-        let (mut item, terms) = self.packed_item(&packing);
+        let string_count: u32 = parts.iter().map(|part| string_count(emitter.layout.tails(part.node))).sum();
+        let packing = Packing { parts, strings: self.where_strings_go(parts, string_count), end };
+        let PackedItem { statements: mut item, terms } = self.packed_item(&packing);
 
         let mut out = vec![
             local(end, ast.add(self.cursor(), ast.mul(total, ast.number(bits)))),
@@ -293,7 +312,7 @@ impl<'a> Writer<'_, '_, 'a> {
         item.extend(word.add(self, ast.sum(terms), ast.number((1u64 << bits) as f64), ast.number(bits)));
         let mut block = word.open(self);
         match items {
-            Some(items) if items_per_step(bits) >= 2 && nodes.len() == 1 => {
+            Some(items) if items_per_step(bits) >= 2 && parts.len() == 1 => {
                 block.extend(self.several_per_step(&packing, items, total, bits, item, word));
             }
             Some(_) | None => block.push(iterate(item)),

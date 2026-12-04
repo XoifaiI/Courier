@@ -13,14 +13,16 @@ use crate::luau::{BinOp, Block, Name, Stmt, assign, increase, local, when};
 use crate::schema::Side;
 
 impl<'a> Writer<'_, '_, 'a> {
+    /// Adds the instance at `path` to the list beside the buffer: its handle, made the first
+    /// time it is sent, or the empty handle for nil.
     pub(super) fn write_instance(&self, path: PathId, kind: InstanceKind) -> Block<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let value = match kind {
             InstanceKind::Instance { .. } => {
-                let cached = ast.index(self.emitter.piece(Piece::Handles), emitter.read(path));
-                ast.or(cached, self.emitter.call(Piece::NewHandle, [emitter.read(path)]))
+                let cached = ast.index(emitter.piece(Piece::Handles), emitter.read(path));
+                ast.or(cached, emitter.call(Piece::NewHandle, [emitter.read(path)]))
             }
-            InstanceKind::Handle => ast.or(emitter.read(path), self.emitter.piece(Piece::EmptyHandle)),
+            InstanceKind::Handle => ast.or(emitter.read(path), emitter.piece(Piece::EmptyHandle)),
         };
         vec![
             increase(ast.fixed("InstanceCount"), ast.number(1)),

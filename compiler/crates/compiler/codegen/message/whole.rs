@@ -50,6 +50,7 @@ impl Direct {
         }
     }
 
+    /// The buffer function that writes it.
     pub(super) fn write(self) -> &'static str {
         match self {
             Direct::U8 => WRITEU8,
@@ -61,6 +62,7 @@ impl Direct {
         }
     }
 
+    /// The buffer function that reads it.
     pub(super) fn read(self) -> &'static str {
         match self {
             Direct::U8 => READU8,
@@ -82,6 +84,19 @@ const BUFFER_VECTORS: bool = false;
 /// three f32s in a row.
 fn whole_vectors(layout: &Layout, node: NodeId) -> Vec<[LeafSlot; 3]> {
     if BUFFER_VECTORS { layout.byte_vectors(node) } else { Vec::new() }
+}
+
+/// A vector written whole: its axes, and the local that sums `vector * 0` over the list.
+#[derive(Debug, Clone, Copy)]
+struct WholeVector<'a> {
+    axes: [LeafSlot; 3],
+    sum: Name<'a>,
+}
+
+/// The loop that reads a list four bytes at a time, and how many items it reads.
+pub(super) struct WordLoop<'a> {
+    pub(super) body: Stmt<'a>,
+    pub(super) done: ExprId,
 }
 
 /// Whether a leaf is an int that wraps over all of its 8, 16 or 32 bits, so its stored number
@@ -108,6 +123,7 @@ impl<'a> Writer<'_, '_, 'a> {
         (leaves.len() == 1 || floats || raw).then_some(writes)
     }
 
+    /// The path of the vector whose axes are `axes`.
     fn vector_path(&self, element: NodeId, axes: &[LeafSlot; 3]) -> PathId {
         let axis = self.emitter.layout.leaf(element, axes[0]).path;
         self.emitter.layout.path(axis).parent.expect("an axis is a field of its vector")
@@ -121,16 +137,16 @@ impl<'a> Writer<'_, '_, 'a> {
         element: NodeId,
         writes: &[Direct],
         byte: Name<'a>,
-        vectors: &[([LeafSlot; 3], Name<'a>)],
+        vectors: &[WholeVector<'a>],
         context: Context,
     ) -> Block<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let bytes = emitter.layout.node(element).bits / 8;
         emitter.scope(emitter.layout.node(element).base, || {
             let locals = WriteLocals::new(emitter, element);
-            let first_axis = |slot: usize| vectors.iter().any(|(axes, _)| axes[0].0 as usize == slot);
+            let first_axis = |slot: usize| vectors.iter().any(|vector| vector.axes[0].0 as usize == slot);
             let other_axis =
-                |slot: usize| vectors.iter().any(|(axes, _)| axes[1..].iter().any(|axis| axis.0 as usize == slot));
+                |slot: usize| vectors.iter().any(|vector| vector.axes[1..].iter().any(|axis| axis.0 as usize == slot));
             let mut out = self.early_values(element, &locals, context);
             let scalar = |slot: usize| !first_axis(slot) && !other_axis(slot);
             out.extend(self.store_leaves(
@@ -139,14 +155,14 @@ impl<'a> Writer<'_, '_, 'a> {
                 context,
                 Stores { include: &scalar, predeclared: &[], raw: true },
             ));
-            for (axes, sum) in vectors {
-                let vector = locals.leaves[axes[0].0 as usize];
+            for whole in vectors {
+                let vector = locals.leaves[whole.axes[0].0 as usize];
                 out.push(Stmt::Local {
                     name: vector,
                     ty: Some("Vector3".into()),
-                    value: Some(emitter.read(self.vector_path(element, axes))),
+                    value: Some(emitter.read(self.vector_path(element, &whole.axes))),
                 });
-                out.push(increase(ast.name(*sum), ast.mul(ast.name(vector), ast.number(0))));
+                out.push(increase(ast.name(whole.sum), ast.mul(ast.name(vector), ast.number(0))));
             }
             let leaves = emitter.layout.leaves(element);
             let mut order: Vec<usize> =
@@ -165,6 +181,7 @@ impl<'a> Writer<'_, '_, 'a> {
         })
     }
 
+    /// A padded list of items written with buffer calls, leaf by leaf.
     pub(super) fn write_whole(
         &self,
         element: NodeId,
@@ -174,19 +191,25 @@ impl<'a> Writer<'_, '_, 'a> {
     ) -> Block<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let byte = emitter.temp('B');
-        let vectors: Vec<([LeafSlot; 3], Name<'a>)> =
-            whole_vectors(emitter.layout, element).into_iter().map(|axes| (axes, emitter.temp('A'))).collect();
+        let vectors: Vec<WholeVector<'a>> = whole_vectors(emitter.layout, element)
+            .into_iter()
+            .map(|axes| WholeVector { axes, sum: emitter.temp('A') })
+            .collect();
         let mut body = vec![items.fetch(self)];
         body.extend(self.write_whole_item(element, writes, byte, &vectors, context));
         let mut block = vec![local(byte, ast.floor_div(self.cursor(), ast.number(8)))];
-        for (_, sum) in &vectors {
-            block.push(Stmt::Local { name: *sum, ty: Some("Vector3".into()), value: Some(ast.fixed(VECTOR3_ZERO)) });
+        for vector in &vectors {
+            block.push(Stmt::Local {
+                name: vector.sum,
+                ty: Some("Vector3".into()),
+                value: Some(ast.fixed(VECTOR3_ZERO)),
+            });
         }
         block.push(Stmt::For { variable: items.position, from: ast.number(1), to: items.total, body });
-        for (axes, sum) in &vectors {
-            let place = self.place(context, self.vector_path(element, axes));
+        for vector in &vectors {
+            let place = self.place(context, self.vector_path(element, &vector.axes));
             let message = format!("Courier: {place} must have finite components, not NaN or infinity");
-            block.push(when(ast.ne(ast.name(*sum), ast.fixed(VECTOR3_ZERO)), vec![self.fail(message)]));
+            block.push(when(ast.ne(ast.name(vector.sum), ast.fixed(VECTOR3_ZERO)), vec![self.fail(message)]));
         }
         let bits = emitter.layout.node(element).bits;
         vec![Stmt::Do(block), increase(self.cursor(), ast.mul(items.total, ast.number(bits)))]
@@ -274,8 +297,8 @@ impl<'a> Reader<'_, '_, 'a> {
     }
 
     /// Reads a padded list of one-leaf items of one or two bytes four bytes at a time: one
-    /// `readu32`, split with shifts, checking the largest of each four once. Returns the loop
-    /// and how many items it reads; the caller reads the rest one at a time. One read rather
+    /// `readu32`, split with shifts, checking the largest of each four once. The caller reads
+    /// the items past the loop's one at a time. One read rather
     /// than one per item filled a list of 2000 bytes in 16.0 µs against 19.0 interpreted, and
     /// the same 2.8 µs natively.
     pub(super) fn read_by_word(
@@ -285,7 +308,7 @@ impl<'a> Reader<'_, '_, 'a> {
         total: ExprId,
         base: Name<'a>,
         list: Name<'a>,
-    ) -> (Stmt<'a>, ExprId) {
+    ) -> WordLoop<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let [leaf] = emitter.layout.leaves(element) else { panic!("an item read by word is one leaf") };
         let bits = leaf.bits;
@@ -325,6 +348,6 @@ impl<'a> Reader<'_, '_, 'a> {
         }
         let words = ast.floor_div(total, ast.number(factor));
         let done = ast.mul(words, ast.number(factor));
-        (Stmt::For { variable: step, from: ast.number(1), to: words, body: each_word }, done)
+        WordLoop { body: Stmt::For { variable: step, from: ast.number(1), to: words, body: each_word }, done }
     }
 }

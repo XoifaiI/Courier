@@ -6,18 +6,22 @@
 //! A refused message stops the loop: the function returns false and no later message of the
 //! frame is read.
 
+use std::ops::Range;
+
+use super::groups::GroupReads;
 use super::head::FirstWord;
 use super::read::{ReadContext, Reader, reader_name};
 use super::segments::is_wide;
 use super::values::{Limit, LimitRun, any_non_finite};
 use crate::codegen::declarations::handler_names;
 use crate::codegen::luau_types::sender_type;
-use crate::codegen::module::{Mode, Storage};
+use crate::codegen::options::{Mode, Storage};
 use crate::codegen::pieces::Piece;
-use crate::layout::{Channel, Codec, EventLayout, LeafKind, LeafSlot, Remote, mask};
+use crate::layout::{Channel, Codec, EventLayout, IdCode, LeafKind, LeafSlot, Remote, mask};
 use crate::luau::builtins::{BAND, BUFFER_COPY, BUFFER_CREATE, BUFFER_FILL, BUFFER_LEN, MAX, READU32, RSHIFT};
 use crate::luau::{
-    BinOp, Block, Compile, Entry, ExprId, Name, Parameter, Stmt, TableStyle, assign, increase, local, when,
+    BinOp, Block, Branch, Compile, Entry, ExprId, Name, Stmt, TableStyle, TypedName, assign, increase, local, when,
+    when_else,
 };
 use crate::schema::{DEFAULT_WEIGHT, Role, Side};
 
@@ -37,6 +41,7 @@ pub struct ChannelNames {
 }
 
 impl ChannelNames {
+    /// The names of `channel`'s reader and id table.
     pub fn of(channel: &Channel) -> ChannelNames {
         let (reader, ids) = match (channel.from, channel.remote) {
             (Side::Client, Remote::Reliable) => ("ReadReliableOnServer", "RELIABLE_ON_SERVER_IDS"),
@@ -49,6 +54,7 @@ impl ChannelNames {
 }
 
 impl<'a> Reader<'_, '_, 'a> {
+    /// The event's reader, as the frame loop calls it.
     fn reader_callee(&self, event: &EventLayout) -> ExprId {
         let ast = self.emitter.ast;
         let name: &'a str = &self.emitter.schema.events[event.event].name;
@@ -128,7 +134,7 @@ impl<'a> Reader<'_, '_, 'a> {
         out.extend(self.load_head(context, node, FirstWord::Loaded));
         let leaves = emitter.layout.leaves(node);
         let extract = |slot: LeafSlot| self.extract(context, &leaves[slot.0 as usize]);
-        let (reads, digits) = self.group_reads(node, extract, || self.refuse_in_loop(), None);
+        let GroupReads { statements: reads, digits } = self.group_reads(node, extract, || self.refuse_in_loop(), None);
         let mut values = Vec::new();
         let mut checks = Vec::new();
         let mut floats = Vec::new();
@@ -237,35 +243,42 @@ impl<'a> Reader<'_, '_, 'a> {
             if low == high {
                 return self.read_event(&channel.events[low - 1]);
             }
-            let branches = (low..high)
-                .map(|id| (ast.eq(ast.fixed("Tag"), ast.number(id as f64)), self.read_event(&channel.events[id - 1])))
-                .collect();
-            return vec![Stmt::If(branches, Some(self.read_event(&channel.events[high - 1])))];
+            // The branches first, as they are printed: reading an event names its temporaries.
+            let branches = self.event_branches(low..high, channel);
+            let otherwise = self.read_event(&channel.events[high - 1]);
+            return vec![Stmt::If { branches, otherwise: Some(otherwise) }];
         }
         let middle = (low + high) / 2;
         let lower = ast.binary(BinOp::Le, ast.fixed("Tag"), ast.number(middle as f64));
-        vec![Stmt::If(
-            vec![(lower, self.dispatch(low, middle, channel))],
-            Some(self.dispatch(middle + 1, high, channel)),
-        )]
+        vec![when_else(lower, self.dispatch(low, middle, channel), self.dispatch(middle + 1, high, channel))]
     }
 
     /// Picks the event `Tag` names: the events heavier than the default first, in turn, as the
     /// channel puts them first, then the rest by binary search.
     fn dispatch_heavy(&self, count: usize, channel: &Channel) -> Block<'a> {
-        let ast = self.emitter.ast;
         let schema = self.emitter.schema;
         let heavy =
             channel.events.iter().take_while(|event| schema.events[event.event].weight > DEFAULT_WEIGHT).count();
         if heavy == 0 || heavy >= count {
             return self.dispatch(1, count, channel);
         }
-        let branches = (1..=heavy)
-            .map(|id| (ast.eq(ast.fixed("Tag"), ast.number(id as f64)), self.read_event(&channel.events[id - 1])))
-            .collect();
-        vec![Stmt::If(branches, Some(self.dispatch(heavy + 1, count, channel)))]
+        let branches = self.event_branches(1..heavy + 1, channel);
+        let otherwise = self.dispatch(heavy + 1, count, channel);
+        vec![Stmt::If { branches, otherwise: Some(otherwise) }]
     }
 
+    /// `Tag == id then <read event id>`, for each id in `ids`.
+    fn event_branches(&self, ids: Range<usize>, channel: &Channel) -> Vec<Branch<'a>> {
+        let ast = self.emitter.ast;
+        ids.map(|id| Branch {
+            condition: ast.eq(ast.fixed("Tag"), ast.number(id as f64)),
+            body: self.read_event(&channel.events[id - 1]),
+        })
+        .collect()
+    }
+
+    /// The loop over a frame's messages: each reads the event id, stops at id 0 or when too few
+    /// bits are left for an id, and reads the message.
     fn frame_loop(&self, channel: &Channel) -> Stmt<'a> {
         let count = channel.events.len();
         assert!(count > 0, "a channel with no events is read by `empty_channel_reader`, which has no loop");
@@ -293,7 +306,7 @@ impl<'a> Reader<'_, '_, 'a> {
         ];
         body.extend(self.dispatch_heavy(count, channel));
         let more = ast.binary(BinOp::Le, ast.add(self.cursor(), ast.number(first)), self.bit_limit());
-        Stmt::While(more, body)
+        Stmt::While { condition: more, body }
     }
 
     /// Copies the frame into the scratch buffer `Source`. The scratch buffer is padded past
@@ -321,7 +334,7 @@ impl<'a> Reader<'_, '_, 'a> {
     /// Ids are a prefix code: the frequent events have short ids. The table maps every
     /// window of `bits` bits to the event its low bits start with; 0 ends the frame. Even
     /// codes need none: the window's low bits are the id.
-    fn id_table(&self, channel: &Channel) -> Option<(Name<'a>, Stmt<'a>)> {
+    fn id_table(&self, channel: &Channel) -> Option<Stmt<'a>> {
         let ids = &channel.ids;
         if ids.is_even() {
             return None;
@@ -329,22 +342,20 @@ impl<'a> Reader<'_, '_, 'a> {
         let ast = self.emitter.ast;
         let mut symbols = vec![0u32; 1 << ids.bits];
         for symbol in 0..=channel.events.len() as u32 {
-            let (code, bits) = ids.code(symbol);
+            let IdCode { code, width } = ids.code(symbol);
             let mut window = code;
             while window < 1 << ids.bits {
                 symbols[window as usize] = symbol;
-                window += 1 << bits;
+                window += 1 << width;
             }
         }
         let entries: Vec<Entry> =
             symbols.into_iter().map(|symbol| Entry { key: None, value: ast.number(symbol) }).collect();
-        let name = ChannelNames::of(channel).ids;
-        let table = Stmt::Local {
-            name: Name::Fixed(name),
+        Some(Stmt::Local {
+            name: Name::Fixed(ChannelNames::of(channel).ids),
             ty: Some("{ number }".into()),
             value: Some(ast.table(entries, TableStyle::OneLine)),
-        };
-        Some((Name::Fixed(name), table))
+        })
     }
 
     /// The reader of a channel no event goes over. The only frame of no messages `Finish` makes
@@ -356,15 +367,14 @@ impl<'a> Reader<'_, '_, 'a> {
             // Only a hostile peer sends here, and the check is one call either way.
             compile: Compile::Interpreted,
             name: Name::Fixed(ChannelNames::of(channel).reader),
-            parameters: vec![Parameter::new(Name::Fixed("Frame"), "buffer")],
+            parameters: vec![TypedName::new(Name::Fixed("Frame"), "buffer")],
             returns: Some("boolean".into()),
             body: vec![Stmt::Return(vec![is_empty])],
         }
     }
 
-    /// The reader of a channel with events. `ids` names the table from a long id to its event, if the
-    /// channel has one.
-    fn read_frame(&self, channel: &Channel, ids: Option<Name<'a>>) -> Stmt<'a> {
+    /// The reader of a channel with events.
+    fn read_frame(&self, channel: &Channel) -> Stmt<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         emitter.begin_function();
         let mut body = self.copy_frame();
@@ -379,8 +389,8 @@ impl<'a> Reader<'_, '_, 'a> {
             ));
             body.push(local(Name::Fixed("InstanceCursor"), ast.number(0)));
         }
-        if let Some(name) = ids {
-            body.push(local(Name::Fixed("Ids"), ast.name(name)));
+        if !channel.ids.is_even() {
+            body.push(local(Name::Fixed("Ids"), ast.fixed(ChannelNames::of(channel).ids)));
         }
         body.extend([
             local(Name::Fixed("Valid"), ast.boolean(true)),
@@ -392,11 +402,11 @@ impl<'a> Reader<'_, '_, 'a> {
             Stmt::Return(vec![ast.fixed("Valid")]),
         ]);
 
-        let mut parameters = vec![Parameter::new(Name::Fixed("Frame"), "buffer")];
+        let mut parameters = vec![TypedName::new(Name::Fixed("Frame"), "buffer")];
         if channel.from == Side::Client {
-            parameters.push(Parameter::new(Name::Fixed("Sender"), sender_type(self.mode)));
+            parameters.push(TypedName::new(Name::Fixed("Sender"), sender_type(self.mode)));
         }
-        parameters.push(Parameter::new(Name::Fixed("Received"), "{ any }?"));
+        parameters.push(TypedName::new(Name::Fixed("Received"), "{ any }?"));
         Stmt::Function {
             compile: Compile::Native,
             name: Name::Fixed(ChannelNames::of(channel).reader),
@@ -424,12 +434,11 @@ impl<'a> Reader<'_, '_, 'a> {
             }
         }
 
-        let table = self.id_table(channel);
-        if let Some((_, statement)) = &table {
-            out.push(statement.clone());
+        if let Some(table) = self.id_table(channel) {
+            out.push(table);
             out.push(Stmt::Blank);
         }
-        out.push(self.read_frame(channel, table.map(|(name, _)| name)));
+        out.push(self.read_frame(channel));
         out.push(Stmt::Blank);
         out
     }

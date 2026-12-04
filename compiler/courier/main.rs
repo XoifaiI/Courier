@@ -17,6 +17,7 @@ use std::process::ExitCode;
 use crate::command::Command;
 use crate::error::Error;
 
+/// Does what the arguments ask, and returns the exit code to end with.
 fn run() -> Result<ExitCode, Error> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match command::parse_command(arguments)? {

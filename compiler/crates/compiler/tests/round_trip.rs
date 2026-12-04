@@ -2,8 +2,7 @@
 //! to `round_trip/harness.luau`, which writes random messages, reads them back and compares,
 //! then feeds the readers damaged frames and checks that nothing invalid reaches a handler, and
 //! that each value a reader checks against its largest, in a head or a list, is refused one
-//! above it. The harness
-//! runs twice, interpreted and as native code, since the two can differ.
+//! above it. The harness runs twice, interpreted and as native code, since the two can differ.
 //!
 //! The harness `require`s the module as `common` prepares it, so the native run is native.
 //!
@@ -25,13 +24,14 @@ use common::{Execution, SHIMS, luau, run, schemas_folder, with_test_globals};
 use courier_compiler::codegen::{Mode, Options, Runtime};
 use courier_compiler::compile_schema;
 use courier_compiler::layout::{Codec, EventLayout, Layout, LeafKind, Tail, layout};
-use courier_compiler::schema::{Field, Schema, Side, Type, TypeId, parse_unit};
+use courier_compiler::schema::{Field, Schema, Side, SourceFile, Type, TypeId, parse_unit};
 
 const HARNESS: &str = include_str!("round_trip/harness.luau");
 
 const DEFAULT_SEED: u64 = 1;
 const DEFAULT_ROUNDS: u32 = 300;
 
+/// The Luau compiler: `LUAU_COMPILE`, or `luau-compile` on `PATH`.
 fn luau_compile() -> PathBuf {
     env::var_os("LUAU_COMPILE").map_or_else(|| PathBuf::from("luau-compile"), PathBuf::from)
 }
@@ -39,6 +39,7 @@ fn luau_compile() -> PathBuf {
 /// The machines native code is compiled for.
 const TARGETS: [&str; 2] = ["x64_ms", "a64"];
 
+/// The environment variable `name` as a number, or `default` when it is not set.
 fn setting<T: std::str::FromStr>(name: &str, default: T) -> T {
     match env::var(name) {
         Ok(text) => text.parse().unwrap_or_else(|_| panic!("{name} must be a number, got {text:?}")),
@@ -46,10 +47,12 @@ fn setting<T: std::str::FromStr>(name: &str, default: T) -> T {
     }
 }
 
+/// `value` as a Luau number that reads back exactly.
 fn number(value: f64) -> String {
     format!("{value:?}")
 }
 
+/// The fields as a Luau list the harness reads, each a `Name` and `Type`.
 fn fields(schema: &Schema, fields: &[Field]) -> String {
     let described: Vec<String> = fields
         .iter()
@@ -58,6 +61,7 @@ fn fields(schema: &Schema, fields: &[Field]) -> String {
     format!("{{ {} }}", described.join(", "))
 }
 
+/// A count's bounds as Luau table entries; no `Max` when there is no bound.
 fn bounds(min: u32, max: Option<u32>) -> String {
     match max {
         Some(max) => format!("Min = {min}, Max = {max}"),
@@ -174,6 +178,7 @@ fn limits(layout: &Layout, event: &EventLayout) -> String {
     )
 }
 
+/// Every event as a Luau list the harness reads: its name, side, fields and limits.
 fn events(schema: &Schema) -> String {
     let layout = layout(schema).expect("the test schema lays out");
     let described: Vec<String> = schema
@@ -204,6 +209,7 @@ fn events(schema: &Schema) -> String {
     format!("{{\n\t{}\n}}", described.join(",\n\t"))
 }
 
+/// The harness with the schema's events, the seed and the rounds above it.
 fn driver(name: &str, schema: &Schema, rounds: u32) -> String {
     let seed = setting("COURIER_SEED", DEFAULT_SEED);
     format!(
@@ -223,6 +229,7 @@ fn write_round_trip(folder: &Path, name: &str, schema: &Schema, generated: &str,
     harness
 }
 
+/// The text of the test schema `tests/schemas/<name>.courier`.
 fn load(name: &str) -> String {
     fs::read_to_string(schemas_folder().join(format!("{name}.courier"))).expect("the test schema exists")
 }
@@ -230,7 +237,7 @@ fn load(name: &str) -> String {
 /// Round trips a schema both ways and checks that all its generated code compiles natively.
 fn check(name: &str, source: &str) {
     let file_name = format!("{name}.courier");
-    let schema = parse_unit(&[(file_name.as_str(), source)]).expect("the test schema parses");
+    let schema = parse_unit(&[SourceFile::new(file_name.as_str(), source)]).expect("the test schema parses");
     let options = Options { mode: Mode::Codec, runtime: Runtime::Bundled };
     let files = compile_schema(&schema, &options).expect("the test schema compiles");
     let [generated] = files.as_slice() else { panic!("codec mode writes one file") };
@@ -245,6 +252,7 @@ fn check(name: &str, source: &str) {
     }
 }
 
+/// Runs the round trip of one codec, run as `execution` says.
 fn round_trip(name: &str, schema: &Schema, generated: &str, execution: Execution) {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("round_trip_{name}_{execution:?}"));
     let rounds = setting("COURIER_ROUNDS", DEFAULT_ROUNDS);
@@ -306,7 +314,7 @@ fn hundreds_of_events(count: u32) -> String {
 #[test]
 fn the_native_round_trip_runs_machine_code() {
     let source = load("Scalars");
-    let schema = parse_unit(&[("Scalars.courier", source.as_str())]).expect("the test schema parses");
+    let schema = parse_unit(&[SourceFile::new("Scalars.courier", source.as_str())]).expect("the test schema parses");
     let options = Options { mode: Mode::Codec, runtime: Runtime::Bundled };
     let files = compile_schema(&schema, &options).expect("the test schema compiles");
     let [generated] = files.as_slice() else { panic!("codec mode writes one file") };
@@ -377,7 +385,8 @@ fn bench() {
 #[test]
 fn hundreds() {
     let source = hundreds_of_events(HUNDREDS);
-    let schema = parse_unit(&[("Hundreds.courier", source.as_str())]).expect("the generated schema parses");
+    let schema =
+        parse_unit(&[SourceFile::new("Hundreds.courier", source.as_str())]).expect("the generated schema parses");
     let options = Options { mode: Mode::Api, runtime: Runtime::Bundled };
     let files = compile_schema(&schema, &options).expect("the generated schema compiles");
     assert!(

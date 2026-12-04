@@ -3,21 +3,30 @@
 
 use super::BITS_PAST_CURSOR;
 use super::HeadCheck;
+use super::packed::ItemPart;
 use super::read::{ReadContext, ReadLocals, Reader};
 use super::write::{Context, Writer};
 use crate::codegen::emitter::Binding;
 use crate::codegen::pieces::Piece;
 use crate::layout::{Count, Leaf, NodeId, PathId};
 use crate::luau::builtins::{BAND, COUNTLZ, MIN, READU32, RSHIFT, TABLE_CLONE};
-use crate::luau::{Block, ExprId, Name, Stmt, TableStyle, assign, increase, local, when};
+use crate::luau::{Block, ExprId, Name, Stmt, TableStyle, TypedName, assign, increase, local, when};
 
 /// A new map is cloned from a template already sized for its count, so it does not grow as
 /// entries arrive. Templates go up to `2 ^ MAP_POWER` entries, each made when a map first
 /// needs it: all of them are 65 KB.
 const MAP_POWER: u32 = 10;
 
+/// The power of two at or above `value`, as its exponent.
 fn ceil_log2(value: u32) -> u32 {
     32 - (value - 1).leading_zeros()
+}
+
+/// A map entry's two parts: their nodes, or their values as read.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct MapEntry<T> {
+    pub(super) key: T,
+    pub(super) value: T,
 }
 
 /// The largest template a map with this count uses, as a power of two; 0 for none.
@@ -48,11 +57,11 @@ impl<'a> Writer<'_, '_, 'a> {
         };
         let mut out = vec![
             Stmt::Local { name: total, ty: Some("number".into()), value: Some(ast.number(0)) },
-            Stmt::ForIn(
-                vec![Name::Fixed("_")],
-                vec![ast.fixed("next"), emitter.read(path)],
-                vec![increase(ast.name(total), ast.number(1))],
-            ),
+            Stmt::ForIn {
+                names: vec![Name::Fixed("_")],
+                values: vec![ast.fixed("next"), emitter.read(path)],
+                body: vec![increase(ast.name(total), ast.number(1))],
+            },
         ];
         if min > 0 {
             out.push(self.too_short(context, ast.name(total), min, path, "entries"));
@@ -65,6 +74,7 @@ impl<'a> Writer<'_, '_, 'a> {
         out
     }
 
+    /// Writes each entry's key, then its value.
     pub(super) fn write_map(
         &self,
         path: PathId,
@@ -77,20 +87,23 @@ impl<'a> Writer<'_, '_, 'a> {
         let (key_local, value_local) = (emitter.temp('K'), emitter.temp('X'));
         emitter.bind(emitter.layout.node(key).base, Binding::Local(key_local));
         emitter.bind(emitter.layout.node(value).base, Binding::Local(value_local));
-        let iterable = vec![ast.fixed("next"), ast.cast(emitter.read(path), "any")];
+        let values = vec![ast.fixed("next"), ast.cast(emitter.read(path), "any")];
         let key_prefix = self.inner_prefix(context, path, "[key].");
         let value_prefix = self.inner_prefix(context, path, "[value].");
         let key_context = Context { prefix: &key_prefix, ..context };
         let value_context = Context { prefix: &value_prefix, ..context };
         if self.packs_with_strings(&[key, value]) {
-            let entries = [(key, key_context), (value, value_context)];
-            return self.write_packed_with_strings(&entries, total, None, |body| {
-                Stmt::ForIn(vec![key_local, value_local], iterable, body)
+            let entries =
+                [ItemPart { node: key, context: key_context }, ItemPart { node: value, context: value_context }];
+            return self.write_packed_with_strings(&entries, total, None, |body| Stmt::ForIn {
+                names: vec![key_local, value_local],
+                values,
+                body,
             });
         }
         let mut body = self.write_node(key, key_context, HeadCheck::Needed);
         body.extend(self.write_node(value, value_context, HeadCheck::Needed));
-        vec![Stmt::ForIn(vec![key_local, value_local], iterable, body)]
+        vec![Stmt::ForIn { names: vec![key_local, value_local], values, body }]
     }
 }
 
@@ -125,10 +138,9 @@ impl<'a> Reader<'_, '_, 'a> {
     fn read_pair(
         &self,
         context: ReadContext<'a>,
-        key: NodeId,
-        value: NodeId,
+        MapEntry { key, value }: MapEntry<NodeId>,
         out: &mut Block<'a>,
-    ) -> Option<(ExprId, ExprId)> {
+    ) -> Option<MapEntry<ExprId>> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let key_bits = emitter.layout.node(key).bits;
         let bits = key_bits + emitter.layout.node(value).bits;
@@ -143,7 +155,8 @@ impl<'a> Reader<'_, '_, 'a> {
             emitter.layout.leaves(node).iter().copied().zip(locals.leaves.iter().copied()).collect::<Vec<_>>()
         };
         let (key_leaves, value_leaves) = (pairs(key, &key_locals), pairs(value, &value_locals));
-        let declared = key_leaves.iter().chain(&value_leaves).map(|(leaf, name)| (*name, self.leaf_type(leaf)));
+        let declared =
+            key_leaves.iter().chain(&value_leaves).map(|(leaf, name)| TypedName::new(*name, self.leaf_type(leaf)));
         out.push(Stmt::Declare(declared.collect()));
         let first_word =
             ast.invoke(RSHIFT, [ast.invoke(READU32, [self.source(), ast.fixed("Byte")]), ast.fixed("Shift")]);
@@ -169,7 +182,7 @@ impl<'a> Reader<'_, '_, 'a> {
             let tails = self.names(&locals.tails);
             self.shape_value(emitter.layout.node(node).shape, &leaves, &tails, &[], None)
         };
-        Some((shape(key, &key_locals), shape(value, &value_locals)))
+        Some(MapEntry { key: shape(key, &key_locals), value: shape(value, &value_locals) })
     }
 
     /// Reads a map into the local `map`.
@@ -177,28 +190,30 @@ impl<'a> Reader<'_, '_, 'a> {
         &self,
         context: ReadContext<'a>,
         count: Count,
-        (key, value): (NodeId, NodeId),
+        entry_nodes: MapEntry<NodeId>,
         total: ExprId,
         map: Name<'a>,
         out: &mut Block<'a>,
     ) {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let MapEntry { key, value } = entry_nodes;
         let entry_bits = emitter.layout.node(key).min_bits + emitter.layout.node(value).min_bits;
         out.push(when(ast.gt(ast.mul(total, ast.number(entry_bits)), self.room()), vec![self.refuse()]));
         let create = || vec![local(map, ast.cast(self.map_table(count, total), "any"))];
-        let (entry, head_end) = self.check_and_create(context, &[key, value], total, create, out);
+        let reading = self.check_and_create(context, &[key, value], total, create, out);
         let mut body = Vec::new();
         let key_local = emitter.temp('K');
-        let paired = if head_end.is_some() { self.read_pair(entry, key, value, &mut body) } else { None };
+        let paired =
+            if reading.head_end.is_some() { self.read_pair(reading.context, entry_nodes, &mut body) } else { None };
         let read_value = match paired {
-            Some((read_key, read_value)) => {
-                body.push(local(key_local, read_key));
-                read_value
+            Some(read) => {
+                body.push(local(key_local, read.key));
+                read.value
             }
             None => {
-                let read_key = self.node_read(entry, key, head_check(head_end), None, &mut body);
+                let read_key = self.node_read(reading.context, key, head_check(reading.head_end), None, &mut body);
                 body.push(local(key_local, read_key));
-                self.node_read(entry, value, head_check(head_end), None, &mut body)
+                self.node_read(reading.context, value, head_check(reading.head_end), None, &mut body)
             }
         };
         let target = ast.index(ast.name(map), ast.name(key_local));

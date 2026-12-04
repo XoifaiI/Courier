@@ -4,8 +4,8 @@
 
 use super::emitter::Emitter;
 use super::luau_types::{Perspective, handler_type, luau_type};
-use super::module::Mode;
-use crate::luau::{Ast, Entry, Name, Stmt, TableStyle, TypeBody};
+use super::options::Mode;
+use crate::luau::{Ast, Entry, Name, Stmt, TableStyle, TypeBody, TypeField};
 use crate::schema::{Enum, Event, Schema, Side, Struct, UNION_TAG, Union};
 
 /// Enums and unions with at most this many names are matched by comparing names in turn;
@@ -57,10 +57,10 @@ fn enum_alias<'a>(declared: &'a Enum) -> Stmt<'a> {
 }
 
 fn struct_alias<'a>(schema: &Schema, declared: &'a Struct) -> Stmt<'a> {
-    let fields = declared
-        .fields
-        .iter()
-        .map(|field| (field.name.as_ref().into(), luau_type(schema, field.ty, Perspective::Receiver).into()));
+    let fields = declared.fields.iter().map(|field| TypeField {
+        name: field.name.as_ref().into(),
+        ty: luau_type(schema, field.ty, Perspective::Receiver).into(),
+    });
     alias(&declared.name, "", TypeBody::Fields(fields.collect()))
 }
 
@@ -145,7 +145,7 @@ fn handler_declarations<'a>(emitter: &Emitter<'_, 'a>, from: Side, mode: Mode) -
         .iter()
         .filter_map(|declared| {
             let handler = handler_type(schema, declared, mode)?;
-            Some((declared.name.as_ref().into(), format!("({handler})?").into()))
+            Some(TypeField { name: declared.name.as_ref().into(), ty: format!("({handler})?").into() })
         })
         .collect();
     let mut out = vec![alias(names.type_name, "", TypeBody::Fields(handlers))];

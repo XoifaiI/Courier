@@ -15,7 +15,7 @@ use common::{Execution, SHIMS, run, with_test_globals};
 
 use courier_compiler::codegen::{Mode, Options, Runtime};
 use courier_compiler::compile_schema;
-use courier_compiler::schema::parse_unit;
+use courier_compiler::schema::{SourceFile, parse_unit};
 
 const HARNESS: &str = include_str!("memory/harness.luau");
 
@@ -28,7 +28,7 @@ event Scores from Client { Points: map(u16, u8) }
 
 #[test]
 fn one_large_message_leaves_nothing_large_alive() {
-    let schema = parse_unit(&[("Memory.courier", SCHEMA)]).expect("the schema parses");
+    let schema = parse_unit(&[SourceFile::new("Memory.courier", SCHEMA)]).expect("the schema parses");
     let options = Options { mode: Mode::Codec, runtime: Runtime::Bundled };
     let files = compile_schema(&schema, &options).expect("the schema compiles");
     let [generated] = files.as_slice() else { panic!("codec mode writes one file") };

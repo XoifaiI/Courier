@@ -6,11 +6,14 @@ use super::luau_types::{
     Perspective, Typed, arguments, call_type, fields_typed, handler_type, luau_type, parameters, returns,
 };
 use super::message::{writer, writer_name};
-use super::module::{ApiFile, Mode, Storage};
+use super::options::{ApiFile, Mode, Storage};
 use super::pieces::Piece;
 use crate::layout::{EventLayout, Remote};
 use crate::luau::builtins::ERROR;
-use crate::luau::{Block, Compile, Entry, ExprId, Name, Parameter, Stmt, TableStyle, TypeBody, assign, local, when};
+use crate::luau::{
+    Block, Compile, Entry, ExprId, Name, Stmt, TableStyle, TypeBody, TypeField, TypedName, assign, local, when,
+    when_else,
+};
 use crate::schema::{CALL_ID, Field, FunctionId, Role, Side};
 
 /// The type function behind `Call<"Name">`: the call type of the event with that name.
@@ -80,6 +83,13 @@ impl<'a> Method<'a> {
     }
 }
 
+/// An event's or function's object in the `API` table, and its Luau type.
+struct Object {
+    value: ExprId,
+    ty: String,
+}
+
+/// Builds the objects of the `API` table.
 struct Api<'f, 'e, 'a> {
     emitter: &'f Emitter<'e, 'a>,
 }
@@ -95,7 +105,7 @@ fn pack_and_unpack<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout) -> [ExprI
     let ast = emitter.ast;
     let fields = arguments(&emitter.schema.events[event.event]);
     let pack_parameters = fields.iter().map(|field| {
-        Parameter::new(Name::Field(&field.name), luau_type(emitter.schema, field.ty, Perspective::Receiver))
+        TypedName::new(Name::Field(&field.name), luau_type(emitter.schema, field.ty, Perspective::Receiver))
     });
     let packed = fields
         .iter()
@@ -107,7 +117,7 @@ fn pack_and_unpack<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout) -> [ExprI
         vec![Stmt::Return(vec![ast.table(packed.collect::<Vec<_>>(), TableStyle::OneLine)])],
     );
     let unpacked = fields.iter().map(|field| ast.field(ast.fixed("Args"), &field.name)).collect();
-    let unpack_parameters = vec![Parameter::new(Name::Fixed("Args"), "{ [string]: unknown }")];
+    let unpack_parameters = vec![TypedName::new(Name::Fixed("Args"), "{ [string]: unknown }")];
     let unpack = ast.function(Compile::Interpreted, unpack_parameters, None, vec![Stmt::Return(unpacked)]);
     [pack, unpack]
 }
@@ -117,14 +127,14 @@ impl<'a> Api<'_, '_, 'a> {
         &self.emitter.schema.events[event.event].name
     }
 
-    fn closure(&self, parameters: Vec<Parameter<'a>>, returns: Option<&str>, body: Block<'a>) -> ExprId {
+    fn closure(&self, parameters: Vec<TypedName<'a>>, returns: Option<&str>, body: Block<'a>) -> ExprId {
         let returns = returns.map(|ty| ty.to_string().into());
         self.emitter.ast.function(Compile::Interpreted, parameters, returns, body)
     }
 
     /// An object as `(function() <prelude> return { <methods> } end)()`, so the prelude's
     /// locals stay its own, and the object's Luau type.
-    fn object(&self, prelude: Block<'a>, methods: Vec<Method<'a>>) -> (ExprId, String) {
+    fn object(&self, prelude: Block<'a>, methods: Vec<Method<'a>>) -> Object {
         let ast = self.emitter.ast;
         let types: Vec<String> = methods.iter().map(Method::field_type).collect();
         let entries: Vec<Entry> = methods
@@ -137,7 +147,7 @@ impl<'a> Api<'_, '_, 'a> {
             .collect();
         let mut body = prelude;
         body.push(Stmt::Return(vec![ast.table(entries, TableStyle::EntryPerLine)]));
-        (ast.call(self.closure(Vec::new(), None, body), []), format!("{{ {} }}", types.join(", ")))
+        Object { value: ast.call(self.closure(Vec::new(), None, body), []), ty: format!("{{ {} }}", types.join(", ")) }
     }
 
     fn names(&self, fields: &'a [Field<'a>]) -> Vec<ExprId> {
@@ -260,11 +270,11 @@ impl<'a> Api<'_, '_, 'a> {
         let index = ast.fixed("Index");
         let object = ast.index(ast.cast(ast.fixed("API"), "any"), ast.fixed("Name"));
         let added = ast.call(ast.field(object, "AddMiddleware"), [ast.fixed("Middleware")]);
-        let add = Stmt::ForIn(
-            vec![Name::Fixed("Index"), Name::Fixed("Name")],
-            vec![ast.fixed("RECEIVED")],
-            vec![assign(ast.index(removers, index), added)],
-        );
+        let add = Stmt::ForIn {
+            names: vec![Name::Fixed("Index"), Name::Fixed("Name")],
+            values: vec![ast.fixed("RECEIVED")],
+            body: vec![assign(ast.index(removers, index), added)],
+        };
         let remove = Stmt::For {
             variable: Name::Fixed("Index"),
             from: ast.number(1),
@@ -280,7 +290,7 @@ impl<'a> Api<'_, '_, 'a> {
             add,
             Stmt::Return(vec![self.closure(Vec::new(), None, vec![remove])]),
         ];
-        let parameters = vec![Parameter::new(Name::Fixed("Middleware"), "(Call: Calls) -> ()")];
+        let parameters = vec![TypedName::new(Name::Fixed("Middleware"), "(Call: Calls) -> ()")];
         self.closure(parameters, Some("() -> ()"), body)
     }
 
@@ -400,7 +410,7 @@ impl<'a> Api<'_, '_, 'a> {
         vec![Method::new("Fire", typed, None, body)]
     }
 
-    fn event_object(&self, event: &EventLayout) -> (ExprId, String) {
+    fn event_object(&self, event: &EventLayout) -> Object {
         let declared = &self.emitter.schema.events[event.event];
         let receiver = declared.from.other();
         let handler = handler_type(self.emitter.schema, declared, Mode::Api).expect("a message has a handler");
@@ -438,18 +448,18 @@ impl<'a> Api<'_, '_, 'a> {
         };
         let succeeded = write(true, vec![ast.nil(), ast.vararg()]);
         let failed = write(false, vec![ast.vararg()]);
-        body.push(Stmt::If(vec![(ast.fixed("Success"), succeeded)], Some(failed)));
+        body.push(when_else(ast.fixed("Success"), succeeded, failed));
         let parameters = vec![
-            Parameter::new(Name::Fixed("Peer"), "Player?"),
-            Parameter::new(Name::Fixed(CALL_ID), "number"),
-            Parameter::new(Name::Fixed("Success"), "boolean"),
-            Parameter::vararg(),
+            TypedName::new(Name::Fixed("Peer"), "Player?"),
+            TypedName::new(Name::Fixed(CALL_ID), "number"),
+            TypedName::new(Name::Fixed("Success"), "boolean"),
+            TypedName::vararg(),
         ];
         let target = ast.field(ast.field(ast.fixed("EVENTS"), self.event_name(request)), "Reply");
         assign(target, self.closure(parameters, None, body))
     }
 
-    fn function_object(&self, request: &EventLayout, reply: &EventLayout, function: FunctionId) -> (ExprId, String) {
+    fn function_object(&self, request: &EventLayout, reply: &EventLayout, function: FunctionId) -> Object {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let declared = &emitter.schema.events[request.event];
         let label: &str = &emitter.schema.function(function).name;
@@ -574,13 +584,19 @@ pub fn bindings<'a>(emitter: &Emitter<'_, 'a>) -> Block<'a> {
     out
 }
 
+/// The `API` table: its type, and the statements that build it.
+pub struct ApiTable<'a> {
+    pub alias: Stmt<'a>,
+    pub statements: Block<'a>,
+}
+
 /// The `Api` type, and the statements that build the `API` table.
-pub fn api<'a>(emitter: &Emitter<'_, 'a>) -> (Stmt<'a>, Vec<Stmt<'a>>) {
+pub fn api<'a>(emitter: &Emitter<'_, 'a>) -> ApiTable<'a> {
     let api = Api { emitter };
     let mut entries = Vec::new();
     let mut types = Vec::new();
     for (_, event) in emitter.layout.events() {
-        let (key, (value, ty)): (&'a str, _) = match event.role {
+        let (key, object): (&'a str, Object) = match event.role {
             Role::Message => (&emitter.schema.events[event.event].name, api.event_object(event)),
             Role::Request(function) => {
                 let (_, reply) = emitter
@@ -592,19 +608,22 @@ pub fn api<'a>(emitter: &Emitter<'_, 'a>) -> (Stmt<'a>, Vec<Stmt<'a>>) {
             }
             Role::Reply(_) => continue,
         };
-        entries.push(assign(emitter.ast.field(emitter.ast.fixed("API"), key), value));
-        types.push((key.into(), ty.into()));
+        entries.push(assign(emitter.ast.field(emitter.ast.fixed("API"), key), object.value));
+        types.push(TypeField { name: key.into(), ty: object.ty.into() });
     }
     if received(emitter).next().is_some() {
         entries.push(assign(emitter.ast.field(emitter.ast.fixed("API"), "AddMiddleware"), api.add_everywhere()));
-        types.push(("AddMiddleware".into(), "(Middleware: (Call: Calls) -> ()) -> () -> ()".into()));
+        types.push(TypeField {
+            name: "AddMiddleware".into(),
+            ty: "(Middleware: (Call: Calls) -> ()) -> () -> ()".into(),
+        });
     }
     let alias = Stmt::TypeAlias { name: "Api".into(), generics: "", body: TypeBody::Fields(types) };
-    let mut table = vec![Stmt::Local {
+    let mut statements = vec![Stmt::Local {
         name: Name::Fixed("API"),
         ty: Some("Api".into()),
         value: Some(emitter.ast.cast(emitter.ast.table(Vec::new(), TableStyle::OneLine), "any")),
     }];
-    table.extend(entries);
-    (alias, table)
+    statements.extend(entries);
+    ApiTable { alias, statements }
 }

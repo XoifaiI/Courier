@@ -118,7 +118,7 @@ impl Schema<'_> {
     }
 
     /// Writes a type as the schema language spells it, without a field's attributes.
-    pub fn write_type(&self, out: &mut String, ty: TypeId) -> fmt::Result {
+    fn write_type(&self, out: &mut String, ty: TypeId) -> fmt::Result {
         match self.ty(ty) {
             Type::Bool => write!(out, "{}", BuiltInType::Bool)?,
             // A wrapping int covers all of its bits: `u8`, `i16`.

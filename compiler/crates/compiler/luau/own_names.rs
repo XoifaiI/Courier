@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use super::ast::{Arena, Expr, Name, Parameter, Stmt};
+use super::ast::{Arena, Branch, Expr, Name, Stmt, TypedName};
 
 /// How the module's own names are printed, where that is not as they are spelled.
 pub struct OwnNames<'a> {
@@ -74,6 +74,7 @@ impl<'o> Taken<'o> {
         }
     }
 
+    /// Notes `name` if it is an own name or one of their numbered names.
     fn note(&mut self, name: &str) {
         let Some(&first) = name.as_bytes().first() else { return };
         if self.lengths[usize::from(first)] & (1 << name.len().min(63)) == 0 {
@@ -106,9 +107,10 @@ enum Found<'p, 'a> {
     Template(&'p str),
 }
 
-fn parameters<'p, 'a>(parameters: &[Parameter<'a>], each: &mut impl FnMut(Found<'p, 'a>)) {
-    for parameter in parameters {
-        each(Found::Declared(parameter.name));
+/// Finds the names of parameters, or of locals declared without values.
+fn typed_names<'p, 'a>(typed: &[TypedName<'a>], each: &mut impl FnMut(Found<'p, 'a>)) {
+    for TypedName { name, .. } in typed {
+        each(Found::Declared(*name));
     }
 }
 
@@ -117,21 +119,17 @@ fn statements<'p, 'a>(block: &'p [Stmt<'a>], each: &mut impl FnMut(Found<'p, 'a>
     for stmt in block {
         match stmt {
             Stmt::Local { name, .. } => each(Found::Declared(*name)),
-            Stmt::Locals(names, ..) => {
+            Stmt::Locals { names, .. } => {
                 for name in names {
                     each(Found::Declared(*name));
                 }
             }
-            Stmt::Declare(declared) => {
-                for (name, _) in declared {
-                    each(Found::Declared(*name));
-                }
-            }
+            Stmt::Declare(declared) => typed_names(declared, each),
             Stmt::For { variable: name, from: _, to: _, body } => {
                 each(Found::Declared(*name));
                 statements(body, each);
             }
-            Stmt::ForIn(names, _, body) => {
+            Stmt::ForIn { names, values: _, body } => {
                 for name in names {
                     each(Found::Declared(*name));
                 }
@@ -139,18 +137,18 @@ fn statements<'p, 'a>(block: &'p [Stmt<'a>], each: &mut impl FnMut(Found<'p, 'a>
             }
             Stmt::Function { name, parameters: declared, body, .. } => {
                 each(Found::Declared(*name));
-                parameters(declared, each);
+                typed_names(declared, each);
                 statements(body, each);
             }
-            Stmt::If(branches, otherwise) => {
-                for (_, body) in branches {
+            Stmt::If { branches, otherwise } => {
+                for Branch { body, .. } in branches {
                     statements(body, each);
                 }
                 if let Some(body) = otherwise {
                     statements(body, each);
                 }
             }
-            Stmt::While(_, body) | Stmt::Do(body) => statements(body, each),
+            Stmt::While { body, .. } | Stmt::Do(body) => statements(body, each),
             Stmt::Verbatim(text) => each(Found::Template(text)),
             Stmt::Assign(..)
             | Stmt::Compound(..)
@@ -169,7 +167,7 @@ fn statements<'p, 'a>(block: &'p [Stmt<'a>], each: &mut impl FnMut(Found<'p, 'a>
 /// statements.
 fn walk<'p, 'a>(arena: &'p Arena<'a>, block: &'p [Stmt<'a>], each: &mut impl FnMut(Found<'p, 'a>)) {
     for function in &arena.functions {
-        parameters(&function.parameters, each);
+        typed_names(&function.parameters, each);
         statements(&function.body, each);
     }
     statements(block, each);
@@ -260,7 +258,7 @@ impl<'a> OwnNames<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::luau::{Ast, Compile, Parameter, local};
+    use crate::luau::{Ast, Compile, TypedName, local};
 
     #[test]
     fn a_taken_name_moves_to_the_first_number_nothing_else_uses() {
@@ -271,10 +269,10 @@ mod tests {
                 compile: Compile::Interpreted,
                 name: Name::Fixed("Write"),
                 parameters: vec![
-                    Parameter::new(Name::Fixed("Stream"), "buffer"),
-                    Parameter::new(Name::Field("Stream"), "number"),
-                    Parameter::new(Name::Field("Stream_1"), "number"),
-                    Parameter::new(Name::Field("Kind"), "number"),
+                    TypedName::new(Name::Fixed("Stream"), "buffer"),
+                    TypedName::new(Name::Field("Stream"), "number"),
+                    TypedName::new(Name::Field("Stream_1"), "number"),
+                    TypedName::new(Name::Field("Kind"), "number"),
                 ],
                 returns: Some("()".into()),
                 body: vec![local(Name::Fixed("Cursor"), ast.name(Name::Field("Kind")))],
@@ -296,8 +294,8 @@ mod tests {
                 compile: Compile::Interpreted,
                 name: Name::Fixed("Write"),
                 parameters: vec![
-                    Parameter::new(Name::Fixed("Kind"), "number"),
-                    Parameter::new(Name::Field("Kind"), "number"),
+                    TypedName::new(Name::Fixed("Kind"), "number"),
+                    TypedName::new(Name::Field("Kind"), "number"),
                 ],
                 returns: Some("()".into()),
                 body: Vec::new(),
@@ -313,7 +311,7 @@ mod tests {
         let block = vec![Stmt::Function {
             compile: Compile::Interpreted,
             name: Name::Fixed("Write"),
-            parameters: vec![Parameter::new(Name::Field("S12"), "number"), Parameter::new(Name::Field("V3"), "number")],
+            parameters: vec![TypedName::new(Name::Field("S12"), "number"), TypedName::new(Name::Field("V3"), "number")],
             returns: Some("()".into()),
             body: vec![local(Name::Temp('S', 12), ast.number(0))],
         }];
@@ -337,7 +335,7 @@ mod tests {
             Stmt::Function {
                 compile: Compile::Interpreted,
                 name: Name::Symbol(coded),
-                parameters: vec![Parameter::new(Name::Field("ReadA_NAMES"), "number")],
+                parameters: vec![TypedName::new(Name::Field("ReadA_NAMES"), "number")],
                 returns: Some("()".into()),
                 body: Vec::new(),
             },

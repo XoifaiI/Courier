@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use courier_compiler::schema::SourceFile;
 use courier_editor::{
     TRIGGER_CHARACTERS, completions_unit, definition_unit, diagnose_unit, hover_unit, inlay_hints_unit,
     references_unit, rename_unit, symbols,
@@ -23,7 +24,7 @@ use lsp_types::{
 use crate::command::default_options;
 use crate::error::Error;
 use crate::generate::compile;
-use crate::schemas::{file_name, file_names, is_schema, schemas_in, sort_schemas};
+use crate::schemas::{Source, file_name, file_names, is_schema, schemas_in, sort_schemas};
 
 pub(crate) type ServerError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -33,17 +34,18 @@ type Documents = HashMap<String, String>;
 /// A file with the other schemas of its folder, in file name order, as the editor functions take
 /// them. `uris` holds each file's URI, and `current` is the index of the file asked about.
 struct Unit {
-    files: Vec<(String, String)>,
+    files: Vec<Source>,
     uris: Vec<Uri>,
     current: usize,
 }
 
 impl Unit {
-    fn files(&self) -> Vec<(&str, &str)> {
-        self.files.iter().map(|(name, text)| (name.as_str(), text.as_str())).collect()
+    fn files(&self) -> Vec<SourceFile<'_>> {
+        self.files.iter().map(Source::file).collect()
     }
 }
 
+/// What the server tells the editor it can do.
 fn capabilities() -> ServerCapabilities {
     let trigger_characters: Vec<String> = TRIGGER_CHARACTERS.iter().map(|character| character.to_string()).collect();
     ServerCapabilities {
@@ -125,7 +127,7 @@ fn uri_from_path(path: &Path) -> Option<Uri> {
 /// The document at `uri` with nothing beside it.
 fn lone_unit(documents: &Documents, uri: &Uri) -> Unit {
     Unit {
-        files: vec![(String::new(), documents.get(uri.as_str()).cloned().unwrap_or_default())],
+        files: vec![Source { name: String::new(), text: documents.get(uri.as_str()).cloned().unwrap_or_default() }],
         uris: vec![uri.clone()],
         current: 0,
     }
@@ -167,7 +169,7 @@ fn unit_of(documents: &Documents, uri: &Uri) -> Unit {
             None => (uri_from_path(candidate), std::fs::read_to_string(candidate).unwrap_or_default()),
         };
         let Some(candidate_uri) = candidate_uri else { continue };
-        files.push((file_name(candidate), text));
+        files.push(Source { name: file_name(candidate), text });
         uris.push(candidate_uri);
     }
     match paths.iter().position(|candidate| *candidate == path) {

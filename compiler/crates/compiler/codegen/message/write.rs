@@ -13,11 +13,11 @@ use super::delta::DeltaFields;
 use super::{HeadCheck, align_cursor};
 use crate::codegen::emitter::{Binding, Emitter};
 use crate::codegen::luau_types::{Perspective, fields_typed, parameters};
-use crate::codegen::module::{Mode, Storage};
+use crate::codegen::options::{Mode, Storage};
 use crate::codegen::pieces::Piece;
 use crate::layout::{Codec, Count, EventLayout, Layout, LeafKind, NodeId, PathId, Tail};
 use crate::luau::builtins::{ERROR, READU32, STRING_SUB, WRITEU32};
-use crate::luau::{BinOp, Block, Compile, ExprId, Name, Parameter, Stmt, TableStyle, assign, local, when};
+use crate::luau::{BinOp, Block, Compile, ExprId, Name, Stmt, TableStyle, TypedName, assign, local, when};
 use crate::schema::{ERROR_REASON, RESULT_OK, Role, UnionId};
 
 /// The header offsets of a stream, in bytes; the runtime's templates use the same. The last
@@ -29,6 +29,7 @@ pub(super) const HEADER_TOP: u32 = 8;
 pub(super) const HEADER_INSTANCES: u32 = 12;
 pub(super) const HEADER_MARK: u32 = 16;
 
+/// What the writer of one event generates its code from, and the state it keeps while it does.
 pub(super) struct Writer<'e, 'f, 'a> {
     pub(super) emitter: &'f Emitter<'e, 'a>,
     /// What `Overflow` is called with: the stream, this writer and its arguments.
@@ -187,11 +188,13 @@ impl<'a> Writer<'_, '_, 'a> {
         vec![Stmt::Return(vec![*call])]
     }
 
+    /// The header word at `offset`.
     pub(super) fn header(&self, offset: u32) -> ExprId {
         let ast = self.emitter.ast;
         ast.invoke(READU32, [self.stream(), ast.number(offset)])
     }
 
+    /// Sets the header word at `offset` to `value`.
     pub(super) fn write_header(&self, offset: u32, value: ExprId) -> Stmt<'a> {
         let ast = self.emitter.ast;
         Stmt::Call(ast.invoke(WRITEU32, [self.stream(), ast.number(offset), value]))
@@ -214,6 +217,7 @@ impl<'a> Writer<'_, '_, 'a> {
         })
     }
 
+    /// Writes each of the node's tails, in order, after its head.
     pub(super) fn tails(&self, node: NodeId, locals: &WriteLocals<'a>, context: Context) -> Block<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let mut out = Vec::new();
@@ -338,6 +342,8 @@ impl<'a> Writer<'_, '_, 'a> {
         ])
     }
 
+    /// The writer's body: the values worked out before the stream is touched, the head with the
+    /// event's id, the tails, then the header stored back.
     fn message_body(&self, event: &EventLayout) -> Block<'a> {
         let node = event.node;
         let locals = WriteLocals::new(self.emitter, node);
@@ -432,9 +438,16 @@ impl<'a> Writer<'_, '_, 'a> {
     }
 }
 
+/// What a reply's writer takes in the API, rather than its fields: the parameters, and the path
+/// of the result union they stand for.
+struct ReplySignature<'a> {
+    parameters: Vec<TypedName<'a>>,
+    result: PathId,
+}
+
 /// The parameters a reply's writer takes after its stream in the API: the call id, whether the
 /// call succeeded, why it failed if it did, and its results if it did not.
-fn reply_parameters<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout) -> Option<(Vec<Parameter<'a>>, PathId)> {
+fn reply_parameters<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout) -> Option<ReplySignature<'a>> {
     let Role::Reply(function) = event.role else { return None };
     let declared = &emitter.schema.events[event.event];
     let result = emitter.layout.tails(event.node).iter().find_map(|tail| match tail {
@@ -442,13 +455,14 @@ fn reply_parameters<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout) -> Optio
         _ => None,
     })?;
     let mut all = parameters(&fields_typed(emitter.schema, &declared.fields[..1], Perspective::Sender));
-    all.push(Parameter::new(Name::Fixed("Success"), "boolean"));
-    all.push(Parameter::new(Name::Fixed(ERROR_REASON), "string?"));
+    all.push(TypedName::new(Name::Fixed("Success"), "boolean"));
+    all.push(TypedName::new(Name::Fixed(ERROR_REASON), "string?"));
     let results = &emitter.schema.function(function).results;
     all.extend(parameters(&fields_typed(emitter.schema, results, Perspective::Sender)));
-    Some((all, result))
+    Some(ReplySignature { parameters: all, result })
 }
 
+/// The name of `event`'s writer: `WriteHit`.
 pub fn writer_name<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout) -> Name<'a> {
     emitter.ast.symbol("writer", format!("Write{}", emitter.schema.events[event.event].name))
 }
@@ -461,14 +475,14 @@ pub fn writer<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout, storage: Stora
     let base = emitter.layout.node(event.node).base;
     emitter.bind(base, Binding::Parameters);
 
-    let mut signature = vec![Parameter::new(Name::Fixed("Stream"), "Stream")];
+    let mut signature = vec![TypedName::new(Name::Fixed("Stream"), "Stream")];
     let reply_signature = match mode {
         Mode::Api => reply_parameters(emitter, event),
         Mode::Codec => None,
     };
     let reply = match reply_signature {
-        Some((taken, result)) => {
-            signature.extend(taken);
+        Some(ReplySignature { parameters, result }) => {
+            signature.extend(parameters);
             Some(result)
         }
         None => {

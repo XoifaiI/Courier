@@ -510,16 +510,7 @@ impl<'a> Layout<'a> {
 
     /// Whether any leaf of the node, or of a node inside it, is `found`.
     pub fn any_leaf(&self, node: NodeId, found: &impl Fn(&Leaf) -> bool) -> bool {
-        if self.leaves(node).iter().any(found) {
-            return true;
-        }
-        for tail in self.tails(node) {
-            for inner in self.tail_nodes(tail) {
-                if self.any_leaf(inner, found) {
-                    return true;
-                }
-            }
-        }
-        false
+        self.leaves(node).iter().any(found)
+            || self.tails(node).iter().flat_map(|tail| self.tail_nodes(tail)).any(|inner| self.any_leaf(inner, found))
     }
 }

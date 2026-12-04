@@ -64,6 +64,6 @@ mod tests {
 
     #[test]
     fn a_file_that_does_not_tokenize_has_no_outline() {
-        assert!(symbols("event A from Server { X: \"unclosed }").is_empty());
+        assert!(symbols("event A from Server { X: $ }").is_empty());
     }
 }

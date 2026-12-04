@@ -2,7 +2,9 @@
 
 use courier_compiler::Span;
 use courier_compiler::layout::{self, EventLayout, Layout};
-use courier_compiler::schema::{DeclarationKind, Schema, Token, Type, TypeId, parse_unit, tokenize};
+use courier_compiler::schema::{
+    DeclarationKind, Schema, SourceFile, SpannedToken, Token, Type, TypeId, parse_unit, tokenize,
+};
 use lsp_types::{InlayHint, InlayHintLabel};
 
 use crate::declarations::{NameUse, field_type, name_use};
@@ -12,15 +14,15 @@ use crate::source::{lsp_position, token_width};
 /// The index of the last token of the field type that starts at `start`. The type ends before the
 /// next `,`, `}`, `@` (its attributes) or end of file, or before a `)` that does not close a
 /// bracket of its own.
-fn type_end(tokens: &[(Token, Span)], start: usize) -> usize {
+fn type_end(tokens: &[SpannedToken], start: usize) -> usize {
     let mut depth = 0;
     let mut last = start;
-    for (index, (token, _)) in tokens.iter().enumerate().skip(start) {
+    for (index, SpannedToken { token, .. }) in tokens.iter().enumerate().skip(start) {
         match token {
             Token::Symbol("(" | "[") => depth += 1,
             Token::Symbol(")" | "]") if depth > 0 => depth -= 1,
             Token::Symbol("," | "}" | ")" | "@") | Token::End => break,
-            Token::Name(_) | Token::Keyword(_) | Token::Number(_) | Token::Text(_) | Token::Symbol(_) => {}
+            Token::Name(_) | Token::Keyword(_) | Token::Number(_) | Token::Symbol(_) => {}
         }
         last = index;
     }
@@ -52,9 +54,10 @@ fn message_hint(layout: &Layout, message: &EventLayout) -> String {
 }
 
 /// A hint placed just after `token`.
-fn hint_after(text: &str, (token, span): (Token, Span), label: String) -> InlayHint {
+fn hint_after(text: &str, after: SpannedToken, label: String) -> InlayHint {
+    let span = after.span;
     InlayHint {
-        position: lsp_position(text, Span { column: span.column + token_width(&token), ..span }),
+        position: lsp_position(text, Span { column: span.column + token_width(&after.token), ..span }),
         label: InlayHintLabel::String(label),
         kind: None,
         text_edits: None,
@@ -68,8 +71,8 @@ fn hint_after(text: &str, (token, span): (Token, Span), label: String) -> InlayH
 /// A hint after each field's type with its bits, and after each event or function name with its
 /// messages' bits (`, reply ` between a function's request and reply). None when the unit does not
 /// lay out.
-pub fn inlay_hints_unit(files: &[(&str, &str)], current: usize) -> Vec<InlayHint> {
-    let Some((_, text)) = files.get(current) else { return Vec::new() };
+pub fn inlay_hints_unit(files: &[SourceFile], current: usize) -> Vec<InlayHint> {
+    let Some(text) = files.get(current).map(|file| file.text) else { return Vec::new() };
     let (Ok(tokens), Ok(schema)) = (tokenize(text), parse_unit(files)) else { return Vec::new() };
     let Ok(layout) = layout::layout(&schema) else { return Vec::new() };
     let mut hints = Vec::new();
@@ -109,7 +112,7 @@ mod tests {
 
     #[test]
     fn hints_give_each_field_and_message_its_bits() {
-        let files = [("A.courier", "event Hit from Server { Damage: int(0..100), Tags: u8[..4] }")];
+        let files = [SourceFile::new("A.courier", "event Hit from Server { Damage: int(0..100), Tags: u8[..4] }")];
         let hints: Vec<(Position, String)> = inlay_hints_unit(&files, 0)
             .into_iter()
             .map(|hint| match hint.label {
@@ -124,7 +127,7 @@ mod tests {
 
     #[test]
     fn a_fields_hint_sits_after_its_type_not_its_attributes() {
-        let files = [("A.courier", "event Hit from Server { Tags: u8[..4] @sorted }")];
+        let files = [SourceFile::new("A.courier", "event Hit from Server { Tags: u8[..4] @sorted }")];
         let positions: Vec<Position> = inlay_hints_unit(&files, 0).into_iter().map(|hint| hint.position).collect();
         assert_eq!(positions[1], Position::new(0, 37), "just after the `]`");
     }

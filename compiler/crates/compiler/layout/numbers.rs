@@ -48,17 +48,24 @@ pub const MAX_ID_GROWTH: u32 = 2;
 /// byte, as few as the shortest code, must read as it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdCodes {
-    /// Each symbol's code and its width.
-    codes: Vec<(u32, u32)>,
+    /// Each symbol's code.
+    codes: Vec<IdCode>,
     /// The widest code: a reader looks a code up in a table of every window this wide.
     pub bits: u32,
+}
+
+/// One symbol's code: its bits, read from the low bit up, and how many there are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdCode {
+    pub code: u32,
+    pub width: u32,
 }
 
 impl IdCodes {
     /// The codes of a channel whose events have these weights, in order.
     pub fn new(weights: &[f64]) -> IdCodes {
         if weights.is_empty() {
-            return IdCodes { codes: vec![(0, 1)], bits: 1 };
+            return IdCodes { codes: vec![IdCode { code: 0, width: 1 }], bits: 1 };
         }
         let even = bits_for(weights.len() as u64);
         // The end weighs as much as the heaviest event, so it is among the shortest already.
@@ -70,8 +77,9 @@ impl IdCodes {
         let at = widths.iter().position(|width| *width == shortest).expect("the shortest is there");
         widths.swap(0, at);
         let bits = *widths.iter().max().expect("there are symbols");
+        // Equal widths: each code is the symbol itself, so a reader takes the id as read.
         if widths.iter().all(|width| *width == bits) {
-            let codes = (0..all.len() as u32).map(|symbol| (symbol, bits)).collect();
+            let codes = (0..all.len() as u32).map(|symbol| IdCode { code: symbol, width: bits }).collect();
             return IdCodes { codes, bits };
         }
         IdCodes { codes: canonical_codes(&widths), bits }
@@ -79,16 +87,16 @@ impl IdCodes {
 
     /// Whether every code is as wide, and so each symbol's code is the symbol itself.
     pub fn is_even(&self) -> bool {
-        self.codes.iter().all(|(_, width)| *width == self.bits)
+        self.codes.iter().all(|code| code.width == self.bits)
     }
 
     /// The fewest bits a code takes: a reader stops once fewer are left.
     pub fn first_bits(&self) -> u32 {
-        self.codes.iter().map(|(_, width)| *width).min().expect("there are symbols")
+        self.codes.iter().map(|code| code.width).min().expect("there are symbols")
     }
 
-    /// A symbol's code and its width.
-    pub fn code(&self, symbol: u32) -> (u32, u32) {
+    /// A symbol's code.
+    pub fn code(&self, symbol: u32) -> IdCode {
         self.codes[symbol as usize]
     }
 }
@@ -101,36 +109,48 @@ fn limited_huffman(weights: &[f64], limit: u32) -> Vec<u32> {
     let count = weights.len();
     let mut order: Vec<usize> = (0..count).collect();
     order.sort_by(|a, b| weights[*a].total_cmp(&weights[*b]));
-    let leaves: Vec<(f64, Vec<usize>)> = order.iter().map(|&symbol| (weights[symbol], vec![symbol])).collect();
+    let leaves: Vec<Package> =
+        order.iter().map(|&symbol| Package { weight: weights[symbol], symbols: vec![symbol] }).collect();
     let mut packages = leaves.clone();
     for _ in 1..limit {
-        let paired = packages.as_chunks::<2>().0.iter().map(|[a, b]| (a.0 + b.0, [&a.1[..], &b.1].concat()));
-        let mut merged: Vec<(f64, Vec<usize>)> = leaves.iter().cloned().chain(paired).collect();
+        let paired = packages
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|[a, b]| Package { weight: a.weight + b.weight, symbols: [&a.symbols[..], &b.symbols].concat() });
+        let mut merged: Vec<Package> = leaves.iter().cloned().chain(paired).collect();
         // Stable, so a leaf comes before a package of the same weight.
-        merged.sort_by(|a, b| a.0.total_cmp(&b.0));
+        merged.sort_by(|a, b| a.weight.total_cmp(&b.weight));
         packages = merged;
     }
     let mut widths = vec![0; count];
-    for (_, symbols) in packages.iter().take(2 * count - 2) {
-        for &symbol in symbols {
+    for package in packages.iter().take(2 * count - 2) {
+        for &symbol in &package.symbols {
             widths[symbol] += 1;
         }
     }
     widths
 }
 
+/// A package of package-merge: symbols that are paired at one round, and their summed weight.
+#[derive(Clone)]
+struct Package {
+    weight: f64,
+    symbols: Vec<usize>,
+}
+
 /// The canonical prefix code of these widths, each code's bits reversed to be read from the
 /// low bit up. The narrowest symbol, the lowest first, gets all zeros.
-fn canonical_codes(widths: &[u32]) -> Vec<(u32, u32)> {
+fn canonical_codes(widths: &[u32]) -> Vec<IdCode> {
     let mut order: Vec<usize> = (0..widths.len()).collect();
     order.sort_by_key(|&symbol| (widths[symbol], symbol));
-    let mut codes = vec![(0, 0); widths.len()];
+    let mut codes = vec![IdCode { code: 0, width: 0 }; widths.len()];
     let mut next = 0u32;
     let mut width = widths[order[0]];
     for symbol in order {
         next <<= widths[symbol] - width;
         width = widths[symbol];
-        codes[symbol] = (next.reverse_bits() >> (32 - width), width);
+        codes[symbol] = IdCode { code: next.reverse_bits() >> (32 - width), width };
         next += 1;
     }
     codes
@@ -185,8 +205,8 @@ mod tests {
     fn is_prefix_free(ids: &IdCodes, symbols: u32) -> bool {
         (0..symbols).all(|a| {
             (0..symbols).all(|b| {
-                let ((code_a, width_a), (code_b, width_b)) = (ids.code(a), ids.code(b));
-                a == b || width_a > width_b || code_b & ((1 << width_a) - 1) != code_a
+                let (a_code, b_code) = (ids.code(a), ids.code(b));
+                a == b || a_code.width > b_code.width || b_code.code & ((1 << a_code.width) - 1) != a_code.code
             })
         })
     }
@@ -197,13 +217,13 @@ mod tests {
             let ids = IdCodes::new(&vec![1.0; events]);
             let symbols = events as u32 + 1;
             assert!(is_prefix_free(&ids, symbols), "{events}");
-            let widths: Vec<u32> = (0..symbols).map(|symbol| ids.code(symbol).1).collect();
+            let widths: Vec<u32> = (0..symbols).map(|symbol| ids.code(symbol).width).collect();
             let even = bits_for(events as u64);
             assert!(widths.iter().all(|width| *width == even || *width + 1 == even), "{events}: {widths:?}");
             // As few bits in all as truncated binary: the shorter codes as many as unused.
             let short = widths.iter().filter(|width| **width < even).count() as u32;
             assert_eq!(short, (1 << even) - symbols, "{events}: {widths:?}");
-            assert_eq!(ids.code(0), (0, ids.first_bits()), "{events}");
+            assert_eq!(ids.code(0), IdCode { code: 0, width: ids.first_bits() }, "{events}");
         }
     }
 
@@ -215,14 +235,17 @@ mod tests {
         let ids = IdCodes::new(&weights);
         assert!(is_prefix_free(&ids, 21));
         let even = bits_for(20);
-        assert_eq!(ids.code(0), (0, ids.first_bits()));
-        assert!(ids.code(8).1 <= 2, "{:?}", ids.code(8));
+        assert_eq!(ids.code(0), IdCode { code: 0, width: ids.first_bits() });
+        assert!(ids.code(8).width <= 2, "{:?}", ids.code(8));
         assert!(ids.bits <= even + MAX_ID_GROWTH);
         // The code a hot event's weights call for is shorter on average than even widths.
         let total: f64 = weights.iter().sum();
-        let mean: f64 =
-            weights.iter().enumerate().map(|(at, weight)| weight * f64::from(ids.code(at as u32 + 1).1)).sum::<f64>()
-                / total;
+        let mean: f64 = weights
+            .iter()
+            .enumerate()
+            .map(|(at, weight)| weight * f64::from(ids.code(at as u32 + 1).width))
+            .sum::<f64>()
+            / total;
         assert!(mean < f64::from(even) - 1.0, "{mean}");
     }
 
@@ -232,7 +255,7 @@ mod tests {
         let ids = IdCodes::new(&weights);
         assert!(is_prefix_free(&ids, 51));
         assert!(ids.bits <= bits_for(50) + MAX_ID_GROWTH);
-        let kraft: f64 = (0..51).map(|symbol| 0.5f64.powi(ids.code(symbol).1 as i32)).sum();
+        let kraft: f64 = (0..51).map(|symbol| 0.5f64.powi(ids.code(symbol).width as i32)).sum();
         assert!((kraft - 1.0).abs() < 1e-12, "{kraft}");
     }
 }

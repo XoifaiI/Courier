@@ -25,6 +25,7 @@ struct WatchedFolder {
     snapshot: Snapshot,
 }
 
+/// The schemas as they are now.
 fn snapshot(schemas: &[PathBuf]) -> Snapshot {
     schemas
         .iter()

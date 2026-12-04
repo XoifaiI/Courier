@@ -8,7 +8,7 @@ use courier_compiler::codegen::{File, Mode, Options, Runtime};
 
 use crate::command::Target;
 use crate::error::Error;
-use crate::schemas::{file_name, file_names, tidy_path, units};
+use crate::schemas::{Source, file_name, file_names, tidy_path, units};
 
 /// The runtime written beside a module whose runtime is `Runtime::Bundled`, as paths inside the
 /// module folder.
@@ -72,23 +72,23 @@ fn write_module(output: &Path, files: &[File], runtime: &Runtime) -> Result<(), 
     Ok(())
 }
 
-/// Each schema's file name and text.
-fn read_sources(schemas: &[PathBuf]) -> Result<Vec<(String, String)>, Error> {
+/// Reads each schema.
+fn read_sources(schemas: &[PathBuf]) -> Result<Vec<Source>, Error> {
     let mut sources = Vec::with_capacity(schemas.len());
     for path in schemas {
         let text = std::fs::read_to_string(path).map_err(|source| Error::Read { path: path.clone(), source })?;
-        sources.push((file_name(path), text));
+        sources.push(Source { name: file_name(path), text });
     }
     Ok(sources)
 }
 
 /// A schema that does not parse, named by its file, with the line it fails on when the error has
 /// one.
-fn schema_error(schemas: &[PathBuf], sources: &[(String, String)], problem: courier_compiler::Error) -> Error {
+fn schema_error(schemas: &[PathBuf], sources: &[Source], problem: courier_compiler::Error) -> Error {
     let (path, excerpt) = match &problem {
         courier_compiler::Error::Schema(span, _) => {
             let file = span.file as usize;
-            (&schemas[file], excerpt(&sources[file].1, span.line, span.column))
+            (&schemas[file], excerpt(&sources[file].text, span.line, span.column))
         }
         courier_compiler::Error::Layout { .. }
         | courier_compiler::Error::TooManyLocals { .. }
@@ -100,7 +100,7 @@ fn schema_error(schemas: &[PathBuf], sources: &[(String, String)], problem: cour
 /// Compiles one unit's schemas into `output`: a module folder, or with `Mode::Codec` one file.
 pub(crate) fn compile(options: &Options, schemas: &[PathBuf], output: &Path) -> Result<(), Error> {
     let sources = read_sources(schemas)?;
-    let files: Vec<(&str, &str)> = sources.iter().map(|(name, text)| (name.as_str(), text.as_str())).collect();
+    let files: Vec<_> = sources.iter().map(Source::file).collect();
     let schema =
         courier_compiler::schema::parse_unit(&files).map_err(|problem| schema_error(schemas, &sources, problem))?;
     let generated = courier_compiler::compile_schema(&schema, options)

@@ -15,7 +15,7 @@ use crate::layout::{Leaf, NodeId, mask};
 use crate::luau::builtins::{
     BAND, BOR, BTEST, EXTRACT, FLOOR, LSHIFT, READU8, READU32, RSHIFT, WRITEU8, WRITEU16, WRITEU32,
 };
-use crate::luau::{Ast, Block, ExprId, Name, Stmt, assign, increase, local};
+use crate::luau::{Ast, Block, ExprId, Name, Stmt, TypedName, assign, increase, local};
 
 /// How many scaled words a writer keeps at once; their names are reused in turn.
 const SCALED: u32 = 2;
@@ -149,9 +149,9 @@ impl<'a> Writer<'_, '_, 'a> {
             }
             return out;
         }
-        let predeclared: Vec<(Name<'a>, std::borrow::Cow<'a, str>)> = (0..segments.predeclared.len())
+        let predeclared: Vec<TypedName<'a>> = (0..segments.predeclared.len())
             .filter(|slot| segments.predeclared[*slot])
-            .map(|slot| (locals.leaves[slot], "number".into()))
+            .map(|slot| TypedName::new(locals.leaves[slot], "number"))
             .collect();
         let mut out = Vec::new();
         if !predeclared.is_empty() {
@@ -356,6 +356,7 @@ impl<'a> Reader<'_, '_, 'a> {
         }
     }
 
+    /// Whether a flag's bit is set, in its loaded head word.
     pub(super) fn flag_value(&self, leaf: &Leaf) -> ExprId {
         let ast = self.emitter.ast;
         let word = ast.name(Name::Temp('W', leaf.position / 32));

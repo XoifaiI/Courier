@@ -15,6 +15,7 @@ pub(super) struct Accumulator<'a> {
     fill: Name<'a>,
     /// `2 ^ fill`: what the next value is multiplied by to sit above the filled bits.
     scale: Name<'a>,
+    /// The bits gathered for the word, which is written when 32 are filled.
     word: Name<'a>,
 }
 

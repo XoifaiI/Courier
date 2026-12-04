@@ -16,15 +16,13 @@ courier [--codec] [--runtime <path>] <schema or folder> [<output>]";
 
 /// What `courier` was asked to do.
 pub(crate) enum Command {
-    Compile {
-        options: Options,
-        target: Target,
-    },
+    /// Compile the schemas `target` names.
+    Compile { options: Options, target: Target },
     /// Compile every folder of schemas, and again whenever one changes.
-    Watch {
-        options: Options,
-    },
+    Watch { options: Options },
+    /// Run the language server.
     Lsp,
+    /// Install the bundled editor extension.
     InstallExtension,
 }
 
@@ -41,6 +39,11 @@ pub(crate) fn default_options() -> Options {
     Options { mode: Mode::Api, runtime: Runtime::Bundled }
 }
 
+/// What the arguments, the program's name left out, ask for.
+///
+/// # Errors
+///
+/// `Error::Usage` for arguments that ask for nothing `USAGE` lists.
 pub(crate) fn parse_command(arguments: Vec<String>) -> Result<Command, Error> {
     match arguments.first().map(String::as_str) {
         Some("vscode") if arguments.len() == 1 => return Ok(Command::InstallExtension),

@@ -5,6 +5,7 @@ use std::process::ExitCode;
 
 use crate::error::Error;
 
+/// The packaged extension, when `build.rs` found one to bundle.
 #[cfg(vsix)]
 const EXTENSION: Option<&[u8]> = Some(include_bytes!(env!("COURIER_VSIX")));
 #[cfg(not(vsix))]

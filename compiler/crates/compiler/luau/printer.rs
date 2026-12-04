@@ -2,7 +2,9 @@
 
 use std::fmt::Write as _;
 
-use super::ast::{Arena, BinOp, Compile, Entry, Expr, ExprId, Name, Parameter, Stmt, TableStyle, TypeBody};
+use super::ast::{
+    Arena, BinOp, Branch, Compile, Entry, Expr, ExprId, Name, Stmt, TableStyle, TypeBody, TypeField, TypedName,
+};
 use super::own_names::OwnNames;
 
 /// Precedences beside `binary_precedence`: a unary operator binds tighter than any binary
@@ -100,7 +102,7 @@ impl Printer<'_, '_> {
         self.separated(names, |printer, name| printer.name(*name));
     }
 
-    fn parameters(&mut self, parameters: &[Parameter]) {
+    fn parameters(&mut self, parameters: &[TypedName]) {
         self.out.push('(');
         self.separated(parameters, |printer, parameter| printer.typed(parameter.name, &parameter.ty));
         self.out.push(')');
@@ -123,6 +125,7 @@ impl Printer<'_, '_> {
         }
     }
 
+    /// A loop's or function's block, a tab deeper, then its `end`.
     fn body(&mut self, block: &[Stmt], depth: usize) {
         self.block(block, depth + 1);
         self.indent(depth);
@@ -146,7 +149,7 @@ impl Printer<'_, '_> {
                 }
                 self.out.push('\n');
             }
-            Stmt::Locals(names, ty, value) => {
+            Stmt::Locals { names, ty, value } => {
                 self.out.push_str("local ");
                 match ty {
                     Some(ty) => self.separated(names, |printer, name| printer.typed(*name, ty)),
@@ -156,9 +159,9 @@ impl Printer<'_, '_> {
                 self.expr(*value, depth);
                 self.out.push('\n');
             }
-            Stmt::Declare(names) => {
+            Stmt::Declare(declared) => {
                 self.out.push_str("local ");
-                self.separated(names, |printer, (name, ty)| printer.typed(*name, ty));
+                self.separated(declared, |printer, declared| printer.typed(declared.name, &declared.ty));
                 self.out.push('\n');
             }
             Stmt::Assign(targets, values) => {
@@ -178,8 +181,8 @@ impl Printer<'_, '_> {
                 self.out.push('\n');
             }
             Stmt::CallLines(call) => self.call_lines(*call, depth),
-            Stmt::If(branches, otherwise) => {
-                for (position, (condition, body)) in branches.iter().enumerate() {
+            Stmt::If { branches, otherwise } => {
+                for (position, Branch { condition, body }) in branches.iter().enumerate() {
                     if position > 0 {
                         self.indent(depth);
                     }
@@ -196,7 +199,7 @@ impl Printer<'_, '_> {
                 self.indent(depth);
                 self.out.push_str("end\n");
             }
-            Stmt::While(condition, body) => {
+            Stmt::While { condition, body } => {
                 self.out.push_str("while ");
                 self.expr(*condition, depth);
                 self.out.push_str(" do\n");
@@ -212,11 +215,11 @@ impl Printer<'_, '_> {
                 self.out.push_str(" do\n");
                 self.body(body, depth);
             }
-            Stmt::ForIn(names, iterable, body) => {
+            Stmt::ForIn { names, values, body } => {
                 self.out.push_str("for ");
                 self.names(names);
                 self.out.push_str(" in ");
-                self.list(iterable, depth);
+                self.list(values, depth);
                 self.out.push_str(" do\n");
                 self.body(body, depth);
             }
@@ -251,7 +254,7 @@ impl Printer<'_, '_> {
                 }
                 TypeBody::Fields(fields) => {
                     let _ = writeln!(self.out, "export type {name}{generics} = {{");
-                    for (field, ty) in fields {
+                    for TypeField { name: field, ty } in fields {
                         self.indent(depth + 1);
                         let _ = writeln!(self.out, "{field}: {ty},");
                     }
@@ -313,6 +316,7 @@ impl Printer<'_, '_> {
         self.out.push_str(")\n");
     }
 
+    /// How tightly `id` binds as an operand.
     fn precedence(&self, id: ExprId) -> u8 {
         match self.arena.expr(id) {
             Expr::Binary(op, ..) => binary_precedence(*op),
@@ -479,7 +483,7 @@ pub fn print(arena: &Arena, block: &[Stmt]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::luau::ast::{Ast, Entry, Parameter, local};
+    use crate::luau::ast::{Ast, Entry, TypedName, local};
 
     fn printed(build: impl FnOnce(&Ast<'static>) -> Vec<Stmt<'static>>) -> String {
         let ast = Ast::default();
@@ -513,7 +517,7 @@ mod tests {
     fn closures_indent_their_bodies() {
         let text = printed(|ast| {
             let closure = |ast: &Ast<'static>| {
-                let parameters = vec![Parameter::new(Name::Fixed("A"), "number")];
+                let parameters = vec![TypedName::new(Name::Fixed("A"), "number")];
                 ast.function(Compile::Interpreted, parameters, None, vec![Stmt::Return(vec![ast.fixed("A")])])
             };
             let table = ast.table([Entry { key: Some("F".into()), value: closure(ast) }], TableStyle::EntryPerLine);
@@ -530,7 +534,7 @@ mod tests {
     fn native_functions_carry_the_attribute_where_luau_reads_it() {
         let text = printed(|ast| {
             let body = || vec![Stmt::Return(vec![ast.fixed("A")])];
-            let parameters = || vec![Parameter::new(Name::Fixed("A"), "number")];
+            let parameters = || vec![TypedName::new(Name::Fixed("A"), "number")];
             let closure = ast.function(Compile::Native, parameters(), Some("number".into()), body());
             let local_function = Stmt::Function {
                 compile: Compile::Native,
