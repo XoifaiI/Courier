@@ -5,9 +5,8 @@ use super::read::{ReadContext, Reader};
 use super::write::{Context, Writer};
 use crate::codegen::pieces::Piece;
 use crate::layout::{BytesKind, Count, PathId, ascii_bytes};
-use crate::luau::builtins::{BUFFER_COPY, BUFFER_CREATE, READSTRING, RSHIFT, UTF8_LEN, WRITESTRING};
+use crate::luau::builtins::{BUFFER_COPY, BUFFER_CREATE, READSTRING, RSHIFT, WRITESTRING};
 use crate::luau::{Ast, Block, ExprId, Name, Stmt, assign, decrease, local, when};
-use crate::schema::Side;
 
 /// The bytes `characters` of ASCII take, as Luau: `ascii_bytes` at run time.
 fn ascii_length(ast: &Ast, characters: ExprId) -> ExprId {
@@ -119,16 +118,9 @@ impl<'a> Reader<'_, '_, 'a> {
         out.push(decrease(ast.fixed("ByteCursor"), bytes));
         match kind {
             BytesKind::String => {
+                // Any bytes, as a Luau string holds: encrypted, compressed or binary text
+                // arrives as it was sent.
                 out.push(local(value, ast.invoke(READSTRING, [self.source(), ast.fixed("ByteCursor"), bytes])));
-                // A server refuses a client's string that is not UTF-8, which Roblox's text
-                // services and data stores do not take. `utf8.len` reads each byte: Bench's 500
-                // strings took 15 µs more to read, 22 µs before. Testing for bytes past ASCII
-                // first, or one `utf8.len` over a message's bytes with each string starting a
-                // character, took as long or longer.
-                if self.from == Side::Client {
-                    let invalid = ast.eq(ast.invoke(UTF8_LEN, [ast.name(value)]), ast.nil());
-                    out.push(when(invalid, vec![self.refuse()]));
-                }
             }
             BytesKind::Ascii => {
                 let unpacked = self.emitter.call(Piece::UnpackAscii, [self.source(), ast.fixed("ByteCursor"), length]);

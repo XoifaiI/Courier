@@ -43,7 +43,6 @@ pub const TABLE_CONCAT: &str = "table.concat";
 
 pub const STRING_LEN: &str = "string.len";
 pub const STRING_SUB: &str = "string.sub";
-pub const UTF8_LEN: &str = "utf8.len";
 
 pub const TYPEOF: &str = "typeof";
 pub const ERROR: &str = "error";

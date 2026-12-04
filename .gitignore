@@ -17,3 +17,4 @@
 
 /bench/vendor/
 /Internal/
+/compiler/crates/compiler/tests/
