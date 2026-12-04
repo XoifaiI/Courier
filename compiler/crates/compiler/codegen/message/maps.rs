@@ -5,7 +5,7 @@ use super::BITS_PAST_CURSOR;
 use super::HeadCheck;
 use super::read::{ReadContext, ReadLocals, Reader};
 use super::write::{Context, Writer};
-use crate::codegen::emitter::Base;
+use crate::codegen::emitter::Binding;
 use crate::codegen::pieces::Piece;
 use crate::layout::{Count, Leaf, NodeId, PathId};
 use crate::luau::builtins::{BAND, COUNTLZ, MIN, READU32, RSHIFT, TABLE_CLONE};
@@ -47,7 +47,7 @@ impl<'a> Writer<'_, '_, 'a> {
             Count::Coded { .. } => (0, None),
         };
         let mut out = vec![
-            Stmt::Local(total, Some("number".into()), Some(ast.number(0))),
+            Stmt::Local { name: total, ty: Some("number".into()), value: Some(ast.number(0)) },
             Stmt::ForIn(
                 vec![Name::Fixed("_")],
                 vec![ast.fixed("next"), emitter.read(path)],
@@ -75,8 +75,8 @@ impl<'a> Writer<'_, '_, 'a> {
     ) -> Block<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let (key_local, value_local) = (emitter.temp('K'), emitter.temp('X'));
-        emitter.bind(emitter.layout.node(key).base, Base::Local(key_local));
-        emitter.bind(emitter.layout.node(value).base, Base::Local(value_local));
+        emitter.bind(emitter.layout.node(key).base, Binding::Local(key_local));
+        emitter.bind(emitter.layout.node(value).base, Binding::Local(value_local));
         let iterable = vec![ast.fixed("next"), ast.cast(emitter.read(path), "any")];
         let key_prefix = self.inner_prefix(context, path, "[key].");
         let value_prefix = self.inner_prefix(context, path, "[value].");
@@ -100,55 +100,6 @@ fn head_check(head_end: Option<Name>) -> HeadCheck {
 }
 
 impl<'a> Reader<'_, '_, 'a> {
-    /// Reads a map into the local `map`.
-    pub(super) fn read_map(
-        &self,
-        context: ReadContext<'a>,
-        count: Count,
-        (key, value): (NodeId, NodeId),
-        total: ExprId,
-        map: Name<'a>,
-        out: &mut Block<'a>,
-    ) {
-        let (emitter, ast) = (self.emitter, self.emitter.ast);
-        let entry_bits = emitter.layout.node(key).min_bits + emitter.layout.node(value).min_bits;
-        out.push(when(ast.gt(ast.mul(total, ast.number(entry_bits)), self.room()), vec![self.refuse()]));
-        let validated = self.validatable(&[key, value]);
-        let create = || local(map, ast.cast(self.map_table(count, total), "any"));
-        if !validated {
-            out.push(create());
-        }
-        let head_end = self.hoist_heads(&[key, value], total, out);
-        if validated {
-            let end = head_end.expect("a validated map's heads are hoisted");
-            self.validate(context, &[key, value], total, end, out);
-            out.push(create());
-        }
-        let entry = ReadContext { head_end: head_end.or(context.head_end), checked: validated, ..context };
-        let mut body = Vec::new();
-        let key_local = emitter.temp('K');
-        let paired = if head_end.is_some() { self.read_pair(entry, key, value, &mut body) } else { None };
-        let read_value = match paired {
-            Some((read_key, read_value)) => {
-                body.push(local(key_local, read_key));
-                read_value
-            }
-            None => {
-                let read_key = self.node_read(entry, key, head_check(head_end), None, &mut body);
-                body.push(local(key_local, read_key));
-                self.node_read(entry, value, head_check(head_end), None, &mut body)
-            }
-        };
-        let target = ast.index(ast.name(map), ast.name(key_local));
-        if self.is_bare_instance(value) {
-            // An instance that did not arrive leaves no entry.
-            body.push(when(read_value, vec![assign(target, read_value)]));
-        } else {
-            body.push(assign(target, read_value));
-        }
-        out.push(Stmt::For(emitter.temp('I'), ast.number(1), total, body));
-    }
-
     /// The new table a map is read into.
     fn map_table(&self, count: Count, total: ExprId) -> ExprId {
         let ast = self.emitter.ast;
@@ -189,7 +140,7 @@ impl<'a> Reader<'_, '_, 'a> {
         }
         let (key_locals, value_locals) = (ReadLocals::new(emitter, key), ReadLocals::new(emitter, value));
         let pairs = |node: NodeId, locals: &ReadLocals<'a>| {
-            emitter.layout.leaves(node).iter().copied().zip(locals.leaves.clone()).collect::<Vec<_>>()
+            emitter.layout.leaves(node).iter().copied().zip(locals.leaves.iter().copied()).collect::<Vec<_>>()
         };
         let (key_leaves, value_leaves) = (pairs(key, &key_locals), pairs(value, &value_locals));
         let declared = key_leaves.iter().chain(&value_leaves).map(|(leaf, name)| (*name, self.leaf_type(leaf)));
@@ -219,5 +170,44 @@ impl<'a> Reader<'_, '_, 'a> {
             self.shape_value(emitter.layout.node(node).shape, &leaves, &tails, &[], None)
         };
         Some((shape(key, &key_locals), shape(value, &value_locals)))
+    }
+
+    /// Reads a map into the local `map`.
+    pub(super) fn read_map(
+        &self,
+        context: ReadContext<'a>,
+        count: Count,
+        (key, value): (NodeId, NodeId),
+        total: ExprId,
+        map: Name<'a>,
+        out: &mut Block<'a>,
+    ) {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let entry_bits = emitter.layout.node(key).min_bits + emitter.layout.node(value).min_bits;
+        out.push(when(ast.gt(ast.mul(total, ast.number(entry_bits)), self.room()), vec![self.refuse()]));
+        let create = || vec![local(map, ast.cast(self.map_table(count, total), "any"))];
+        let (entry, head_end) = self.check_and_create(context, &[key, value], total, create, out);
+        let mut body = Vec::new();
+        let key_local = emitter.temp('K');
+        let paired = if head_end.is_some() { self.read_pair(entry, key, value, &mut body) } else { None };
+        let read_value = match paired {
+            Some((read_key, read_value)) => {
+                body.push(local(key_local, read_key));
+                read_value
+            }
+            None => {
+                let read_key = self.node_read(entry, key, head_check(head_end), None, &mut body);
+                body.push(local(key_local, read_key));
+                self.node_read(entry, value, head_check(head_end), None, &mut body)
+            }
+        };
+        let target = ast.index(ast.name(map), ast.name(key_local));
+        if self.is_bare_instance(value) {
+            // An instance that did not arrive leaves no entry.
+            body.push(when(read_value, vec![assign(target, read_value)]));
+        } else {
+            body.push(assign(target, read_value));
+        }
+        out.push(Stmt::For { variable: emitter.temp('I'), from: ast.number(1), to: total, body });
     }
 }

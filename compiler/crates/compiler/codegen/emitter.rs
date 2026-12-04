@@ -2,8 +2,8 @@
 //!
 //! The module's state is which runtime pieces its code used (`pieces`).
 //!
-//! A function's state is its temporary names, which node values are bound to which Luau
-//! names, and every field read it emitted. When the function is done, `hoist` turns each
+//! A function's state is its temporary names, where each node's value comes from (its
+//! `Binding`), and every field read it emitted. When the function is done, `hoist` turns each
 //! field read repeated in one scope into a local, so `Item.Position.X` is looked up once.
 
 use std::cell::{Cell, RefCell};
@@ -15,7 +15,7 @@ use crate::schema::Schema;
 
 /// Where a node's value comes from in the function being generated.
 #[derive(Debug, Clone, Copy)]
-pub enum Base<'a> {
+pub enum Binding<'a> {
     /// The node is the function's parameters: each field is a parameter of its own name.
     Parameters,
     /// The node is the value of this local.
@@ -49,10 +49,56 @@ pub struct Emitter<'e, 'a> {
     pub ast: &'e Ast<'a>,
     pieces: Cell<Pieces>,
     temporaries: Cell<u32>,
-    bases: RefCell<Vec<(PathId, Base<'a>)>>,
+    bindings: RefCell<Vec<(PathId, Binding<'a>)>>,
     reads: RefCell<Vec<FieldRead>>,
     scopes: RefCell<Vec<Scope>>,
-    current: Cell<Option<u32>>,
+    current_scope: Cell<Option<u32>>,
+}
+
+/// Puts each scope's hoisted locals where its `Stmt::Slot` stands, in `block` and the blocks
+/// inside it.
+fn fill_slots<'a>(block: &mut Block<'a>, hoisted_locals: &mut [Block<'a>]) {
+    let mut index = 0;
+    while index < block.len() {
+        if let Stmt::Slot(slot) = block[index] {
+            let statements = std::mem::take(&mut hoisted_locals[slot as usize]);
+            let count = statements.len();
+            block.splice(index..=index, statements);
+            index += count;
+            continue;
+        }
+        match &mut block[index] {
+            Stmt::If(branches, otherwise) => {
+                for (_, body) in branches.iter_mut() {
+                    fill_slots(body, hoisted_locals);
+                }
+                if let Some(body) = otherwise {
+                    fill_slots(body, hoisted_locals);
+                }
+            }
+            Stmt::While(_, body)
+            | Stmt::For { variable: _, from: _, to: _, body }
+            | Stmt::ForIn(_, _, body)
+            | Stmt::Do(body) => {
+                fill_slots(body, hoisted_locals);
+            }
+            Stmt::Function { body, .. } => fill_slots(body, hoisted_locals),
+            Stmt::Local { .. }
+            | Stmt::Locals(..)
+            | Stmt::Declare(..)
+            | Stmt::Assign(..)
+            | Stmt::Compound(..)
+            | Stmt::Call(..)
+            | Stmt::CallLines(..)
+            | Stmt::Return(..)
+            | Stmt::Break
+            | Stmt::TypeAlias { .. }
+            | Stmt::Verbatim(..)
+            | Stmt::Blank
+            | Stmt::Slot(..) => {}
+        }
+        index += 1;
+    }
 }
 
 impl<'e, 'a> Emitter<'e, 'a> {
@@ -63,10 +109,10 @@ impl<'e, 'a> Emitter<'e, 'a> {
             ast,
             pieces: Cell::default(),
             temporaries: Cell::new(0),
-            bases: RefCell::default(),
+            bindings: RefCell::default(),
             reads: RefCell::default(),
             scopes: RefCell::default(),
-            current: Cell::new(None),
+            current_scope: Cell::new(None),
         }
     }
 
@@ -76,10 +122,6 @@ impl<'e, 'a> Emitter<'e, 'a> {
         let next = self.temporaries.get() + 1;
         self.temporaries.set(next);
         Name::Temp(letter, next)
-    }
-
-    pub fn fixed(&self, name: &'a str) -> ExprId {
-        self.ast.fixed(name)
     }
 
     /// The runtime's `piece`, which the module now declares.
@@ -94,44 +136,44 @@ impl<'e, 'a> Emitter<'e, 'a> {
     }
 
     /// The runtime pieces the module's code used so far.
-    pub fn used(&self) -> Pieces {
+    pub fn used_pieces(&self) -> Pieces {
         self.pieces.get()
     }
 
     pub fn begin_function(&self) {
         self.temporaries.set(0);
-        self.bases.borrow_mut().clear();
+        self.bindings.borrow_mut().clear();
         self.reads.borrow_mut().clear();
         self.scopes.borrow_mut().clear();
-        self.current.set(None);
+        self.current_scope.set(None);
     }
 
-    /// From now on the value at `path` is `base`; a later binding of the same path wins.
-    pub fn bind(&self, path: PathId, base: Base<'a>) {
-        self.bases.borrow_mut().push((path, base));
+    /// From now on the value at `path` comes from `binding`; a later binding of the same path wins.
+    pub fn bind(&self, path: PathId, binding: Binding<'a>) {
+        self.bindings.borrow_mut().push((path, binding));
     }
 
-    fn base(&self, path: PathId) -> Option<Base<'a>> {
-        self.bases.borrow().iter().rev().find(|(bound, _)| *bound == path).map(|(_, base)| *base)
+    fn binding(&self, path: PathId) -> Option<Binding<'a>> {
+        self.bindings.borrow().iter().rev().find(|(bound, _)| *bound == path).map(|(_, binding)| *binding)
     }
 
     /// The expression for the value at `path`: a bound local, a parameter, or a field of its
     /// parent's value.
     pub fn read(&self, path: PathId) -> ExprId {
-        match self.base(path) {
-            Some(Base::Local(name)) => return self.ast.name(name),
-            Some(Base::Value(value)) => return value,
-            Some(Base::Column { column, position }) => {
+        match self.binding(path) {
+            Some(Binding::Local(name)) => return self.ast.name(name),
+            Some(Binding::Value(value)) => return value,
+            Some(Binding::Column { column, position }) => {
                 let expr = self.ast.index(self.ast.name(column), self.ast.name(position));
                 return self.record(path, expr);
             }
-            Some(Base::Parameters) | None => {}
+            Some(Binding::Parameters) | None => {}
         }
         let step = self.layout.path(path);
         let (Some(parent), Some(field)) = (step.parent, step.field) else {
             panic!("path {path:?} is a node's value with nothing bound to it");
         };
-        if let Some(Base::Parameters) = self.base(parent) {
+        if let Some(Binding::Parameters) = self.binding(parent) {
             return self.ast.name(Name::Field(field));
         }
         let object = self.read(parent);
@@ -141,7 +183,7 @@ impl<'e, 'a> Emitter<'e, 'a> {
 
     /// Notes a read of the value at `path`, for `hoist`.
     fn record(&self, path: PathId, expr: ExprId) -> ExprId {
-        if let Some(scope) = self.current.get() {
+        if let Some(scope) = self.current_scope.get() {
             self.reads.borrow_mut().push(FieldRead { path, expr, scope, hoisted: false });
         }
         expr
@@ -151,12 +193,12 @@ impl<'e, 'a> Emitter<'e, 'a> {
     /// that `hoist` fills with the locals for field reads repeated inside it.
     pub fn scope(&self, base: PathId, emit: impl FnOnce() -> Block<'a>) -> Block<'a> {
         let slot = self.scopes.borrow().len() as u32;
-        let parent = self.current.get();
+        let parent = self.current_scope.get();
         self.scopes.borrow_mut().push(Scope { parent, base });
-        self.current.set(Some(slot));
+        self.current_scope.set(Some(slot));
         let mut block = vec![Stmt::Slot(slot)];
         block.extend(emit());
-        self.current.set(parent);
+        self.current_scope.set(parent);
         block
     }
 
@@ -186,15 +228,13 @@ impl<'e, 'a> Emitter<'e, 'a> {
     fn owner(&self, read: &FieldRead) -> u32 {
         let scopes = self.scopes.borrow();
         let mut owner = read.scope;
-        let mut passed = read.scope;
-        while let Some(parent) = scopes[passed as usize].parent {
-            let inner_base = scopes[passed as usize].base;
+        while let Some(parent) = scopes[owner as usize].parent {
+            let inner_base = scopes[owner as usize].base;
             let blocks = inner_base != read.path && self.is_within(read.path, inner_base);
             if blocks || !self.is_within(read.path, scopes[parent as usize].base) {
                 break;
             }
             owner = parent;
-            passed = parent;
         }
         owner
     }
@@ -203,7 +243,7 @@ impl<'e, 'a> Emitter<'e, 'a> {
     /// top of that scope, shallow paths first so deeper ones can use them.
     pub fn hoist(&self, body: &mut Block<'a>) {
         let scope_count = self.scopes.borrow().len();
-        let mut filled: Vec<Block<'a>> = vec![Vec::new(); scope_count];
+        let mut hoisted_locals: Vec<Block<'a>> = vec![Vec::new(); scope_count];
         let owners: Vec<u32> = self.reads.borrow().iter().map(|read| self.owner(read)).collect();
         for scope in 0..scope_count as u32 {
             let mut paths: Vec<PathId> = Vec::new();
@@ -225,56 +265,15 @@ impl<'e, 'a> Emitter<'e, 'a> {
                 }
                 let name = self.temp('R');
                 let first = self.reads.borrow()[uses[0]].expr;
-                let definition = self.ast.push(self.ast.get(first));
+                let definition = self.ast.push(self.ast.expr(first));
                 for index in uses {
                     let mut reads = self.reads.borrow_mut();
                     reads[index].hoisted = true;
                     self.ast.replace(reads[index].expr, Expr::Name(name));
                 }
-                filled[scope as usize].push(local(name, definition));
+                hoisted_locals[scope as usize].push(local(name, definition));
             }
         }
-        fill_slots(body, &mut filled);
-    }
-}
-
-fn fill_slots<'a>(block: &mut Block<'a>, filled: &mut [Block<'a>]) {
-    let mut index = 0;
-    while index < block.len() {
-        if let Stmt::Slot(slot) = block[index] {
-            let statements = std::mem::take(&mut filled[slot as usize]);
-            let count = statements.len();
-            block.splice(index..=index, statements);
-            index += count;
-            continue;
-        }
-        match &mut block[index] {
-            Stmt::If(branches, otherwise) => {
-                for (_, body) in branches.iter_mut() {
-                    fill_slots(body, filled);
-                }
-                if let Some(body) = otherwise {
-                    fill_slots(body, filled);
-                }
-            }
-            Stmt::While(_, body) | Stmt::For(_, _, _, body) | Stmt::ForIn(_, _, body) | Stmt::Do(body) => {
-                fill_slots(body, filled);
-            }
-            Stmt::Function { body, .. } => fill_slots(body, filled),
-            Stmt::Local(..)
-            | Stmt::Locals(..)
-            | Stmt::Declare(..)
-            | Stmt::Assign(..)
-            | Stmt::Compound(..)
-            | Stmt::Call(..)
-            | Stmt::CallLines(..)
-            | Stmt::Return(..)
-            | Stmt::Break
-            | Stmt::TypeAlias { .. }
-            | Stmt::Verbatim(..)
-            | Stmt::Blank
-            | Stmt::Slot(..) => {}
-        }
-        index += 1;
+        fill_slots(body, &mut hoisted_locals);
     }
 }

@@ -57,7 +57,17 @@ struct Attribute {
     arguments: Vec<f64>,
 }
 
-/// Where a list of fields appears, which decides the names its fields may take.
+/// Where a list of fields appears. Only an event's own fields may be views: a struct's,
+/// union's or function's Luau type is the same for its sender and its receiver.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FieldsOf {
+    Struct,
+    Variant,
+    Event,
+    Function,
+}
+
+/// The state of parsing one unit: the tokens, the place reached, and what has been declared.
 struct Parser<'s> {
     /// Every token of the unit, ending with one `End`.
     tokens: Vec<(Token<'s>, Span)>,
@@ -79,7 +89,7 @@ struct Parser<'s> {
     unreliable_events: Vec<(usize, Span)>,
     /// The struct of each `@soa` list and where the attribute was written, checked after
     /// parsing for fields that may be nil, since it may be declared later.
-    soa_structs: Vec<(StructId, Span)>,
+    column_structs: Vec<(StructId, Span)>,
     /// Each delta event's index in `schema.events` and where `@delta` was written, checked
     /// after parsing to have a field it can leave out.
     delta_events: Vec<(usize, Span)>,
@@ -188,19 +198,24 @@ fn one_of(keywords: &[Keyword]) -> String {
     }
 }
 
+/// The largest whole number a Luau number holds exactly, 2^53. An int's ends lie within it, so
+/// the span between them fits an `i64`.
+const MAX_EXACT_INT: f64 = 9_007_199_254_740_992.0;
+
 fn is_whole(number: f64) -> bool {
     number.fract() == 0.0
 }
 
-/// Whether a map may be keyed by this type: a bool, a number, an enum or a string.
-fn can_be_map_key(ty: &Type) -> bool {
+/// Whether values of this type can be told apart by `==` in Luau, as a map's keys and a
+/// `@distinct` list's items are: a bool, a number, an enum or a string.
+fn is_key_type(ty: &Type) -> bool {
     match ty {
         Type::Bool
         | Type::Int { .. }
         | Type::Float { .. }
         | Type::Real { .. }
         | Type::Enum(_)
-        | Type::Text(_)
+        | Type::String(_)
         | Type::Ascii(_) => true,
         Type::Vector { .. }
         | Type::RealVector
@@ -229,7 +244,7 @@ impl<'s> Parser<'s> {
             file_names,
             declaration_spans: HashMap::new(),
             unreliable_events: Vec::new(),
-            soa_structs: Vec::new(),
+            column_structs: Vec::new(),
             delta_events: Vec::new(),
         }
     }
@@ -358,7 +373,7 @@ impl<'s> Parser<'s> {
         let (name, span) = self.expect_name("a struct name")?;
         let id = StructId(self.schema.structs.len() as u32);
         self.declare(Cow::Borrowed(name), span)?;
-        let fields = self.fields(false)?;
+        let fields = self.fields(FieldsOf::Struct)?;
         if fields.is_empty() {
             return Err((span, SchemaError::EmptyStruct));
         }
@@ -378,7 +393,7 @@ impl<'s> Parser<'s> {
             if variants.iter().any(|existing| existing.name == variant) {
                 return Err((span, SchemaError::Repeated { kind: "variant", name: variant.to_string() }));
             }
-            let fields = if parser.at("{") { parser.fields(false)? } else { Vec::new() };
+            let fields = if parser.at("{") { parser.fields(FieldsOf::Variant)? } else { Vec::new() };
             if fields.iter().any(|field| field.name == UNION_TAG) {
                 return Err((span, SchemaError::VariantTag));
             }
@@ -408,7 +423,7 @@ impl<'s> Parser<'s> {
         if let Some(delta) = delta.filter(|_| !reliable) {
             return Err((delta, SchemaError::DeltaUnreliable));
         }
-        let fields = self.fields(true)?;
+        let fields = self.fields(FieldsOf::Event)?;
         self.schema.events.push(Event {
             name: Cow::Borrowed(name),
             from,
@@ -437,12 +452,12 @@ impl<'s> Parser<'s> {
         if let Some(delta) = delta {
             return Err((delta, SchemaError::DeltaFunction));
         }
-        let arguments = self.fields(false)?;
+        let arguments = self.fields(FieldsOf::Function)?;
         if arguments.iter().any(|field| field.name == CALL_ID) {
             return Err((span, SchemaError::CallIdArgument));
         }
         self.expect_symbol("->")?;
-        let results = self.fields(false)?;
+        let results = self.fields(FieldsOf::Function)?;
         self.schema.functions.push(Function { name: Cow::Borrowed(name), from, weight, arguments, results });
         Ok(())
     }
@@ -492,10 +507,8 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// `{ Name: Type, ... }`, which may be empty. `own` says they are an event's own fields,
-    /// the only ones that may be views, as a struct's or union's Luau type is the same for its
-    /// sender and its receiver.
-    fn fields(&mut self, own: bool) -> Parsed<Vec<Field<'s>>> {
+    /// `{ Name: Type, ... }`, which may be empty.
+    fn fields(&mut self, of: FieldsOf) -> Parsed<Vec<Field<'s>>> {
         let mut fields: Vec<Field<'s>> = Vec::new();
         self.braced_list(|parser| {
             let (name, span) = parser.expect_name("a field name")?;
@@ -508,7 +521,10 @@ impl<'s> Parser<'s> {
             parser.expect_symbol(":")?;
             let ty = parser.ty()?;
             let attributes = parser.attributes(AttributePlace::Field)?;
-            if let Some(view) = attributes.iter().find(|attribute| attribute.name == AttributeName::View && !own) {
+            let view = attributes.iter().find(|attribute| attribute.name == AttributeName::View);
+            if let Some(view) = view
+                && of != FieldsOf::Event
+            {
                 return Err((view.span, SchemaError::ViewPlace));
             }
             let ty = parser.field_attributes(ty, &attributes)?;
@@ -576,26 +592,16 @@ impl<'s> Parser<'s> {
                     form.sorted = true;
                 }
                 AttributeName::Distinct => {
-                    let keyed = matches!(
-                        self.schema.ty(element),
-                        Type::Bool
-                            | Type::Int { .. }
-                            | Type::Float { .. }
-                            | Type::Real { .. }
-                            | Type::Enum(_)
-                            | Type::Text(_)
-                            | Type::Ascii(_)
-                    );
-                    if !keyed {
+                    if !is_key_type(self.schema.ty(element)) {
                         return Err((attribute.span, SchemaError::DistinctElements));
                     }
                     form.distinct = true;
                 }
                 AttributeName::Soa => {
                     let Type::Struct(id) = *self.schema.ty(element) else {
-                        return Err((attribute.span, SchemaError::SoaElements));
+                        return Err((attribute.span, SchemaError::ColumnElements));
                     };
-                    self.soa_structs.push((id, attribute.span));
+                    self.column_structs.push((id, attribute.span));
                     form.columns = true;
                 }
                 AttributeName::View => form.view = true,
@@ -656,7 +662,7 @@ impl<'s> Parser<'s> {
             BuiltInType::Rotation => Type::Rotation { degrees: self.parenthesized_degrees(span)? },
             BuiltInType::Unit => Type::Unit { degrees: self.parenthesized_degrees(span)? },
             BuiltInType::CFrame => self.cframe_type(span)?,
-            BuiltInType::String => Type::Text(self.optional_size()?),
+            BuiltInType::String => Type::String(self.optional_size()?),
             BuiltInType::Ascii => Type::Ascii(self.optional_size()?),
             BuiltInType::Buffer => Type::Buffer(self.optional_size()?),
             BuiltInType::Instance => self.instance_type()?,
@@ -672,7 +678,8 @@ impl<'s> Parser<'s> {
         self.expect_symbol("..")?;
         let max = self.expect_number()?;
         self.expect_symbol(")")?;
-        if !is_whole(min) || !is_whole(max) || min >= max {
+        let exact = |end: f64| is_whole(end) && end.abs() <= MAX_EXACT_INT;
+        if !exact(min) || !exact(max) || min >= max {
             return Err((span, SchemaError::IntRange { min, max }));
         }
         Ok(Type::Int { min: min as i64, max: max as i64, wraps: false })
@@ -699,8 +706,8 @@ impl<'s> Parser<'s> {
         Ok(range)
     }
 
-    /// The largest error a rotation may be sent with, in degrees.
-    fn rotation_error(&mut self, span: Span) -> Parsed<f64> {
+    /// The largest error a rotation or unit vector may be sent with, in degrees.
+    fn error_degrees(&mut self, span: Span) -> Parsed<f64> {
         let degrees = self.expect_number()?;
         if !(0.001..=45.0).contains(&degrees) {
             return Err((span, SchemaError::Degrees(degrees)));
@@ -711,7 +718,7 @@ impl<'s> Parser<'s> {
     /// `(degrees)`, after `rotation` or `unit`.
     fn parenthesized_degrees(&mut self, span: Span) -> Parsed<f64> {
         self.expect_symbol("(")?;
-        let degrees = self.rotation_error(span)?;
+        let degrees = self.error_degrees(span)?;
         self.expect_symbol(")")?;
         Ok(degrees)
     }
@@ -721,7 +728,7 @@ impl<'s> Parser<'s> {
         self.expect_symbol("(")?;
         let (min, max, step) = self.quantized_range(BuiltInType::CFrame, span)?;
         self.expect_symbol(",")?;
-        let degrees = self.rotation_error(span)?;
+        let degrees = self.error_degrees(span)?;
         self.expect_symbol(")")?;
         Ok(Type::CFrame { min, max, step, degrees })
     }
@@ -745,7 +752,7 @@ impl<'s> Parser<'s> {
         Ok(Bounds { min: min as u32, max: Some(max as u32) })
     }
 
-    /// The `(Bounds)` that may follow `string` or `buffer`.
+    /// The `(Bounds)` that may follow `string`, `ascii` or `buffer`.
     fn optional_size(&mut self) -> Parsed<Bounds> {
         if !self.eat("(") {
             return Ok(Bounds::UNBOUNDED);
@@ -769,7 +776,7 @@ impl<'s> Parser<'s> {
     fn map_type(&mut self, span: Span) -> Parsed<Type<'s>> {
         self.expect_symbol("(")?;
         let key = self.ty()?;
-        if !can_be_map_key(self.schema.ty(key)) {
+        if !is_key_type(self.schema.ty(key)) {
             return Err((span, SchemaError::MapKey));
         }
         self.expect_symbol(",")?;
@@ -802,7 +809,7 @@ impl Parser<'_> {
         // First, since `holds_instance` would never finish on a type that holds itself.
         self.check_no_type_holds_itself()?;
         self.check_unreliable_events()?;
-        self.check_soa_structs()?;
+        self.check_column_structs()?;
         self.check_delta_events()
     }
 
@@ -818,12 +825,12 @@ impl Parser<'_> {
 
     /// A list held as a struct of lists finds its length in its first field's list, and each
     /// field's list must be as long, so none may hold a nil. A struct always has a field.
-    fn check_soa_structs(&self) -> Parsed<()> {
-        for &(id, span) in &self.soa_structs {
+    fn check_column_structs(&self) -> Parsed<()> {
+        for &(id, span) in &self.column_structs {
             let fields = &self.schema.structure(id).fields;
             if fields.iter().any(|field| matches!(self.schema.ty(field.ty), Type::Optional(_) | Type::Instance { .. }))
             {
-                return Err((span, SchemaError::SoaElements));
+                return Err((span, SchemaError::ColumnElements));
             }
         }
         Ok(())
@@ -892,7 +899,7 @@ impl Parser<'_> {
             | Type::Unit { .. }
             | Type::CFrame { .. }
             | Type::Enum(_)
-            | Type::Text(_)
+            | Type::String(_)
             | Type::Ascii(_)
             | Type::Buffer(_)
             | Type::Instance { .. }
@@ -917,6 +924,22 @@ mod tests {
         match parse(source) {
             Err(Error::Schema(_, error)) => error,
             other => panic!("expected a schema error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ints_past_what_luau_holds_exactly_are_refused() {
+        let wide = "event E from Server { X: int(-9000000000000000000..9000000000000000000) }";
+        assert!(matches!(error(wide), SchemaError::IntRange { .. }));
+        let sorted = "event E from Server { X: int(-9000000000000000000..9000000000000000000)[] @sorted }";
+        assert!(matches!(error(sorted), SchemaError::IntRange { .. }));
+        assert!(parse("event E from Server { X: int(-9007199254740992..-9007199254740000) }").is_ok());
+    }
+
+    #[test]
+    fn built_in_type_names_cannot_be_declared() {
+        for source in ["enum bool { Yes, No }", "struct u8 { A: bool }", "union int { A }", "struct unit { A: u8 }"] {
+            assert!(matches!(error(source), SchemaError::ReservedName(_)), "{source}");
         }
     }
 
@@ -957,7 +980,7 @@ struct S { X: u8 }",
             let expected = match kind {
                 "sorted" => matches!(error, SchemaError::SortedElements),
                 "distinct" => matches!(error, SchemaError::DistinctElements),
-                "soa" => matches!(error, SchemaError::SoaElements),
+                "soa" => matches!(error, SchemaError::ColumnElements),
                 "list" => matches!(error, SchemaError::ListAttribute(_)),
                 "view place" => matches!(error, SchemaError::ViewPlace),
                 "view with" => matches!(error, SchemaError::ViewWith),

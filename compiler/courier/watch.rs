@@ -35,6 +35,7 @@ fn snapshot(schemas: &[PathBuf]) -> Snapshot {
 /// Compiles each folder of schemas whenever its schemas change, appear or go, until the process is
 /// stopped. A folder found once stays watched.
 pub(crate) fn watch(options: &Options) -> ! {
+    println!("watching for changes; stop with Ctrl+C");
     let mut watched: BTreeMap<PathBuf, WatchedFolder> = BTreeMap::new();
     let mut last_scan: Option<Instant> = None;
     loop {

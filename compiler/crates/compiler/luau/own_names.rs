@@ -23,6 +23,166 @@ pub struct OwnNames<'a> {
     symbols: HashMap<u32, String>,
 }
 
+/// The letter and number of a name shaped like a temporary, as `S12` is.
+fn temp_shape(name: &str) -> Option<(char, u32)> {
+    let mut characters = name.chars();
+    let letter = characters.next()?;
+    let digits = characters.as_str();
+    if !letter.is_ascii_uppercase() || digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    // `S012` prints differently from the temporary `S12`.
+    if digits.len() > 1 && digits.starts_with('0') {
+        return None;
+    }
+    Some((letter, digits.parse().ok()?))
+}
+
+/// The names other than the module's own that one of them could meet: its own spelling, or
+/// one of the numbered names it could move to.
+struct Taken<'o> {
+    own: &'o HashSet<&'o str>,
+    /// For each first byte, the lengths an own name or one of its numbered names can have:
+    /// most names fail this, and are passed by.
+    lengths: [u64; 256],
+    /// The own names shaped like a temporary, such as `S12`, as its letter and number.
+    temp_shaped: HashSet<(char, u32)>,
+    names: HashSet<String>,
+}
+
+impl<'o> Taken<'o> {
+    fn new(own: &'o HashSet<&'o str>) -> Taken<'o> {
+        let mut lengths = [0u64; 256];
+        for name in own {
+            let Some(&first) = name.as_bytes().first() else { continue };
+            // Its own length, and every length from two more on, for `_1`, `_12`, ...
+            let length = name.len().min(63);
+            let numbered = if length + 2 < 64 { u64::MAX << (length + 2) } else { 1 << 63 };
+            lengths[usize::from(first)] |= (1 << length) | numbered;
+        }
+        let temp_shaped = own.iter().filter_map(|name| temp_shape(name)).collect();
+        Taken { own, lengths, temp_shaped, names: HashSet::new() }
+    }
+
+    /// Notes `name` unless it is one of the module's own, which are settled among themselves.
+    fn note_name(&mut self, name: &Name) {
+        match *name {
+            Name::Field(_) | Name::Symbol(_) => {}
+            // `buffer.readu32` takes the name `buffer`.
+            Name::Fixed(text) => self.note(text.split('.').next().unwrap_or(text)),
+            Name::Temp(letter, number) => self.note_temp(letter, number),
+        }
+    }
+
+    fn note(&mut self, name: &str) {
+        let Some(&first) = name.as_bytes().first() else { return };
+        if self.lengths[usize::from(first)] & (1 << name.len().min(63)) == 0 {
+            return;
+        }
+        if self.own.contains(name) || self.is_numbered_own(name) {
+            self.names.insert(name.to_string());
+        }
+    }
+
+    /// A temporary such as `S12` matters only when an own name has that shape, which is rare.
+    fn note_temp(&mut self, letter: char, number: u32) {
+        if !self.temp_shaped.is_empty() && self.temp_shaped.contains(&(letter, number)) {
+            self.names.insert(format!("{letter}{number}"));
+        }
+    }
+
+    /// `Name_2`, for an own name `Name`.
+    fn is_numbered_own(&self, name: &str) -> bool {
+        let Some((own, number)) = name.rsplit_once('_') else { return false };
+        !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()) && self.own.contains(own)
+    }
+}
+
+/// What the walk over a module's statements finds.
+enum Found<'p, 'a> {
+    /// A name declared outside the templates: a parameter, local, loop variable or function.
+    Declared(Name<'a>),
+    /// The text of a verbatim template.
+    Template(&'p str),
+}
+
+fn parameters<'p, 'a>(parameters: &[Parameter<'a>], each: &mut impl FnMut(Found<'p, 'a>)) {
+    for parameter in parameters {
+        each(Found::Declared(parameter.name));
+    }
+}
+
+/// What `block` finds, in it and in the blocks inside it.
+fn statements<'p, 'a>(block: &'p [Stmt<'a>], each: &mut impl FnMut(Found<'p, 'a>)) {
+    for stmt in block {
+        match stmt {
+            Stmt::Local { name, .. } => each(Found::Declared(*name)),
+            Stmt::Locals(names, ..) => {
+                for name in names {
+                    each(Found::Declared(*name));
+                }
+            }
+            Stmt::Declare(declared) => {
+                for (name, _) in declared {
+                    each(Found::Declared(*name));
+                }
+            }
+            Stmt::For { variable: name, from: _, to: _, body } => {
+                each(Found::Declared(*name));
+                statements(body, each);
+            }
+            Stmt::ForIn(names, _, body) => {
+                for name in names {
+                    each(Found::Declared(*name));
+                }
+                statements(body, each);
+            }
+            Stmt::Function { name, parameters: declared, body, .. } => {
+                each(Found::Declared(*name));
+                parameters(declared, each);
+                statements(body, each);
+            }
+            Stmt::If(branches, otherwise) => {
+                for (_, body) in branches {
+                    statements(body, each);
+                }
+                if let Some(body) = otherwise {
+                    statements(body, each);
+                }
+            }
+            Stmt::While(_, body) | Stmt::Do(body) => statements(body, each),
+            Stmt::Verbatim(text) => each(Found::Template(text)),
+            Stmt::Assign(..)
+            | Stmt::Compound(..)
+            | Stmt::Call(_)
+            | Stmt::CallLines(_)
+            | Stmt::Return(_)
+            | Stmt::Break
+            | Stmt::TypeAlias { .. }
+            | Stmt::Blank
+            | Stmt::Slot(_) => {}
+        }
+    }
+}
+
+/// Calls `each` with everything the module `block` finds, in its functions and its own
+/// statements.
+fn walk<'p, 'a>(arena: &'p Arena<'a>, block: &'p [Stmt<'a>], each: &mut impl FnMut(Found<'p, 'a>)) {
+    for function in &arena.functions {
+        parameters(&function.parameters, each);
+        statements(&function.body, each);
+    }
+    statements(block, each);
+}
+
+/// Every word of `text` that could be a Luau name, whatever it names, so nothing a template
+/// uses is missed.
+fn identifiers(text: &str) -> impl Iterator<Item = &str> {
+    let is_part = |character: char| character.is_ascii_alphanumeric() || character == '_';
+    text.split(move |character: char| !is_part(character))
+        .filter(|word| word.starts_with(|character: char| character.is_ascii_alphabetic() || character == '_'))
+}
+
 impl<'a> OwnNames<'a> {
     /// The own names of the module `block`, built in `arena`.
     pub fn of(arena: &Arena<'a>, block: &[Stmt<'a>]) -> OwnNames<'a> {
@@ -97,166 +257,6 @@ impl<'a> OwnNames<'a> {
     }
 }
 
-/// The names other than the module's own that one of them could meet: its own spelling, or
-/// one of the numbered names it could move to.
-struct Taken<'o> {
-    own: &'o HashSet<&'o str>,
-    /// For each first byte, the lengths an own name or one of its numbered names can have:
-    /// most names fail this, and are passed by.
-    lengths: [u64; 256],
-    /// The own names shaped like a temporary, such as `S12`, as its letter and number.
-    temp_shaped: HashSet<(char, u32)>,
-    names: HashSet<String>,
-}
-
-impl<'o> Taken<'o> {
-    fn new(own: &'o HashSet<&'o str>) -> Taken<'o> {
-        let mut lengths = [0u64; 256];
-        for name in own {
-            let Some(&first) = name.as_bytes().first() else { continue };
-            // Its own length, and every length from two more on, for `_1`, `_12`, ...
-            let length = name.len().min(63);
-            let numbered = if length + 2 < 64 { u64::MAX << (length + 2) } else { 1 << 63 };
-            lengths[usize::from(first)] |= (1 << length) | numbered;
-        }
-        let temp_shaped = own.iter().filter_map(|name| temp_shape(name)).collect();
-        Taken { own, lengths, temp_shaped, names: HashSet::new() }
-    }
-
-    /// Notes `name` unless it is one of the module's own, which are settled among themselves.
-    fn note_name(&mut self, name: &Name) {
-        match *name {
-            Name::Field(_) | Name::Symbol(_) => {}
-            // `buffer.readu32` takes the name `buffer`.
-            Name::Fixed(text) => self.note(text.split('.').next().unwrap_or(text)),
-            Name::Temp(letter, number) => self.note_temp(letter, number),
-        }
-    }
-
-    fn note(&mut self, name: &str) {
-        let Some(&first) = name.as_bytes().first() else { return };
-        if self.lengths[usize::from(first)] & (1 << name.len().min(63)) == 0 {
-            return;
-        }
-        if self.own.contains(name) || self.is_numbered_own(name) {
-            self.names.insert(name.to_string());
-        }
-    }
-
-    /// A temporary such as `S12` matters only when an own name has that shape, which is rare.
-    fn note_temp(&mut self, letter: char, number: u32) {
-        if !self.temp_shaped.is_empty() && self.temp_shaped.contains(&(letter, number)) {
-            self.names.insert(format!("{letter}{number}"));
-        }
-    }
-
-    /// `Name_2`, for an own name `Name`.
-    fn is_numbered_own(&self, name: &str) -> bool {
-        let Some((own, number)) = name.rsplit_once('_') else { return false };
-        !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()) && self.own.contains(own)
-    }
-}
-
-/// The letter and number of a name shaped like a temporary, as `S12` is.
-fn temp_shape(name: &str) -> Option<(char, u32)> {
-    let mut characters = name.chars();
-    let letter = characters.next()?;
-    let digits = characters.as_str();
-    if !letter.is_ascii_uppercase() || digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    // `S012` prints differently from the temporary `S12`.
-    if digits.len() > 1 && digits.starts_with('0') {
-        return None;
-    }
-    Some((letter, digits.parse().ok()?))
-}
-
-/// What the walk over a module's statements finds.
-enum Found<'p, 'a> {
-    /// A name declared outside the templates: a parameter, local, loop variable or function.
-    Declared(Name<'a>),
-    /// The text of a verbatim template.
-    Template(&'p str),
-}
-
-/// Calls `each` with everything the module `block` finds, in its functions and its own
-/// statements.
-fn walk<'p, 'a>(arena: &'p Arena<'a>, block: &'p [Stmt<'a>], each: &mut impl FnMut(Found<'p, 'a>)) {
-    for function in &arena.functions {
-        parameters(&function.parameters, each);
-        statements(&function.body, each);
-    }
-    statements(block, each);
-}
-
-fn parameters<'p, 'a>(parameters: &[Parameter<'a>], each: &mut impl FnMut(Found<'p, 'a>)) {
-    for parameter in parameters {
-        each(Found::Declared(parameter.name));
-    }
-}
-
-/// What `block` finds, in it and in the blocks inside it.
-fn statements<'p, 'a>(block: &'p [Stmt<'a>], each: &mut impl FnMut(Found<'p, 'a>)) {
-    for stmt in block {
-        match stmt {
-            Stmt::Local(name, ..) => each(Found::Declared(*name)),
-            Stmt::Locals(names, ..) => {
-                for name in names {
-                    each(Found::Declared(*name));
-                }
-            }
-            Stmt::Declare(declared) => {
-                for (name, _) in declared {
-                    each(Found::Declared(*name));
-                }
-            }
-            Stmt::For(name, _, _, body) => {
-                each(Found::Declared(*name));
-                statements(body, each);
-            }
-            Stmt::ForIn(names, _, body) => {
-                for name in names {
-                    each(Found::Declared(*name));
-                }
-                statements(body, each);
-            }
-            Stmt::Function { name, parameters: declared, body, .. } => {
-                each(Found::Declared(*name));
-                parameters(declared, each);
-                statements(body, each);
-            }
-            Stmt::If(branches, otherwise) => {
-                for (_, body) in branches {
-                    statements(body, each);
-                }
-                if let Some(body) = otherwise {
-                    statements(body, each);
-                }
-            }
-            Stmt::While(_, body) | Stmt::Do(body) => statements(body, each),
-            Stmt::Verbatim(text) => each(Found::Template(text)),
-            Stmt::Assign(..)
-            | Stmt::Compound(..)
-            | Stmt::Call(_)
-            | Stmt::CallLines(_)
-            | Stmt::Return(_)
-            | Stmt::Break
-            | Stmt::TypeAlias { .. }
-            | Stmt::Blank
-            | Stmt::Slot(_) => {}
-        }
-    }
-}
-
-/// Every word of `text` that could be a Luau name, whatever it names, so nothing a template
-/// uses is missed.
-fn identifiers(text: &str) -> impl Iterator<Item = &str> {
-    let is_part = |character: char| character.is_ascii_alphanumeric() || character == '_';
-    text.split(move |character: char| !is_part(character))
-        .filter(|word| word.starts_with(|character: char| character.is_ascii_alphabetic() || character == '_'))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,7 +276,7 @@ mod tests {
                     Parameter::new(Name::Field("Stream_1"), "number"),
                     Parameter::new(Name::Field("Kind"), "number"),
                 ],
-                returns: "()".into(),
+                returns: Some("()".into()),
                 body: vec![local(Name::Fixed("Cursor"), ast.name(Name::Field("Kind")))],
             },
         ];
@@ -299,7 +299,7 @@ mod tests {
                     Parameter::new(Name::Fixed("Kind"), "number"),
                     Parameter::new(Name::Field("Kind"), "number"),
                 ],
-                returns: "()".into(),
+                returns: Some("()".into()),
                 body: Vec::new(),
             },
         ];
@@ -314,7 +314,7 @@ mod tests {
             compile: Compile::Interpreted,
             name: Name::Fixed("Write"),
             parameters: vec![Parameter::new(Name::Field("S12"), "number"), Parameter::new(Name::Field("V3"), "number")],
-            returns: "()".into(),
+            returns: Some("()".into()),
             body: vec![local(Name::Temp('S', 12), ast.number(0))],
         }];
         let arena = ast.finish();
@@ -338,7 +338,7 @@ mod tests {
                 compile: Compile::Interpreted,
                 name: Name::Symbol(coded),
                 parameters: vec![Parameter::new(Name::Field("ReadA_NAMES"), "number")],
-                returns: "()".into(),
+                returns: Some("()".into()),
                 body: Vec::new(),
             },
         ];

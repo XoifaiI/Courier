@@ -11,8 +11,10 @@
 //! returning a cursor of -1.
 //!
 //! `write.rs` and `read.rs` hold the function of each event and the walk over a node's tails,
-//! and `frame.rs` the loop that reads a whole frame; every other module holds one kind of
-//! value, with its write beside its read.
+//! and `frame.rs` the loop that reads a whole frame. `head.rs` writes and reads a node's head,
+//! and `segments.rs` splits a large one; `delta.rs` holds the `@delta` attribute, and
+//! `accumulator.rs` the word that packed lists fill a few bits at a time. Most of the rest hold
+//! one kind of value or list, with its write beside its read.
 
 mod accumulator;
 mod arrays;
@@ -28,8 +30,8 @@ mod head;
 mod instances;
 mod maps;
 mod packed;
-mod pieces;
 mod read;
+mod segments;
 mod sorted;
 mod unions;
 mod values;
@@ -38,10 +40,12 @@ mod whole;
 mod write;
 
 pub use chunks::chunk_tables;
-pub use frame::{ChannelNames, handlers_table};
+pub use frame::ChannelNames;
 pub use read::Reader;
-pub use values::is_matched_in_turn;
 pub use write::{writer, writer_name};
+
+use crate::luau::builtins::BAND;
+use crate::luau::{Ast, Stmt, assign};
 
 /// Multiplying by this moves a number down 32 bits: the part above a written word.
 const CARRY: f64 = 1.0 / 4_294_967_296.0;
@@ -60,3 +64,9 @@ enum HeadCheck {
 /// A 32-bit read or write at the cursor's byte reaches at least this many bits past the
 /// cursor, which is at most 7 bits into its byte.
 const BITS_PAST_CURSOR: u32 = 25;
+
+/// Moves `Cursor`, a writer's or a reader's, up to the next byte, where a padded list starts.
+fn align_cursor<'a>(ast: &Ast<'a>) -> Stmt<'a> {
+    let past = ast.add(ast.fixed("Cursor"), ast.number(7));
+    assign(ast.fixed("Cursor"), ast.invoke(BAND, [past, ast.hex(0xFFFF_FFF8)]))
+}

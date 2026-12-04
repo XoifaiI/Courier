@@ -1,22 +1,23 @@
 //! The writer of one event: a Luau function that appends a message to a stream.
 //!
-//! It reads the stream header, checks the head fits (if not, it calls `Overflow`, which
-//! empties the stream through the full handler and calls the writer again), writes the head
-//! words with the event id, then each tail in order, and stores the cursors back in the
-//! header. Each kind of tail is written by the module named for it.
+//! It reads the stream header, checks the head fits, writes the head words with the event id,
+//! then each tail in order, and stores the cursors back in the header. When the head does not
+//! fit, a message with tails calls `Overflow`, which empties the stream through the full
+//! handler and calls the writer again; a message with only a head calls `Full` and carries on
+//! writing into the emptied stream. Each kind of tail is written by the module named for it.
 
 use std::cell::OnceCell;
 use std::ops::Range;
 
-use super::HeadCheck;
 use super::delta::DeltaFields;
-use crate::codegen::emitter::{Base, Emitter};
+use super::{HeadCheck, align_cursor};
+use crate::codegen::emitter::{Binding, Emitter};
 use crate::codegen::luau_types::{Perspective, fields_typed, parameters};
 use crate::codegen::module::{Mode, Storage};
 use crate::codegen::pieces::Piece;
-use crate::layout::{Count, EventLayout, Layout, NodeId, PathId, Tail};
-use crate::luau::builtins::{BAND, ERROR, READU32, WRITEU32};
-use crate::luau::{BinOp, Block, Compile, ExprId, Name, Parameter, Stmt, assign, local, when};
+use crate::layout::{Codec, Count, EventLayout, Layout, LeafKind, NodeId, PathId, Tail};
+use crate::luau::builtins::{ERROR, READU32, STRING_SUB, WRITEU32};
+use crate::luau::{BinOp, Block, Compile, ExprId, Name, Parameter, Stmt, TableStyle, assign, local, when};
 use crate::schema::{ERROR_REASON, RESULT_OK, Role, UnionId};
 
 /// The header offsets of a stream, in bytes; the runtime's templates use the same. The last
@@ -35,7 +36,7 @@ pub(super) struct Writer<'e, 'f, 'a> {
     /// `Overflow(Stream, WriteX, ...)`: empties the full stream and calls the writer again.
     /// Made when first needed, so a writer that cannot overflow does not use `Overflow`.
     overflow_call: OnceCell<ExprId>,
-    pub(super) event: &'a str,
+    pub(super) event_name: &'a str,
     /// The level `error` blames: the code that sent the message.
     sender_level: u32,
     /// In the API, the path of a reply's result union, which the writer takes as `Success`,
@@ -137,7 +138,7 @@ impl<'a> Writer<'_, '_, 'a> {
             at = step.parent;
         }
         steps.reverse();
-        let mut place = format!("{}.{}{}", self.event, context.prefix, steps.join("."));
+        let mut place = format!("{}.{}{}", self.event_name, context.prefix, steps.join("."));
         if place.ends_with('.') {
             place.pop();
         }
@@ -162,11 +163,11 @@ impl<'a> Writer<'_, '_, 'a> {
     }
 
     pub(super) fn stream(&self) -> ExprId {
-        self.emitter.fixed("Stream")
+        self.emitter.ast.fixed("Stream")
     }
 
     pub(super) fn cursor(&self) -> ExprId {
-        self.emitter.fixed("Cursor")
+        self.emitter.ast.fixed("Cursor")
     }
 
     /// Overflows unless `bits` more fit below the limit, where string bytes begin.
@@ -233,7 +234,7 @@ impl<'a> Writer<'_, '_, 'a> {
                     let total = locals.count(emitter, index, count);
                     if padded {
                         out.extend(self.mark(path));
-                        out.push(self.align_cursor());
+                        out.push(align_cursor(ast));
                     }
                     let prefix = self.inner_prefix(context, path, "[].");
                     let inner = Context { prefix: &prefix, aligned: padded };
@@ -241,6 +242,9 @@ impl<'a> Writer<'_, '_, 'a> {
                         out.extend(self.write_columns(path, element, total, context, inner));
                     } else {
                         out.extend(self.write_array(path, count, element, chunk, total, inner));
+                    }
+                    if form.distinct {
+                        out.push(self.fail_repeats(path, element, total, context));
                     }
                 }
                 Tail::Map { path, count, key, value } => {
@@ -262,7 +266,7 @@ impl<'a> Writer<'_, '_, 'a> {
                         if self.reply == Some(path) {
                             self.bind_result(union, variants, variant);
                         } else {
-                            emitter.bind(emitter.layout.node(variant).base, Base::Local(value));
+                            emitter.bind(emitter.layout.node(variant).base, Binding::Local(value));
                         }
                         self.write_node(variant, inner, HeadCheck::Needed)
                     }));
@@ -284,18 +288,61 @@ impl<'a> Writer<'_, '_, 'a> {
         }
     }
 
-    /// Moves the cursor up to the next byte, where a padded list starts.
-    pub(super) fn align_cursor(&self) -> Stmt<'a> {
-        let ast = self.emitter.ast;
-        let past = ast.add(self.cursor(), ast.number(7));
-        assign(self.cursor(), ast.invoke(BAND, [past, ast.hex(0xFFFF_FFF8)]))
+    /// What an item of a distinct list is sent as, so that two items its reader would see as
+    /// one have the same key: an int or float as the number it is stored as, an f32 as its
+    /// bits (with -0 as 0, which a reader sees as equal), and a string cut to its most bytes.
+    fn sent_key(&self, element: NodeId, item: ExprId) -> ExprId {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let layout = emitter.layout;
+        if let [Tail::Bytes { count, .. }] = layout.tails(element) {
+            return match count.max() {
+                Some(max) => ast.invoke(STRING_SUB, [item, ast.number(1), ast.number(max)]),
+                None => item,
+            };
+        }
+        let [leaf] = layout.leaves(element) else { panic!("a distinct list's item is one value or a string") };
+        let LeafKind::Value(codec) = leaf.kind else { panic!("a distinct list's item has a value") };
+        match codec {
+            Codec::Int { min, span, wraps } => self.stored_int(min, span, wraps, item),
+            Codec::Float { min, step, steps } => self.stored_float(min, step, steps, item),
+            Codec::F32 => {
+                let bits = emitter.call(Piece::F32Bits, [item]);
+                ast.if_else(ast.eq(item, ast.number(0)), ast.number(0), bits)
+            }
+            // A table keys -0 and 0 as one, as a reader compares them.
+            Codec::F64 { .. } | Codec::Bool | Codec::Enum { .. } => item,
+        }
+    }
+
+    /// Raises an error when the distinct list at `path` holds an item twice among the `total`
+    /// it sends, as its reader sees them, since a server refuses such a list from a client,
+    /// dropping the whole frame. It runs after the items are written, so an item's own error,
+    /// such as NaN, comes first.
+    fn fail_repeats(&self, path: PathId, element: NodeId, total: ExprId, context: Context) -> Stmt<'a> {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let (seen, position, item) = (emitter.temp('S'), emitter.temp('I'), emitter.temp('V'));
+        let message = format!("Courier: {} must hold no item twice", self.place(context, path));
+        let key = self.sent_key(element, ast.index(emitter.read(path), ast.name(position)));
+        let each = vec![
+            local(item, key),
+            when(ast.index(ast.name(seen), ast.name(item)), vec![self.fail(message)]),
+            assign(ast.index(ast.name(seen), ast.name(item)), ast.boolean(true)),
+        ];
+        Stmt::Do(vec![
+            Stmt::Local {
+                name: seen,
+                ty: Some("{ [any]: boolean }".into()),
+                value: Some(ast.table(Vec::new(), TableStyle::OneLine)),
+            },
+            Stmt::For { variable: position, from: ast.number(1), to: total, body: each },
+        ])
     }
 
     fn message_body(&self, event: &EventLayout) -> Block<'a> {
         let node = event.node;
         let locals = WriteLocals::new(self.emitter, node);
         let context = Context::TOP;
-        let mut body = self.delta_start(&self.delta);
+        let mut body = self.delta_start();
         body.extend(self.early_values(node, &locals, context));
         body.extend(self.counts(node, &locals, context));
         body.extend(self.open_stream(event));
@@ -305,7 +352,7 @@ impl<'a> Writer<'_, '_, 'a> {
         }
         body.extend(self.tails(node, &locals, context));
         body.extend(self.close_stream(event));
-        body.extend(self.delta_end(&self.delta));
+        body.extend(self.delta_end());
         body
     }
 
@@ -373,7 +420,7 @@ impl<'a> Writer<'_, '_, 'a> {
         let position = layout.variant_nodes(variants).iter().position(|node| *node == variant);
         let declared = &emitter.schema.union(union).variants[position.expect("the variant is the union's")];
         if declared.name == RESULT_OK {
-            emitter.bind(layout.node(variant).base, Base::Parameters);
+            emitter.bind(layout.node(variant).base, Binding::Parameters);
             return;
         }
         let [Tail::Bytes { path, .. }] = *layout.tails(variant) else {
@@ -381,7 +428,7 @@ impl<'a> Writer<'_, '_, 'a> {
         };
         // `Reason` is nil when the call succeeded, so the parameter is optional.
         let reason = emitter.ast.cast(emitter.ast.name(Name::Fixed(ERROR_REASON)), "string");
-        emitter.bind(path, Base::Value(reason));
+        emitter.bind(path, Binding::Value(reason));
     }
 }
 
@@ -402,20 +449,24 @@ fn reply_parameters<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout) -> Optio
     Some((all, result))
 }
 
+pub fn writer_name<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout) -> Name<'a> {
+    emitter.ast.symbol("writer", format!("Write{}", emitter.schema.events[event.event].name))
+}
+
 /// The writer function of `event`.
 pub fn writer<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout, storage: Storage, mode: Mode) -> Stmt<'a> {
     let ast = emitter.ast;
     emitter.begin_function();
     let declared = &emitter.schema.events[event.event];
     let base = emitter.layout.node(event.node).base;
-    emitter.bind(base, Base::Parameters);
+    emitter.bind(base, Binding::Parameters);
 
     let mut signature = vec![Parameter::new(Name::Fixed("Stream"), "Stream")];
-    let reply = match mode {
+    let reply_signature = match mode {
         Mode::Api => reply_parameters(emitter, event),
         Mode::Codec => None,
     };
-    let reply = match reply {
+    let reply = match reply_signature {
         Some((taken, result)) => {
             signature.extend(taken);
             Some(result)
@@ -436,11 +487,11 @@ pub fn writer<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout, storage: Stora
         emitter,
         overflow_arguments,
         overflow_call: OnceCell::new(),
-        event: &declared.name,
+        event_name: &declared.name,
         sender_level: mode.sender_level(),
         reply,
         mark: Mark::of(emitter.layout, event.node),
-        delta: DeltaFields::of(emitter, event),
+        delta: DeltaFields::of(emitter, event.node),
     };
     let mut body = emitter.scope(base, || writer.message_body(event));
     emitter.hoist(&mut body);
@@ -448,16 +499,12 @@ pub fn writer<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout, storage: Stora
         compile: Compile::Native,
         name: writer_name(emitter, event),
         parameters: signature,
-        returns: "()".into(),
+        returns: Some("()".into()),
         body,
     }
 }
 
-pub fn writer_name<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout) -> Name<'a> {
-    emitter.ast.symbol("writer", format!("Write{}", emitter.schema.events[event.event].name))
-}
-
 /// `local name: number = value`.
 pub(super) fn number<'a>(name: Name<'a>, value: ExprId) -> Stmt<'a> {
-    Stmt::Local(name, Some("number".into()), Some(value))
+    Stmt::Local { name, ty: Some("number".into()), value: Some(value) }
 }

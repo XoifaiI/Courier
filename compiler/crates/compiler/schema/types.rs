@@ -126,14 +126,14 @@ pub enum Type<'s> {
         form: ListForm,
     },
     /// `map(key, value, bounds)`, with `bounds` on the number of entries. The key is a bool, a
-    /// number, an enum or a string, and the value is never `Optional`.
+    /// number, an enum, a string or ascii, and the value is never `Optional`.
     Map {
         key: TypeId,
         value: TypeId,
         bounds: Bounds,
     },
     /// `string(bounds)`, with `bounds` on its length in bytes.
-    Text(Bounds),
+    String(Bounds),
     /// `ascii(bounds)`: a string of ASCII, `bounds` on its length, sent as 7 bits a character.
     Ascii(Bounds),
     /// `buffer(bounds)`, with `bounds` on its length in bytes.
@@ -336,7 +336,7 @@ impl<'s> Schema<'s> {
             | Type::Unit { .. }
             | Type::CFrame { .. }
             | Type::Enum(_)
-            | Type::Text(_)
+            | Type::String(_)
             | Type::Ascii(_) => true,
             Type::Bool
             | Type::Struct(_)
@@ -369,7 +369,7 @@ impl<'s> Schema<'s> {
             | Type::Unit { .. }
             | Type::CFrame { .. }
             | Type::Enum(_)
-            | Type::Text(_)
+            | Type::String(_)
             | Type::Ascii(_)
             | Type::Buffer(_) => false,
         }
@@ -392,7 +392,7 @@ impl<'s> Schema<'s> {
     /// The functions stay in `functions`. Run it once; `parse_unit` does.
     pub fn desugar(&mut self) {
         let call_id = self.intern(Type::Int { min: 0, max: i64::from(u16::MAX), wraps: true });
-        let reason = self.intern(Type::Text(Bounds { min: 0, max: Some(REASON_LENGTH) }));
+        let reason = self.intern(Type::String(Bounds { min: 0, max: Some(REASON_LENGTH) }));
         for index in 0..self.functions.len() {
             self.desugar_function(FunctionId(index as u32), call_id, reason);
         }

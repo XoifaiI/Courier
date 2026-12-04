@@ -23,24 +23,36 @@ impl FileError {
     }
 }
 
-/// The errors in a lone file.
-pub fn diagnose(text: &str) -> Vec<Diagnostic> {
-    diagnose_unit(&[("", text)]).swap_remove(0)
+/// The file and token index of the first declaration called `name`.
+fn find_declaration(tokens: &[FileTokens], name: &str) -> Option<(usize, usize)> {
+    for (file, file_tokens) in tokens.iter().enumerate() {
+        for (index, (token, _)) in file_tokens.iter().enumerate().skip(1) {
+            if token.word() == Some(name) && declared_kind(file_tokens, index).is_some() {
+                return Some((file, index));
+            }
+        }
+    }
+    None
 }
 
-/// The errors of each file of a unit, in the order the files were given. The compiler stops at the
-/// first error, so at most one file gets one. An empty unit still gets one list.
-pub fn diagnose_unit(files: &[(&str, &str)]) -> Vec<Vec<Diagnostic>> {
-    let mut diagnostics = vec![Vec::new(); files.len().max(1)];
-    let Some(error) = first_error(files) else { return diagnostics };
-    diagnostics[error.file].push(Diagnostic {
-        range: error.range,
-        severity: Some(DiagnosticSeverity::ERROR),
-        source: Some("courier".into()),
-        message: error.message,
-        ..Diagnostic::default()
-    });
-    diagnostics
+/// The file and range a layout error's path points at. The path is a declaration's name, then
+/// field names, joined by `.`, with `[]` steps for an array's items. Each field is looked for
+/// after the last one found, and one that is not found is skipped. A path whose declaration is
+/// not found points at the top of the first file.
+fn layout_error_range(files: &[(&str, &str)], tokens: &[FileTokens], path: &str) -> (usize, Range) {
+    let mut steps = path.split('.');
+    let Some(declared_name) = steps.next() else { return (0, Range::default()) };
+    let Some((file, mut found)) = find_declaration(tokens, declared_name) else { return (0, Range::default()) };
+    let tokens = &tokens[file];
+    for step in steps.filter(|step| *step != "[]") {
+        let field = (found + 1..tokens.len().saturating_sub(1))
+            .find(|&index| tokens[index].0.word() == Some(step) && is_field_name(tokens, index));
+        if let Some(field) = field {
+            found = field;
+        }
+    }
+    let (token, span) = &tokens[found];
+    (file, lsp_range(files[file].1, *span, token_width(token)))
 }
 
 fn first_error(files: &[(&str, &str)]) -> Option<FileError> {
@@ -68,29 +80,19 @@ fn first_error(files: &[(&str, &str)]) -> Option<FileError> {
     }
 }
 
-/// The file and range a layout error's path points at. The path is a declaration's name, then
-/// field names, joined by `.`, with `[]` steps for an array's items. Each field is looked for
-/// after the last one found, and one that is not found is skipped. A path whose declaration is
-/// not found points at the top of the first file.
-fn layout_error_range(files: &[(&str, &str)], tokens: &[FileTokens], path: &str) -> (usize, Range) {
-    let mut steps = path.split('.');
-    let Some(declared_name) = steps.next() else { return (0, Range::default()) };
-    let declaration = tokens.iter().enumerate().find_map(|(file, tokens)| {
-        let index = (1..tokens.len())
-            .find(|&index| tokens[index].0.word() == Some(declared_name) && declared_kind(tokens, index).is_some())?;
-        Some((file, index))
+/// The errors of each file of a unit, in the order the files were given. The compiler stops at the
+/// first error, so at most one file gets one. An empty unit still gets one list.
+pub fn diagnose_unit(files: &[(&str, &str)]) -> Vec<Vec<Diagnostic>> {
+    let mut diagnostics = vec![Vec::new(); files.len().max(1)];
+    let Some(error) = first_error(files) else { return diagnostics };
+    diagnostics[error.file].push(Diagnostic {
+        range: error.range,
+        severity: Some(DiagnosticSeverity::ERROR),
+        source: Some("courier".into()),
+        message: error.message,
+        ..Diagnostic::default()
     });
-    let Some((file, mut found)) = declaration else { return (0, Range::default()) };
-    let tokens = &tokens[file];
-    for step in steps.filter(|step| *step != "[]") {
-        let field = (found + 1..tokens.len().saturating_sub(1))
-            .find(|&index| tokens[index].0.word() == Some(step) && is_field_name(tokens, index));
-        if let Some(field) = field {
-            found = field;
-        }
-    }
-    let (token, span) = &tokens[found];
-    (file, lsp_range(files[file].1, *span, token_width(token)))
+    diagnostics
 }
 
 #[cfg(test)]

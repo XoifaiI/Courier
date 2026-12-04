@@ -5,6 +5,7 @@
 
 use super::read::Reader;
 use super::write::Writer;
+use crate::codegen::luau_types::instance_class;
 use crate::codegen::pieces::Piece;
 use crate::layout::{InstanceKind, NodeId, PathId, Tail};
 use crate::luau::builtins::TYPEOF;
@@ -49,14 +50,18 @@ impl<'a> Reader<'_, '_, 'a> {
         let class = match kind {
             InstanceKind::Instance { class } => class,
             InstanceKind::Handle => {
-                out.push(Stmt::Local(value, Some("InstanceHandle".into()), Some(ast.name(received))));
+                out.push(Stmt::Local {
+                    name: value,
+                    ty: Some("InstanceHandle".into()),
+                    value: Some(ast.name(received)),
+                });
                 return;
             }
         };
         let resolved = ast.method(ast.cast(ast.name(received), "any"), "Get", []);
         let instance = if from_client { resolved } else { ast.if_else(ast.name(received), resolved, ast.nil()) };
-        let luau_type = format!("{}?", class.unwrap_or("Instance"));
-        out.push(Stmt::Local(value, Some(luau_type.into()), Some(instance)));
+        let luau_type = format!("{}?", instance_class(class));
+        out.push(Stmt::Local { name: value, ty: Some(luau_type.into()), value: Some(instance) });
         if let (true, Some(class)) = (from_client, class) {
             let is_a = ast.method(ast.name(value), "IsA", [ast.string(class)]);
             out.push(when(ast.binary(BinOp::And, ast.name(value), ast.not(is_a)), vec![self.refuse()]));

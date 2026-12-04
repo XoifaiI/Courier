@@ -6,9 +6,9 @@
 //! or a vector's three axes, given by their widths.
 
 /// The widest head whose leaves are ordered. A wider one keeps its fields' order: it may be
-/// written in pieces of 16 words (`codegen::message::pieces`), and ordering moved values
-/// computed together, such as a CFrame's position and rotation, into different pieces, which
-/// took Wide's writer past Luau's 200 locals.
+/// written in segments of 16 words (`codegen::message::segments`), and ordering would move values
+/// computed together, such as a CFrame's position and rotation, into different segments, keeping
+/// more of them in locals at once than Luau's 200 allow.
 pub const MAX_ARRANGED_BITS: u32 = 512;
 
 /// The order to place atoms of these widths in, from bit `offset`, as indices. Each word is

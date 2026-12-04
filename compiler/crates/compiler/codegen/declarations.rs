@@ -1,14 +1,52 @@
 //! The module's declarations: the schema's types, the tables of enum and union names, and
-//! the handler tables.
+//! the handler tables. The names of those tables are made here too, for the code that reads
+//! them.
 
 use super::emitter::Emitter;
-use super::luau_types::{Perspective, enum_index_table, enum_names, handler_type, luau_type, union_index_table};
-use super::message::{handlers_table, is_matched_in_turn};
+use super::luau_types::{Perspective, handler_type, luau_type};
 use super::module::Mode;
-use crate::luau::{Entry, Name, Stmt, TableStyle, TypeBody};
+use crate::luau::{Ast, Entry, Name, Stmt, TableStyle, TypeBody};
 use crate::schema::{Enum, Event, Schema, Side, Struct, UNION_TAG, Union};
 
-/// `type name<generics> = body`.
+/// Enums and unions with at most this many names are matched by comparing names in turn;
+/// larger ones look the name up in an index table, which only they declare.
+const MAX_CHAIN: usize = 8;
+
+/// Whether `count` names are matched by comparing them in turn, rather than looked up in an
+/// index table.
+pub fn is_matched_in_turn(count: usize) -> bool {
+    count <= MAX_CHAIN
+}
+
+/// What the handlers of the events one side sends are called: their Luau type and the table
+/// that holds them. The other side receives those events, so a client's are handled in
+/// `ServerHandlers`.
+pub struct HandlerNames {
+    pub type_name: &'static str,
+    pub table: &'static str,
+}
+
+/// The names of the handlers of the events `from` sends.
+pub fn handler_names(from: Side) -> HandlerNames {
+    match from {
+        Side::Client => HandlerNames { type_name: "ServerHandlers", table: "SERVER_HANDLERS" },
+        Side::Server => HandlerNames { type_name: "ClientHandlers", table: "CLIENT_HANDLERS" },
+    }
+}
+
+/// The array of an enum's names, in order: `Weapon_NAMES`. Printed apart from any other name
+/// spelled alike (`luau::OwnNames`).
+pub fn enum_names<'a>(ast: &Ast<'a>, declared: &Enum) -> Name<'a> {
+    ast.symbol("enum names", format!("{}_NAMES", declared.name))
+}
+
+/// The table from a large enum's or union's names to their indexes from 0: `Weapon_INDEX`.
+/// Enums and unions share one namespace, so their tables share one form.
+pub fn index_table_name<'a>(ast: &Ast<'a>, name: &str) -> Name<'a> {
+    ast.symbol("index table", format!("{name}_INDEX"))
+}
+
+/// `export type name<generics> = body`.
 pub fn alias<'a>(name: &'a str, generics: &'static str, body: TypeBody<'a>) -> Stmt<'a> {
     Stmt::TypeAlias { name: name.into(), generics, body }
 }
@@ -56,6 +94,71 @@ pub fn schema_types<'a>(schema: &'a Schema<'a>) -> Vec<Stmt<'a>> {
     out
 }
 
+/// `local TABLE: { [string]: number } = { First = 0, Second = 1, ... }`, from each of `keys`
+/// to its position.
+fn index_table<'a>(ast: &Ast<'a>, table: Name<'a>, keys: impl Iterator<Item = &'a str>) -> Stmt<'a> {
+    let entries =
+        keys.enumerate().map(|(position, key)| Entry { key: Some(key.into()), value: ast.number(position as f64) });
+    let value = ast.table(entries, TableStyle::EntryPerLine);
+    Stmt::Local { name: table, ty: Some("{ [string]: number }".into()), value: Some(value) }
+}
+
+/// An enum's type, the array of its names that readers index, and, if it has too many names
+/// to match in turn, the table that writers look its names up in.
+fn enum_declarations<'a>(emitter: &Emitter<'_, 'a>, declared: &'a Enum<'a>) -> Vec<Stmt<'a>> {
+    let ast = emitter.ast;
+    let names = declared.values.iter().map(|value| Entry { key: None, value: ast.string(value.as_ref()) });
+    let table = ast.table(names, TableStyle::EntryPerLine);
+    let array_type = format!("{{ {} }}", declared.name);
+    let mut out = vec![
+        enum_alias(declared),
+        Stmt::Local { name: enum_names(ast, declared), ty: Some(array_type.into()), value: Some(table) },
+    ];
+    let values = declared.values.iter().map(|value| value.as_ref());
+    if !is_matched_in_turn(declared.values.len()) {
+        out.push(index_table(ast, index_table_name(ast, &declared.name), values));
+    }
+    out.push(Stmt::Blank);
+    out
+}
+
+/// A union's type and, if it has too many variants to match in turn, the table that writers
+/// look its variant names up in.
+fn union_declarations<'a>(emitter: &Emitter<'_, 'a>, declared: &'a Union<'a>) -> Vec<Stmt<'a>> {
+    let ast = emitter.ast;
+    let mut out = vec![union_alias(emitter.schema, declared)];
+    if !is_matched_in_turn(declared.variants.len()) {
+        let names = declared.variants.iter().map(|variant| variant.name.as_ref());
+        out.push(index_table(ast, index_table_name(ast, &declared.name), names));
+    }
+    out.push(Stmt::Blank);
+    out
+}
+
+/// The type of the handlers of the events `from` sends, which the other side receives, and
+/// their table.
+fn handler_declarations<'a>(emitter: &Emitter<'_, 'a>, from: Side, mode: Mode) -> Vec<Stmt<'a>> {
+    let schema = emitter.schema;
+    let names = handler_names(from);
+    let sent: Vec<&Event> = schema.events.iter().filter(|declared| declared.from == from).collect();
+    let handlers = sent
+        .iter()
+        .filter_map(|declared| {
+            let handler = handler_type(schema, declared, mode)?;
+            Some((declared.name.as_ref().into(), format!("({handler})?").into()))
+        })
+        .collect();
+    let mut out = vec![alias(names.type_name, "", TypeBody::Fields(handlers))];
+    // A codec returns both tables to its user (`module::codec_exports`), so it declares them
+    // even when empty. An API module reads a side's table only for the events that side sends.
+    if mode == Mode::Codec || !sent.is_empty() {
+        let table = emitter.ast.table([], TableStyle::OneLine);
+        out.push(Stmt::Local { name: Name::Fixed(names.table), ty: Some(names.type_name.into()), value: Some(table) });
+    }
+    out.push(Stmt::Blank);
+    out
+}
+
 /// The types and tables the writers and readers use.
 pub fn declarations<'a>(emitter: &Emitter<'_, 'a>, mode: Mode) -> Vec<Stmt<'a>> {
     let schema = emitter.schema;
@@ -72,68 +175,5 @@ pub fn declarations<'a>(emitter: &Emitter<'_, 'a>, mode: Mode) -> Vec<Stmt<'a>> 
     for from in Side::BOTH {
         out.extend(handler_declarations(emitter, from, mode));
     }
-    out
-}
-
-/// An enum's type, the array of its names that readers index, and, if it has too many names
-/// to match in turn, the table that writers look its names up in.
-fn enum_declarations<'a>(emitter: &Emitter<'_, 'a>, declared: &'a Enum<'a>) -> Vec<Stmt<'a>> {
-    let ast = emitter.ast;
-    let names = declared.values.iter().map(|value| Entry { key: None, value: ast.string(value.as_ref()) });
-    let table = ast.table(names, TableStyle::EntryPerLine);
-    let array_type = format!("{{ {} }}", declared.name);
-    let mut out =
-        vec![enum_alias(declared), Stmt::Local(enum_names(ast, declared), Some(array_type.into()), Some(table))];
-    let values = declared.values.iter().map(|value| value.as_ref());
-    if !is_matched_in_turn(declared.values.len()) {
-        out.push(index_table(emitter, enum_index_table(ast, declared), values));
-    }
-    out.push(Stmt::Blank);
-    out
-}
-
-/// A union's type and, if it has too many variants to match in turn, the table that writers
-/// look its variant names up in.
-fn union_declarations<'a>(emitter: &Emitter<'_, 'a>, declared: &'a Union<'a>) -> Vec<Stmt<'a>> {
-    let mut out = vec![union_alias(emitter.schema, declared)];
-    if !is_matched_in_turn(declared.variants.len()) {
-        let names = declared.variants.iter().map(|variant| variant.name.as_ref());
-        out.push(index_table(emitter, union_index_table(emitter.ast, declared), names));
-    }
-    out.push(Stmt::Blank);
-    out
-}
-
-/// `local NAME: { [string]: number } = { First = 0, Second = 1, ... }`.
-fn index_table<'a>(emitter: &Emitter<'_, 'a>, name: Name<'a>, names: impl Iterator<Item = &'a str>) -> Stmt<'a> {
-    let ast = emitter.ast;
-    let entries =
-        names.enumerate().map(|(position, name)| Entry { key: Some(name.into()), value: ast.number(position as f64) });
-    let table = ast.table(entries, TableStyle::EntryPerLine);
-    Stmt::Local(name, Some("{ [string]: number }".into()), Some(table))
-}
-
-/// The type of the handlers of the events `from` sends, which the other side receives, and
-/// their table.
-fn handler_declarations<'a>(emitter: &Emitter<'_, 'a>, from: Side, mode: Mode) -> Vec<Stmt<'a>> {
-    let schema = emitter.schema;
-    let type_name = match from {
-        Side::Client => "ServerHandlers",
-        Side::Server => "ClientHandlers",
-    };
-    let sent: Vec<&Event> = schema.events.iter().filter(|declared| declared.from == from).collect();
-    let handlers = sent
-        .iter()
-        .filter_map(|declared| {
-            let handler = handler_type(schema, declared, mode)?;
-            Some((declared.name.as_ref().into(), format!("({handler})?").into()))
-        })
-        .collect();
-    let mut out = vec![alias(type_name, "", TypeBody::Fields(handlers))];
-    if mode == Mode::Codec || !sent.is_empty() {
-        let table = emitter.ast.table([], TableStyle::OneLine);
-        out.push(Stmt::Local(Name::Fixed(handlers_table(from)), Some(type_name.into()), Some(table)));
-    }
-    out.push(Stmt::Blank);
     out
 }

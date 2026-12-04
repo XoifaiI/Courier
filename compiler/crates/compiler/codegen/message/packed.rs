@@ -2,10 +2,10 @@
 //! instead of each written over the bytes at the cursor.
 
 use super::accumulator::Accumulator;
-use super::arrays::Items;
+use super::arrays::{Items, has_fixed_head};
 use super::values::Stores;
 use super::write::{Context, WriteLocals, Writer, number};
-use crate::codegen::emitter::Base;
+use crate::codegen::emitter::Binding;
 use crate::codegen::pieces::Piece;
 use crate::layout::{BytesKind, Count, MAX_ADDED_BITS, NodeId, Tail};
 use crate::luau::builtins::{STRING_LEN, STRING_SUB, TABLE_CONCAT, TABLE_CREATE, WRITESTRING};
@@ -41,6 +41,12 @@ fn string_count(tails: &[Tail]) -> u32 {
         as u32
 }
 
+/// How many items of `bits` each a packed list adds to its word in one loop step: as many as
+/// stay within `MAX_ADDED_BITS` summed.
+fn items_per_step(bits: u32) -> u32 {
+    MAX_ADDED_BITS / bits
+}
+
 impl<'a> Writer<'_, '_, 'a> {
     /// Whether a list of items with no tails is packed.
     pub(super) fn packs_items(&self, element: NodeId, context: Context) -> bool {
@@ -49,24 +55,12 @@ impl<'a> Writer<'_, '_, 'a> {
     }
 
     /// Whether items made of these nodes are packed although they hold strings: they are
-    /// small, with no groups, and their only tails are strings and buffers with uncoded lengths.
+    /// small, with no groups, and have fixed heads (`has_fixed_head`).
     pub(super) fn packs_with_strings(&self, nodes: &[NodeId]) -> bool {
         let layout = self.emitter.layout;
         let bits: u32 = nodes.iter().map(|node| layout.node(*node).bits).sum();
         bits <= MAX_ADDED_BITS
-            && nodes.iter().all(|node| {
-                layout.groups(*node).is_empty()
-                    && layout.tails(*node).iter().all(|tail| match tail {
-                        Tail::Bytes { count, kind, .. } => {
-                            *kind != BytesKind::Ascii && !matches!(count, Count::Coded { .. })
-                        }
-                        Tail::Optional { .. }
-                        | Tail::Array { .. }
-                        | Tail::Map { .. }
-                        | Tail::Instance { .. }
-                        | Tail::Union { .. } => false,
-                    })
-            })
+            && nodes.iter().all(|node| layout.groups(*node).is_empty() && has_fixed_head(layout, *node))
     }
 
     pub(super) fn write_packed(&self, element: NodeId, items: &Items<'a>, context: Context) -> Block<'a> {
@@ -83,67 +77,9 @@ impl<'a> Writer<'_, '_, 'a> {
             out
         }));
         let mut block = word.open(self);
-        block.push(Stmt::For(items.position, ast.number(1), items.total, body));
+        block.push(Stmt::For { variable: items.position, from: ast.number(1), to: items.total, body });
         block.push(word.close(self));
         vec![Stmt::Do(block), increase(self.cursor(), ast.mul(items.total, ast.number(bits)))]
-    }
-
-    /// Writes `total` items, each made of `nodes` side by side (a map entry is its key and
-    /// value), packed, with their strings. `iterate` wraps one item's statements in the loop
-    /// over the items. A list (`items`) of very small items packs several per loop step.
-    ///
-    /// Strings, when there are no buffers, are gathered in a table and written with one
-    /// `table.concat` after the loop.
-    pub(super) fn write_packed_with_strings(
-        &self,
-        nodes: &[(NodeId, Context)],
-        total: ExprId,
-        items: Option<&Items<'a>>,
-        iterate: impl FnOnce(Block<'a>) -> Stmt<'a>,
-    ) -> Block<'a> {
-        let (emitter, ast) = (self.emitter, self.emitter.ast);
-        let bits: u32 = nodes.iter().map(|(node, _)| emitter.layout.node(*node).bits).sum();
-        let end = emitter.temp('H');
-        let word = Accumulator::new(self);
-        let string_count: u32 = nodes.iter().map(|(node, _)| string_count(emitter.layout.tails(*node))).sum();
-        let packing = Packing { nodes, strings: self.where_strings_go(nodes, string_count), end };
-        let (mut item, terms) = self.packed_item(&packing);
-
-        let mut out = vec![
-            local(end, ast.add(self.cursor(), ast.mul(total, ast.number(bits)))),
-            when(ast.gt(ast.name(end), ast.fixed("Limit")), self.overflow()),
-        ];
-        let pieces = if string_count == 1 { total } else { ast.mul(total, ast.number(string_count)) };
-        let mut finish = Vec::new();
-        if let Strings::Gathered { slot, top, scratch } = packing.strings {
-            out.push(local(slot, pieces));
-            out.push(local(top, ast.fixed("Top")));
-            let own = ast.invoke(TABLE_CREATE, [pieces, ast.string(String::new())]);
-            let shared = self.emitter.piece(Piece::StringScratch);
-            let large = ast.gt(pieces, ast.number(SHARED_SCRATCH_STRINGS));
-            out.push(local(scratch, ast.if_else(large, own, shared)));
-            finish.push(self.write_joined(nodes, total, string_count, pieces, end, (top, scratch)));
-        }
-        if bits == 0 {
-            out.push(iterate(item));
-            out.extend(finish);
-            return out;
-        }
-
-        item.extend(word.add(self, ast.sum(terms), ast.number((1u64 << bits) as f64), ast.number(bits)));
-        let mut block = word.open(self);
-        let factor = MAX_ADDED_BITS / bits;
-        match items {
-            Some(items) if factor >= 2 && nodes.len() == 1 => {
-                block.extend(self.several_per_step(&packing, items, total, (bits, factor), item, word));
-            }
-            Some(_) | None => block.push(iterate(item)),
-        }
-        block.push(word.close(self));
-        out.push(Stmt::Do(block));
-        out.extend(finish);
-        out.push(assign(self.cursor(), ast.name(end)));
-        out
     }
 
     /// Strings are gathered for one `table.concat` unless an item also holds a buffer.
@@ -156,33 +92,6 @@ impl<'a> Writer<'_, '_, 'a> {
             return Strings::Copied;
         }
         Strings::Gathered { slot: emitter.temp('J'), top: emitter.temp('T'), scratch: emitter.temp('Z') }
-    }
-
-    /// One item's statements, and the terms whose sum is its packed value.
-    fn packed_item(&self, packing: &Packing<'_, 'a>) -> (Block<'a>, Vec<ExprId>) {
-        let (emitter, ast) = (self.emitter, self.emitter.ast);
-        let mut item = Vec::new();
-        let mut terms = Vec::new();
-        let mut shift = 0;
-        for &(node, context) in packing.nodes {
-            let node_bits = emitter.layout.node(node).bits;
-            item.extend(emitter.scope(emitter.layout.node(node).base, || {
-                let locals = WriteLocals::new(emitter, node);
-                let mut out = self.early_values(node, &locals, context);
-                out.extend(self.counts(node, &locals, context));
-                out.extend(self.store_leaves(node, &locals, context, Stores::ALL));
-                if node_bits > 0 {
-                    let value = emitter.temp('W');
-                    out.push(number(value, self.word_values(node, &locals, None).swap_remove(0)));
-                    let weight = (1u64 << shift) as f64;
-                    terms.push(if shift == 0 { ast.name(value) } else { ast.mul(ast.name(value), ast.number(weight)) });
-                }
-                out.extend(self.item_strings(packing, node, &locals));
-                out
-            }));
-            shift += node_bits;
-        }
-        (item, terms)
     }
 
     /// A node's strings in a packed item: gathered, or each copied below `Top`.
@@ -218,17 +127,45 @@ impl<'a> Writer<'_, '_, 'a> {
         out
     }
 
-    /// A list of items of `bits` each, `factor` of them per loop step, summed before they are
-    /// added to the word; then the items left over one at a time (`single` is one item).
+    /// One item's statements, and the terms whose sum is its packed value.
+    fn packed_item(&self, packing: &Packing<'_, 'a>) -> (Block<'a>, Vec<ExprId>) {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let mut item = Vec::new();
+        let mut terms = Vec::new();
+        let mut shift = 0;
+        for &(node, context) in packing.nodes {
+            let node_bits = emitter.layout.node(node).bits;
+            item.extend(emitter.scope(emitter.layout.node(node).base, || {
+                let locals = WriteLocals::new(emitter, node);
+                let mut out = self.early_values(node, &locals, context);
+                out.extend(self.counts(node, &locals, context));
+                out.extend(self.store_leaves(node, &locals, context, Stores::ALL));
+                if node_bits > 0 {
+                    let value = emitter.temp('W');
+                    out.push(number(value, self.word_values(node, &locals, None).swap_remove(0)));
+                    let weight = (1u64 << shift) as f64;
+                    terms.push(if shift == 0 { ast.name(value) } else { ast.mul(ast.name(value), ast.number(weight)) });
+                }
+                out.extend(self.item_strings(packing, node, &locals));
+                out
+            }));
+            shift += node_bits;
+        }
+        (item, terms)
+    }
+
+    /// A list of items of `bits` each, `items_per_step` of them per loop step, summed before they
+    /// are added to the word; then the items left over one at a time (`single` is one item).
     fn several_per_step(
         &self,
         packing: &Packing<'_, 'a>,
         items: &Items<'a>,
         total: ExprId,
-        (bits, factor): (u32, u32),
+        bits: u32,
         single: Block<'a>,
         word: Accumulator<'a>,
     ) -> Block<'a> {
+        let factor = items_per_step(bits);
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let base = emitter.layout.node(packing.nodes[0].0).base;
         let step = emitter.temp('P');
@@ -236,7 +173,7 @@ impl<'a> Writer<'_, '_, 'a> {
         let mut words = Vec::new();
         for at in 0..factor {
             let each = emitter.temp('X');
-            emitter.bind(base, Base::Local(each));
+            emitter.bind(base, Binding::Local(each));
             let back = f64::from(factor - 1 - at);
             let last = ast.mul(ast.name(step), ast.number(factor));
             let index = if back == 0.0 { last } else { ast.minus(last, back) };
@@ -247,35 +184,33 @@ impl<'a> Writer<'_, '_, 'a> {
             let weight = (1u64 << (at * bits)) as f64;
             words.push(if at == 0 { value } else { ast.mul(value, ast.number(weight)) });
         }
-        emitter.bind(base, Base::Local(items.item));
+        emitter.bind(base, Binding::Local(items.item));
         let span = factor * bits;
         body.extend(word.add(self, ast.sum(words), ast.number((1u64 << span) as f64), ast.number(span)));
 
-        let groups = ast.floor_div(total, ast.number(factor));
+        let steps = ast.floor_div(total, ast.number(factor));
         let mut one_at_a_time = vec![items.fetch(self)];
         one_at_a_time.extend(single);
-        let done = ast.mul(groups, ast.number(factor));
+        let done = ast.mul(steps, ast.number(factor));
         vec![
-            Stmt::For(step, ast.number(1), groups, body),
-            Stmt::For(items.position, ast.add(done, ast.number(1)), total, one_at_a_time),
+            Stmt::For { variable: step, from: ast.number(1), to: steps, body },
+            Stmt::For { variable: items.position, from: ast.add(done, ast.number(1)), to: total, body: one_at_a_time },
         ]
     }
 
-    /// Writes the gathered strings as one. A string longer than its schema maximum was
-    /// counted at the maximum, so if the joined length differs, each is cut first.
-    fn write_joined(
-        &self,
-        nodes: &[(NodeId, Context)],
-        total: ExprId,
-        strings: u32,
-        pieces: ExprId,
-        end: Name<'a>,
-        (top, scratch): (Name<'a>, Name<'a>),
-    ) -> Stmt<'a> {
+    /// Writes the gathered strings, `strings` per item and `all_strings` in all, as one. A string
+    /// longer than its schema maximum was counted at the maximum, so if the joined length
+    /// differs, each is cut first.
+    fn write_joined(&self, packing: &Packing<'_, 'a>, total: ExprId, strings: u32, all_strings: ExprId) -> Stmt<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
-        let concat = || ast.invoke(TABLE_CONCAT, [ast.name(scratch), ast.string(String::new()), ast.number(1), pieces]);
+        let Strings::Gathered { top, scratch, .. } = packing.strings else {
+            panic!("only gathered strings are joined");
+        };
+        let concat =
+            || ast.invoke(TABLE_CONCAT, [ast.name(scratch), ast.string(String::new()), ast.number(1), all_strings]);
         let used = || ast.sub(ast.name(top), ast.fixed("Top"));
-        let maxima: Vec<u32> = nodes
+        let maxima: Vec<u32> = packing
+            .nodes
             .iter()
             .flat_map(|(node, _)| emitter.layout.tails(*node))
             .filter_map(|tail| match tail {
@@ -289,7 +224,8 @@ impl<'a> Writer<'_, '_, 'a> {
             })
             .collect();
         let (joined, item_index, first) = (emitter.temp('S'), emitter.temp('I'), emitter.temp('K'));
-        let item_first = ast.sub(pieces, ast.mul(ast.sub(ast.name(item_index), ast.number(1)), ast.number(strings)));
+        let item_first =
+            ast.sub(all_strings, ast.mul(ast.sub(ast.name(item_index), ast.number(1)), ast.number(strings)));
         let mut cuts = vec![local(first, item_first)];
         for (offset, max) in maxima.iter().enumerate() {
             let at = if offset == 0 { ast.name(first) } else { ast.minus(ast.name(first), offset as f64) };
@@ -298,14 +234,74 @@ impl<'a> Writer<'_, '_, 'a> {
         }
         let mut written = self.limit_at_top();
         written.extend([
-            when(ast.gt(ast.name(end), ast.fixed("Limit")), self.overflow()),
+            when(ast.gt(ast.name(packing.end), ast.fixed("Limit")), self.overflow()),
             local(joined, concat()),
             when(
                 ast.ne(ast.invoke(STRING_LEN, [ast.name(joined)]), used()),
-                vec![Stmt::For(item_index, ast.number(1), total, cuts), assign(ast.name(joined), concat())],
+                vec![
+                    Stmt::For { variable: item_index, from: ast.number(1), to: total, body: cuts },
+                    assign(ast.name(joined), concat()),
+                ],
             ),
             Stmt::Call(ast.invoke(WRITESTRING, [self.stream(), ast.fixed("Top"), ast.name(joined), used()])),
         ]);
         when(ast.lt(ast.fixed("Top"), ast.name(top)), written)
+    }
+
+    /// Writes `total` items, each made of `nodes` side by side (a map entry is its key and
+    /// value), packed, with their strings. `iterate` wraps one item's statements in the loop
+    /// over the items. A list (`items`) of very small items packs several per loop step.
+    ///
+    /// Strings, when there are no buffers, are gathered in a table and written with one
+    /// `table.concat` after the loop.
+    pub(super) fn write_packed_with_strings(
+        &self,
+        nodes: &[(NodeId, Context)],
+        total: ExprId,
+        items: Option<&Items<'a>>,
+        iterate: impl FnOnce(Block<'a>) -> Stmt<'a>,
+    ) -> Block<'a> {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let bits: u32 = nodes.iter().map(|(node, _)| emitter.layout.node(*node).bits).sum();
+        let end = emitter.temp('H');
+        let word = Accumulator::new(self);
+        let string_count: u32 = nodes.iter().map(|(node, _)| string_count(emitter.layout.tails(*node))).sum();
+        let packing = Packing { nodes, strings: self.where_strings_go(nodes, string_count), end };
+        let (mut item, terms) = self.packed_item(&packing);
+
+        let mut out = vec![
+            local(end, ast.add(self.cursor(), ast.mul(total, ast.number(bits)))),
+            when(ast.gt(ast.name(end), ast.fixed("Limit")), self.overflow()),
+        ];
+        let all_strings = if string_count == 1 { total } else { ast.mul(total, ast.number(string_count)) };
+        let mut finish = Vec::new();
+        if let Strings::Gathered { slot, top, scratch } = packing.strings {
+            out.push(local(slot, all_strings));
+            out.push(local(top, ast.fixed("Top")));
+            let own = ast.invoke(TABLE_CREATE, [all_strings, ast.string(String::new())]);
+            let shared = self.emitter.piece(Piece::StringScratch);
+            let large = ast.gt(all_strings, ast.number(SHARED_SCRATCH_STRINGS));
+            out.push(local(scratch, ast.if_else(large, own, shared)));
+            finish.push(self.write_joined(&packing, total, string_count, all_strings));
+        }
+        if bits == 0 {
+            out.push(iterate(item));
+            out.extend(finish);
+            return out;
+        }
+
+        item.extend(word.add(self, ast.sum(terms), ast.number((1u64 << bits) as f64), ast.number(bits)));
+        let mut block = word.open(self);
+        match items {
+            Some(items) if items_per_step(bits) >= 2 && nodes.len() == 1 => {
+                block.extend(self.several_per_step(&packing, items, total, bits, item, word));
+            }
+            Some(_) | None => block.push(iterate(item)),
+        }
+        block.push(word.close(self));
+        out.push(Stmt::Do(block));
+        out.extend(finish);
+        out.push(assign(self.cursor(), ast.name(end)));
+        out
     }
 }

@@ -1,11 +1,17 @@
 //! Lists. A list is its count, then its items one after another; this module picks how the
 //! items are written and read, and the other modules hold each way:
 //!
-//! - `chunks`: items of one small leaf, several summed into one number per chunk.
+//! - `chunks`: items of one small leaf, several summed into one number per chunk. `read`
+//!   reads a chunked list with `chunks` directly, not through this module.
 //! - `bools`: bools, eight to a byte.
 //! - `whole`: items of whole bytes in a padded list, written straight to the buffer.
 //! - `packed`: small items, many to a word.
 //! - otherwise each item is written as a node of its own.
+//!
+//! Some forms of list go elsewhere before this module sees them: `write` and `read` send a
+//! sorted list (`@sorted`) to `sorted`, and `read` sends a view (`@view`) to `view`, which is
+//! written here as any other list. A list held as columns (`@soa`) is written by `columns`,
+//! and read here, each item's fields stored into the columns instead of an item table.
 //!
 //! A list whose items hold strings is read in two passes when it can be: first every item's
 //! head, to check the strings fit, then the items. That way the per-item checks go.
@@ -16,8 +22,8 @@ use super::head::FirstWord;
 use super::read::{NonFiniteSums, ReadContext, Reader, Start};
 use super::whole::Direct;
 use super::write::{Context, Writer};
-use crate::codegen::emitter::Base;
-use crate::layout::{BytesKind, Chunk, Codec, Count, Leaf, LeafKind, NodeId, PathId, Tail};
+use crate::codegen::emitter::Binding;
+use crate::layout::{BytesKind, Chunk, Codec, Count, Layout, Leaf, LeafKind, NodeId, PathId, Tail};
 use crate::luau::builtins::{MAX, RSHIFT, TABLE_CREATE, VECTOR3_ZERO};
 use crate::luau::{Block, Entry, ExprId, Name, Stmt, TableStyle, assign, increase, local, when};
 use crate::schema::Side;
@@ -50,6 +56,21 @@ impl<'a> Items<'a> {
     }
 }
 
+/// Whether a node's every tail is a string or buffer with an uncoded length, so its head has
+/// a fixed size and where the next item's head starts is known without reading this one.
+/// Items with fixed heads can be packed with their strings, and read with every head first.
+/// ASCII text is left out: its count is of characters, not bytes, and it is packed at 7 bits
+/// a character rather than copied, so neither summing the counts as the bytes the strings take
+/// nor copying or joining the strings as they are would be right.
+pub(super) fn has_fixed_head(layout: &Layout, node: NodeId) -> bool {
+    layout.tails(node).iter().all(|tail| match tail {
+        Tail::Bytes { count, kind, .. } => *kind != BytesKind::Ascii && !matches!(count, Count::Coded { .. }),
+        Tail::Optional { .. } | Tail::Array { .. } | Tail::Map { .. } | Tail::Instance { .. } | Tail::Union { .. } => {
+            false
+        }
+    })
+}
+
 impl<'a> Writer<'_, '_, 'a> {
     pub(super) fn write_array(
         &self,
@@ -64,7 +85,7 @@ impl<'a> Writer<'_, '_, 'a> {
         let layout = emitter.layout;
         let items = Items { path, total, position: emitter.temp('I'), item: emitter.temp('X') };
         let element_node = layout.node(element);
-        emitter.bind(element_node.base, Base::Local(items.item));
+        emitter.bind(element_node.base, Binding::Local(items.item));
         if let Some(chunk) = chunk {
             return self.write_chunked(element, chunk, count, &items, context);
         }
@@ -83,7 +104,7 @@ impl<'a> Writer<'_, '_, 'a> {
         }
         if let Some(writes) = self.whole_writes(element, context) {
             if let [write @ (Direct::U8 | Direct::U16)] = writes[..] {
-                out.extend(self.write_grouped(element, write, &items, context));
+                out.extend(self.write_by_word(element, write, &items, context));
             } else {
                 out.extend(self.write_whole(element, &writes, &items, context));
             }
@@ -98,101 +119,19 @@ impl<'a> Writer<'_, '_, 'a> {
             out.extend(self.write_packed_with_strings(&[(element, context)], total, Some(&items), |written| {
                 let mut each = vec![fetch];
                 each.extend(written);
-                Stmt::For(items.position, ast.number(1), total, each)
+                Stmt::For { variable: items.position, from: ast.number(1), to: total, body: each }
             }));
             return out;
         }
         let mut body = vec![items.fetch(self)];
         let check = if flat { HeadCheck::Done } else { HeadCheck::Needed };
         body.extend(self.write_node(element, context, check));
-        out.push(Stmt::For(items.position, ast.number(1), total, body));
+        out.push(Stmt::For { variable: items.position, from: ast.number(1), to: total, body });
         out
     }
 }
 
 impl<'a> Reader<'_, '_, 'a> {
-    /// Reads the list `array`, a `Tail::Array` of `total` items, into the local `list`. A
-    /// context starting on a byte says the list is padded.
-    pub(super) fn read_array(
-        &self,
-        context: ReadContext<'a>,
-        array: &Tail,
-        total: ExprId,
-        list: Name<'a>,
-        out: &mut Block<'a>,
-    ) {
-        let (emitter, ast) = (self.emitter, self.emitter.ast);
-        let layout = emitter.layout;
-        let Tail::Array { count, element, form, .. } = *array else { panic!("a list is read from its tail") };
-        let columns = form.columns;
-        out.extend(self.refuse_too_many(element, total));
-        if layout.packs_bools(count, element) {
-            self.read_bool_bytes(context, element, total, list, out);
-            return;
-        }
-        let columns = columns.then(|| Columns::new(emitter, element));
-        if let Some(fixed) = self.take_unroll(count, element).filter(|_| columns.is_none()) {
-            self.read_unrolled(context, element, fixed, list, out);
-            return;
-        }
-
-        let has_tails = !layout.tails(element).is_empty();
-        // Items without strings are checked as they are read, after the list is allocated. A
-        // first pass to refuse a bad item before `table.create` read a valid message of 270
-        // ranged ints in 1630 ns against 1080, and a client can make the server allocate as
-        // much with a valid list.
-        let validated = has_tails && self.validatable(&[element]);
-        let create = || match &columns {
-            Some(columns) => self.create_columns(columns, total),
-            None => vec![local(list, ast.cast(ast.invoke(TABLE_CREATE, [total]), "any"))],
-        };
-        if !validated {
-            out.extend(create());
-        }
-        let position = emitter.temp('I');
-
-        let indexed = context.start.is_aligned() && !has_tails && !self.is_bare_instance(element);
-        let (item_context, base) = if indexed {
-            let (item_context, base) = self.index_items(context, element, position, out);
-            (item_context, Some(base))
-        } else {
-            (context, None)
-        };
-
-        let head_end = if has_tails { self.hoist_heads(&[element], total, out) } else { None };
-        if validated {
-            let end = head_end.expect("a validated list's heads are hoisted");
-            self.validate(item_context, &[element], total, end, out);
-            out.extend(create());
-        }
-        let read_context = ReadContext { head_end: head_end.or(context.head_end), checked: validated, ..item_context };
-        let check = if has_tails && head_end.is_none() { HeadCheck::Needed } else { HeadCheck::Done };
-        let mut body = Vec::new();
-        if let Some(columns) = &columns {
-            self.read_into_columns(read_context, element, check, columns, position, &mut body);
-        } else {
-            let value = self.node_read(read_context, element, check, None, &mut body);
-            body.extend(self.store_item(element, value, list, position, out));
-        }
-
-        let small = |leaf: &Leaf| matches!(self.direct(context, leaf), Some(Direct::U8 | Direct::U16));
-        match base {
-            Some(base) if columns.is_none() && matches!(layout.leaves(element), [leaf] if small(leaf)) => {
-                let (group, done) = self.read_grouped(item_context, element, total, base, list);
-                out.push(group);
-                out.push(Stmt::For(position, ast.add(done, ast.number(1)), total, body));
-            }
-            Some(_) | None => out.push(Stmt::For(position, ast.number(1), total, body)),
-        }
-        out.extend(self.check_sums(item_context.sums));
-        if base.is_some() {
-            out.push(increase(self.cursor(), ast.mul(total, ast.number(layout.node(element).bits))));
-        }
-        if let Some(columns) = &columns {
-            out.push(self.columns_table(columns, list));
-        }
-    }
-
     /// Refuses, before anything is allocated, a list whose count could not fit in what is
     /// left of the frame. Items that take no bits are counted instead against the instances
     /// a client sent, or, holding none, against `MAX_ZERO_BIT_ITEMS`. A client trusts the
@@ -218,6 +157,46 @@ impl<'a> Reader<'_, '_, 'a> {
         Some(when(refused, vec![self.refuse()]))
     }
 
+    /// Reads a small fixed list item by item, with no loop.
+    fn read_unrolled(
+        &self,
+        context: ReadContext<'a>,
+        element: NodeId,
+        fixed: u32,
+        list: Name<'a>,
+        out: &mut Block<'a>,
+    ) {
+        let ast = self.emitter.ast;
+        let values: Vec<ExprId> =
+            (0..fixed).map(|_| self.node_read(context, element, HeadCheck::Done, None, out)).collect();
+        let entries = values.into_iter().map(|value| Entry { key: None, value });
+        out.push(local(list, ast.cast(ast.table(entries, TableStyle::OneLine), "any")));
+    }
+
+    /// Declares the sums that check an indexed list's floats and vectors are finite, where it
+    /// has any.
+    fn nonfinite_sums(&self, context: ReadContext<'a>, element: NodeId, out: &mut Block<'a>) -> NonFiniteSums<'a> {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let vectors = self.byte_vectors(context, element);
+        let in_vector = |slot: usize| vectors.iter().any(|axes| axes.iter().any(|axis| axis.0 as usize == slot));
+        let has_floats = emitter.layout.leaves(element).iter().enumerate().any(|(slot, leaf)| {
+            let float = matches!(leaf.kind, LeafKind::Value(Codec::F32)) || Direct::of(leaf) == Some(Direct::F64);
+            float && !in_vector(slot)
+        });
+        let mut sums = NonFiniteSums::default();
+        if has_floats {
+            let sum = emitter.temp('U');
+            out.push(local(sum, ast.number(0)));
+            sums.floats = Some(sum);
+        }
+        if !vectors.is_empty() {
+            let sum = emitter.temp('U');
+            out.push(Stmt::Local { name: sum, ty: Some("Vector3".into()), value: Some(ast.fixed(VECTOR3_ZERO)) });
+            sums.vectors = Some(sum);
+        }
+        sums
+    }
+
     /// Sets a padded list of items with no tails to be read at a byte per item, with no
     /// cursor: each item at `base` plus its position times its bytes. Returns the items'
     /// context and `base`.
@@ -236,46 +215,6 @@ impl<'a> Reader<'_, '_, 'a> {
         let step = if bytes == 1 { ast.name(position) } else { ast.mul(ast.name(position), ast.number(bytes)) };
         let start = Start::ItemByte(ast.add(ast.name(base), step));
         (ReadContext { sums, start, ..context }, base)
-    }
-
-    /// Reads a small fixed list item by item, with no loop.
-    fn read_unrolled(
-        &self,
-        context: ReadContext<'a>,
-        element: NodeId,
-        fixed: u32,
-        list: Name<'a>,
-        out: &mut Block<'a>,
-    ) {
-        let ast = self.emitter.ast;
-        let values: Vec<ExprId> =
-            (0..fixed).map(|_| self.node_read(context, element, HeadCheck::Done, None, out)).collect();
-        let entries = values.into_iter().map(|value| Entry { key: None, value });
-        out.push(local(list, ast.cast(ast.table(entries, TableStyle::OneLine), "any")));
-    }
-
-    /// Declares the sums that check an indexed list's f32s and vectors are finite, where it
-    /// has any.
-    fn nonfinite_sums(&self, context: ReadContext<'a>, element: NodeId, out: &mut Block<'a>) -> NonFiniteSums<'a> {
-        let (emitter, ast) = (self.emitter, self.emitter.ast);
-        let vectors = self.byte_vectors(context, element);
-        let in_vector = |slot: usize| vectors.iter().any(|axes| axes.iter().any(|axis| axis.0 as usize == slot));
-        let has_floats = emitter.layout.leaves(element).iter().enumerate().any(|(slot, leaf)| {
-            let float = matches!(leaf.kind, LeafKind::Value(Codec::F32)) || Direct::of(leaf) == Some(Direct::F64);
-            float && !in_vector(slot)
-        });
-        let mut sums = NonFiniteSums::default();
-        if has_floats {
-            let sum = emitter.temp('U');
-            out.push(local(sum, ast.number(0)));
-            sums.floats = Some(sum);
-        }
-        if !vectors.is_empty() {
-            let sum = emitter.temp('U');
-            out.push(Stmt::Local(sum, Some("Vector3".into()), Some(ast.fixed(VECTOR3_ZERO))));
-            sums.vectors = Some(sum);
-        }
-        sums
     }
 
     /// Refuses the frame unless every value the sums cover was finite.
@@ -325,8 +264,7 @@ impl<'a> Reader<'_, '_, 'a> {
         let fits = fixed > 0
             && cost <= MAX_UNROLLED
             && self.unrolled.get() + cost <= MAX_UNROLLED_PER_READER
-            && layout.tails(element).is_empty()
-            && !self.is_bare_instance(element);
+            && layout.tails(element).is_empty();
         if !fits {
             return None;
         }
@@ -336,10 +274,10 @@ impl<'a> Reader<'_, '_, 'a> {
 
     /// Whether every item's head has a fixed size and holds every check, so all heads can be
     /// checked in a first pass: strings with uncoded lengths, no floats or groups.
-    pub(super) fn validatable(&self, nodes: &[NodeId]) -> bool {
+    fn validatable(&self, nodes: &[NodeId]) -> bool {
         let layout = self.emitter.layout;
         nodes.iter().all(|node| {
-            self.has_fixed_head(*node)
+            has_fixed_head(layout, *node)
                 && layout.groups(*node).is_empty()
                 && layout.leaves(*node).iter().all(|leaf| {
                     leaf.is_placed() && !matches!(leaf.kind, LeafKind::Value(Codec::F32 | Codec::F64 { .. }))
@@ -347,25 +285,12 @@ impl<'a> Reader<'_, '_, 'a> {
         })
     }
 
-    /// Whether a node's every tail is a string or buffer with an uncoded length, so where the
-    /// next item's head starts is known without reading this one.
-    fn has_fixed_head(&self, node: NodeId) -> bool {
-        self.emitter.layout.tails(node).iter().all(|tail| match tail {
-            Tail::Bytes { count, kind, .. } => *kind != BytesKind::Ascii && !matches!(count, Count::Coded { .. }),
-            Tail::Optional { .. }
-            | Tail::Array { .. }
-            | Tail::Map { .. }
-            | Tail::Instance { .. }
-            | Tail::Union { .. } => false,
-        })
-    }
-
     /// For items with fixed heads, finds the byte where the heads end, which bounds the
     /// strings' bytes, and returns its local; else None. The local is declared only for items
     /// with strings or buffers, the only reads of it.
-    pub(super) fn hoist_heads(&self, nodes: &[NodeId], total: ExprId, out: &mut Block<'a>) -> Option<Name<'a>> {
+    fn hoist_heads(&self, nodes: &[NodeId], total: ExprId, out: &mut Block<'a>) -> Option<Name<'a>> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
-        if !nodes.iter().all(|node| self.has_fixed_head(*node)) {
+        if !nodes.iter().all(|node| has_fixed_head(emitter.layout, *node)) {
             return None;
         }
         let end = emitter.temp('H');
@@ -385,7 +310,7 @@ impl<'a> Reader<'_, '_, 'a> {
     /// Only the heads that hold a check are loaded, a leaf both checked and a length is extracted
     /// once, and items with nothing to check get no pass: reading a map of 500 u16 to u8 took
     /// 11.3 to 9.8 us, and of 500 strings to bytes 66 to 57 us when interpreted.
-    pub(super) fn validate(
+    fn validate(
         &self,
         context: ReadContext<'a>,
         nodes: &[NodeId],
@@ -460,7 +385,7 @@ impl<'a> Reader<'_, '_, 'a> {
             for (_, name) in &largest {
                 out.push(local(*name, ast.number(0)));
             }
-            out.push(Stmt::For(emitter.temp('I'), ast.number(1), total, body));
+            out.push(Stmt::For { variable: emitter.temp('I'), from: ast.number(1), to: total, body });
             out.push(assign(self.cursor(), ast.name(start)));
             for (max, name) in &largest {
                 out.push(when(ast.gt(ast.name(*name), ast.number(*max as f64)), vec![self.refuse()]));
@@ -477,5 +402,110 @@ impl<'a> Reader<'_, '_, 'a> {
         let summed = all_lengths.into_iter().fold(first, |sum, length| ast.add(length, sum));
         let bytes_left = ast.sub(ast.fixed("ByteCursor"), ast.name(head_end));
         out.push(when(ast.gt(summed, bytes_left), vec![self.refuse()]));
+    }
+
+    /// Makes the table that a list's or a map's `total` items, each of `nodes` side by side,
+    /// are read into, with `create`. Where every item's head can be checked in a first pass,
+    /// the pass runs first, so a bad message cannot make the server allocate the table. Returns
+    /// the context to read the items in, and the local where their heads end if the heads were
+    /// hoisted.
+    pub(super) fn check_and_create(
+        &self,
+        context: ReadContext<'a>,
+        nodes: &[NodeId],
+        total: ExprId,
+        create: impl Fn() -> Block<'a>,
+        out: &mut Block<'a>,
+    ) -> (ReadContext<'a>, Option<Name<'a>>) {
+        let validated = self.validatable(nodes);
+        if !validated {
+            out.extend(create());
+        }
+        let head_end = self.hoist_heads(nodes, total, out);
+        if validated {
+            let end = head_end.expect("validatable items have fixed heads, so their heads are hoisted");
+            self.validate(context, nodes, total, end, out);
+            out.extend(create());
+        }
+        let items = ReadContext { head_end: head_end.or(context.head_end), checked: validated, ..context };
+        (items, head_end)
+    }
+
+    /// Reads the list `array`, a `Tail::Array` of `total` items, into the local `list`. A
+    /// context starting on a byte says the list is padded.
+    pub(super) fn read_array(
+        &self,
+        context: ReadContext<'a>,
+        array: &Tail,
+        total: ExprId,
+        list: Name<'a>,
+        out: &mut Block<'a>,
+    ) {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let layout = emitter.layout;
+        let Tail::Array { count, element, form, .. } = *array else { panic!("a list is read from its tail") };
+        out.extend(self.refuse_too_many(element, total));
+        if layout.packs_bools(count, element) {
+            self.read_bool_bytes(context, element, total, list, out);
+            return;
+        }
+        let columns = form.columns.then(|| Columns::new(emitter, element));
+        if columns.is_none()
+            && let Some(fixed) = self.take_unroll(count, element)
+        {
+            self.read_unrolled(context, element, fixed, list, out);
+            return;
+        }
+
+        let create = || match &columns {
+            Some(columns) => self.create_columns(columns, total),
+            None => vec![local(list, ast.cast(ast.invoke(TABLE_CREATE, [total]), "any"))],
+        };
+        let has_tails = !layout.tails(element).is_empty();
+        let position = emitter.temp('I');
+        // `base` is set when a padded list's items are read by their index, and `head_end`
+        // when the items' heads are hoisted.
+        let (items, base, head_end) = if has_tails {
+            let (items, head_end) = self.check_and_create(context, &[element], total, create, out);
+            (items, None, head_end)
+        } else {
+            // Items without strings are checked as they are read, after the list is allocated. A
+            // first pass to refuse a bad item before `table.create` read a valid message of 270
+            // ranged ints in 1630 ns against 1080, and a client can make the server allocate as
+            // much with a valid list.
+            out.extend(create());
+            let items = ReadContext { checked: false, ..context };
+            if context.start.is_aligned() {
+                let (items, base) = self.index_items(items, element, position, out);
+                (items, Some(base), None)
+            } else {
+                (items, None, None)
+            }
+        };
+        let check = if has_tails && head_end.is_none() { HeadCheck::Needed } else { HeadCheck::Done };
+        let mut body = Vec::new();
+        if let Some(columns) = &columns {
+            self.read_into_columns(items, element, check, columns, position, &mut body);
+        } else {
+            let value = self.node_read(items, element, check, None, &mut body);
+            body.extend(self.store_item(element, value, list, position, out));
+        }
+
+        let small = |leaf: &Leaf| matches!(self.direct(context, leaf), Some(Direct::U8 | Direct::U16));
+        match base {
+            Some(base) if columns.is_none() && matches!(layout.leaves(element), [leaf] if small(leaf)) => {
+                let (word_loop, done) = self.read_by_word(items, element, total, base, list);
+                out.push(word_loop);
+                out.push(Stmt::For { variable: position, from: ast.add(done, ast.number(1)), to: total, body });
+            }
+            Some(_) | None => out.push(Stmt::For { variable: position, from: ast.number(1), to: total, body }),
+        }
+        out.extend(self.check_sums(items.sums));
+        if base.is_some() {
+            out.push(increase(self.cursor(), ast.mul(total, ast.number(layout.node(element).bits))));
+        }
+        if let Some(columns) = &columns {
+            out.push(self.columns_table(columns, list));
+        }
     }
 }

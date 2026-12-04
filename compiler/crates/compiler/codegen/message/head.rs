@@ -35,40 +35,6 @@ pub(super) enum FirstWord {
 }
 
 impl<'a> Writer<'_, '_, 'a> {
-    /// Stores a node's leaves and writes its head. `id` is an event id written in the first
-    /// word; `before` runs after the leaves are stored and before the words are written.
-    pub(super) fn head(&self, node: NodeId, locals: &WriteLocals<'a>, context: Context, id: Option<u32>) -> Block<'a> {
-        let ast = self.emitter.ast;
-        let bits = self.emitter.layout.node(node).bits;
-        let pieces = self.pieces(node);
-        if pieces.words.len() == 1 {
-            let mut out = self.store_leaves(node, locals, context, Stores::ALL);
-            if bits > 0 {
-                let words = self.emitter.layout.node(node).words();
-                out.push(Stmt::Do(self.write_words(node, locals, context, id, 0..words)));
-                out.push(increase(self.cursor(), ast.number(bits)));
-            }
-            return out;
-        }
-        let predeclared: Vec<(Name<'a>, std::borrow::Cow<'a, str>)> = (0..pieces.predeclared.len())
-            .filter(|slot| pieces.predeclared[*slot])
-            .map(|slot| (locals.leaves[slot], "number".into()))
-            .collect();
-        let mut out = Vec::new();
-        if !predeclared.is_empty() {
-            out.push(Stmt::Declare(predeclared));
-        }
-        for (index, words) in pieces.words.into_iter().enumerate() {
-            let include = |slot: usize| pieces.owner[slot] == index;
-            let stores = Stores { include: &include, predeclared: &pieces.predeclared, raw: false };
-            let mut body = self.store_leaves(node, locals, context, stores);
-            body.extend(self.write_words(node, locals, context, id, words));
-            out.push(Stmt::Do(body));
-        }
-        out.push(increase(self.cursor(), ast.number(bits)));
-        out
-    }
-
     /// The value of each head word: its leaves shifted to their positions and summed.
     pub(super) fn word_values(&self, node: NodeId, locals: &WriteLocals<'a>, id: Option<u32>) -> Vec<ExprId> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
@@ -96,22 +62,6 @@ impl<'a> Writer<'_, '_, 'a> {
             }
         }
         parts.into_iter().map(|terms| ast.sum(terms)).collect()
-    }
-
-    /// Writes head words `words` at the cursor.
-    fn write_words(
-        &self,
-        node: NodeId,
-        locals: &WriteLocals<'a>,
-        context: Context,
-        id: Option<u32>,
-        words: Range<u32>,
-    ) -> Block<'a> {
-        let values = self.word_values(node, locals, id);
-        if context.aligned {
-            return self.write_aligned_words(node, &values, words);
-        }
-        self.write_scaled_words(node, &values, words)
     }
 
     /// Writes each word straight to its bytes, as the cursor is on a byte.
@@ -161,11 +111,61 @@ impl<'a> Writer<'_, '_, 'a> {
             let word = ast.add(ast.name(scaled(at)), below);
             body.push(Stmt::Call(ast.invoke(WRITEU32, [self.stream(), at_byte(ast, at * 4), word])));
         }
-        // The top word's overflow goes in the byte above it, unless the next piece writes it.
+        // The top word's overflow goes in the byte above it, unless the next segment writes it.
         if end < count || bits + 7 > count * 32 {
             body.push(Stmt::Call(ast.invoke(WRITEU8, [self.stream(), at_byte(ast, end * 4), carry(end - 1)])));
         }
         body
+    }
+
+    /// Writes head words `words` at the cursor.
+    fn write_words(
+        &self,
+        node: NodeId,
+        locals: &WriteLocals<'a>,
+        context: Context,
+        id: Option<u32>,
+        words: Range<u32>,
+    ) -> Block<'a> {
+        let values = self.word_values(node, locals, id);
+        if context.aligned {
+            return self.write_aligned_words(node, &values, words);
+        }
+        self.write_scaled_words(node, &values, words)
+    }
+
+    /// Stores a node's leaves and writes its head. `id` is an event id written in the first
+    /// word.
+    pub(super) fn head(&self, node: NodeId, locals: &WriteLocals<'a>, context: Context, id: Option<u32>) -> Block<'a> {
+        let ast = self.emitter.ast;
+        let bits = self.emitter.layout.node(node).bits;
+        let segments = self.segments(node);
+        if segments.words.len() == 1 {
+            let mut out = self.store_leaves(node, locals, context, Stores::ALL);
+            if bits > 0 {
+                let words = self.emitter.layout.node(node).words();
+                out.push(Stmt::Do(self.write_words(node, locals, context, id, 0..words)));
+                out.push(increase(self.cursor(), ast.number(bits)));
+            }
+            return out;
+        }
+        let predeclared: Vec<(Name<'a>, std::borrow::Cow<'a, str>)> = (0..segments.predeclared.len())
+            .filter(|slot| segments.predeclared[*slot])
+            .map(|slot| (locals.leaves[slot], "number".into()))
+            .collect();
+        let mut out = Vec::new();
+        if !predeclared.is_empty() {
+            out.push(Stmt::Declare(predeclared));
+        }
+        for (index, words) in segments.words.into_iter().enumerate() {
+            let include = |slot: usize| segments.owners[slot] == index;
+            let stores = Stores { include: &include, predeclared: &segments.predeclared, raw: false };
+            let mut body = self.store_leaves(node, locals, context, stores);
+            body.extend(self.write_words(node, locals, context, id, words));
+            out.push(Stmt::Do(body));
+        }
+        out.push(increase(self.cursor(), ast.number(bits)));
+        out
     }
 }
 
@@ -178,37 +178,40 @@ impl<'a> Reader<'_, '_, 'a> {
         Direct::of(leaf)
     }
 
-    /// Loads the head words of a whole node.
-    pub(super) fn load_head(&self, context: ReadContext<'a>, node: NodeId, first: FirstWord) -> Block<'a> {
-        self.load_words(context, node, first, 0..self.emitter.layout.node(node).words())
+    /// Which head words some leaf is extracted from. A leaf read directly needs none.
+    fn used_words(&self, context: ReadContext<'a>, node: NodeId) -> Vec<bool> {
+        let layout = self.emitter.layout;
+        let mut used = vec![false; layout.node(node).words() as usize];
+        for leaf in layout.leaves(node).iter().filter(|leaf| leaf.is_placed() && self.direct(context, leaf).is_none()) {
+            let word = (leaf.position / 32) as usize;
+            used[word] = true;
+            if leaf.position % 32 + leaf.bits > 32 {
+                used[word + 1] = true;
+            }
+        }
+        used
     }
 
-    /// Loads head words `words` as locals `W0`, `W1`, ..., each shifted down to start at
-    /// the cursor's bit.
-    pub(super) fn load_words(
-        &self,
-        context: ReadContext<'a>,
-        node: NodeId,
-        first: FirstWord,
-        words: Range<u32>,
-    ) -> Block<'a> {
-        let in_piece = |needed: Vec<bool>| -> Vec<bool> {
-            needed.into_iter().enumerate().map(|(at, needed)| needed && words.contains(&(at as u32))).collect()
-        };
-        let used = in_piece(self.used_words(context, node));
+    /// Which head words need bits from the raw word above them: those with a leaf reaching
+    /// past `BITS_PAST_CURSOR`, which the shift down may take from the raw word above.
+    fn high_parts(&self, context: ReadContext<'a>, node: NodeId) -> Vec<bool> {
+        let layout = self.emitter.layout;
+        let mut high = vec![false; layout.node(node).words() as usize];
         if context.start.is_aligned() {
-            return self.load_aligned_words(context, node, &words, &used);
+            return high;
         }
-        if !used.iter().any(|&is_used| is_used) {
-            return Vec::new();
+        for leaf in layout.leaves(node).iter().filter(|leaf| leaf.is_placed()) {
+            let end = leaf.position + leaf.bits;
+            for word in leaf.position / 32..end.div_ceil(32) {
+                if end.min(32 * (word + 1)) - 32 * word > BITS_PAST_CURSOR {
+                    high[word as usize] = true;
+                }
+            }
         }
-        let high = in_piece(self.high_parts(context, node));
-        let mut out = self.read_raw_words(node, first, &words, &used, &high);
-        out.extend(self.join_words(node, &used, &high));
-        out
+        high
     }
 
-    /// Reads the raw words `A<n>` the piece's words are shifted out of: the words it uses,
+    /// Reads the raw words `A<n>` the segment's words are shifted out of: the words it uses,
     /// and the word above each that has a high part.
     fn read_raw_words(
         &self,
@@ -297,37 +300,34 @@ impl<'a> Reader<'_, '_, 'a> {
         out
     }
 
-    /// Which head words some leaf is extracted from. A leaf read directly needs none.
-    fn used_words(&self, context: ReadContext<'a>, node: NodeId) -> Vec<bool> {
-        let layout = self.emitter.layout;
-        let mut used = vec![false; layout.node(node).words() as usize];
-        for leaf in layout.leaves(node).iter().filter(|leaf| leaf.is_placed() && self.direct(context, leaf).is_none()) {
-            let word = (leaf.position / 32) as usize;
-            used[word] = true;
-            if leaf.position % 32 + leaf.bits > 32 {
-                used[word + 1] = true;
-            }
+    /// Loads head words `words` as locals `W0`, `W1`, ..., each shifted down to start at
+    /// the cursor's bit.
+    pub(super) fn load_words(
+        &self,
+        context: ReadContext<'a>,
+        node: NodeId,
+        first: FirstWord,
+        words: Range<u32>,
+    ) -> Block<'a> {
+        let in_segment = |needed: Vec<bool>| -> Vec<bool> {
+            needed.into_iter().enumerate().map(|(at, needed)| needed && words.contains(&(at as u32))).collect()
+        };
+        let used = in_segment(self.used_words(context, node));
+        if context.start.is_aligned() {
+            return self.load_aligned_words(context, node, &words, &used);
         }
-        used
+        if !used.iter().any(|&is_used| is_used) {
+            return Vec::new();
+        }
+        let high = in_segment(self.high_parts(context, node));
+        let mut out = self.read_raw_words(node, first, &words, &used, &high);
+        out.extend(self.join_words(node, &used, &high));
+        out
     }
 
-    /// Which head words need bits from the raw word above them: those with a leaf reaching
-    /// past `BITS_PAST_CURSOR`, which the shift down may take from the raw word above.
-    fn high_parts(&self, context: ReadContext<'a>, node: NodeId) -> Vec<bool> {
-        let layout = self.emitter.layout;
-        let mut high = vec![false; layout.node(node).words() as usize];
-        if context.start.is_aligned() {
-            return high;
-        }
-        for leaf in layout.leaves(node).iter().filter(|leaf| leaf.is_placed()) {
-            let end = leaf.position + leaf.bits;
-            for word in leaf.position / 32..end.div_ceil(32) {
-                if end.min(32 * (word + 1)) - 32 * word > BITS_PAST_CURSOR {
-                    high[word as usize] = true;
-                }
-            }
-        }
-        high
+    /// Loads the head words of a whole node.
+    pub(super) fn load_head(&self, context: ReadContext<'a>, node: NodeId, first: FirstWord) -> Block<'a> {
+        self.load_words(context, node, first, 0..self.emitter.layout.node(node).words())
     }
 
     /// A placed leaf's stored number, from the loaded head words or straight from the buffer.

@@ -1,13 +1,12 @@
 //! Unions. The tag is a leaf in the head: the variant's index, from 1 if the union is
 //! optional, with 0 for nil. The variant's own fields follow as a tail.
 
-use super::HeadCheck;
 use std::ops::Range;
 
+use super::HeadCheck;
 use super::read::{ReadContext, Reader};
-use super::values::is_matched_in_turn;
 use super::write::{Context, WriteLocals, Writer, number};
-use crate::codegen::luau_types::union_index_table;
+use crate::codegen::declarations::{index_table_name, is_matched_in_turn};
 use crate::layout::{NodeId, Tail};
 use crate::luau::{Block, Name, Stmt, assign, local};
 use crate::schema::{RESULT_OK, UNION_TAG, UnionId};
@@ -37,7 +36,7 @@ impl<'a> Writer<'_, '_, 'a> {
             );
             let tag_value = if !is_matched_in_turn(declared.variants.len()) {
                 let key = ast.field(ast.name(value), UNION_TAG);
-                let position = self.look_up(union_index_table(ast, declared), key, u32::from(optional), message);
+                let position = self.look_up(index_table_name(ast, &declared.name), key, u32::from(optional), message);
                 if optional {
                     ast.if_else(ast.eq(emitter.read(path), ast.nil()), ast.number(0), position)
                 } else {
@@ -95,19 +94,15 @@ impl<'a> Reader<'_, '_, 'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let first = u32::from(optional);
         let declared = emitter.schema.union(union);
-        let branches = emitter
-            .layout
-            .variant_nodes(variants)
-            .iter()
-            .zip(&declared.variants)
-            .enumerate()
-            .map(|(position, (variant, declared))| {
-                let mut body = Vec::new();
-                let read = self.node_read(context, *variant, HeadCheck::Needed, Some(&declared.name), &mut body);
-                body.push(assign(ast.name(value), read));
-                (ast.eq(ast.name(tag), ast.number(first + position as u32)), body)
-            })
-            .collect();
+        let nodes = emitter.layout.variant_nodes(variants);
+        let mut branches = Vec::new();
+        for (position, (node, variant)) in nodes.iter().zip(&declared.variants).enumerate() {
+            let mut body = Vec::new();
+            let read = self.node_read(context, *node, HeadCheck::Needed, Some(&variant.name), &mut body);
+            body.push(assign(ast.name(value), read));
+            let test = ast.eq(ast.name(tag), ast.number(first + position as u32));
+            branches.push((test, body));
+        }
         vec![local(value, ast.cast(ast.nil(), "any")), Stmt::If(branches, None)]
     }
 }

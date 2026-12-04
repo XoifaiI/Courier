@@ -1,6 +1,7 @@
 //! Completion: what fits where the cursor is. That is a declaration keyword at the top level,
-//! `from`, a side or `unreliable` in an event's head, a type after a field's `:` or inside
-//! `map(`, and an attribute after `@`.
+//! `from` and a side in an event's or function's head, `unreliable` after an event's side, `->`
+//! after a function's arguments, a type after a field's `:` or inside `map(`, and an attribute
+//! after `@`.
 
 use std::fmt;
 
@@ -12,8 +13,12 @@ use courier_compiler::schema::{
 use lsp_types::{CompletionItem, CompletionItemKind, InsertTextFormat, Position};
 
 use crate::declarations::{Declaration, declarations};
-use crate::sizes::declaration_text;
+use crate::sizes::declaration_size;
 use crate::source::{span_at, token_width, tokenize_unit};
+
+/// The characters after which the editor asks for completion unprompted: those `expected_at`
+/// offers something after.
+pub const TRIGGER_CHARACTERS: [&str; 4] = [":", "(", ",", "@"];
 
 /// The declaration keywords, in the order completion offers them.
 const OFFERED_DECLARATIONS: [DeclarationKind; 5] = [
@@ -35,6 +40,8 @@ enum Expected {
     Side,
     /// `unreliable`, after an event's side.
     Unreliable,
+    /// `->`, after a function's arguments.
+    Results,
     /// A type, after a field's `:` or inside `map(`.
     Type,
     /// An attribute's name, after `@`: a field's inside braces, else an event's.
@@ -93,6 +100,25 @@ fn brace_depth(tokens: &[(Token, Span)]) -> i32 {
     depth
 }
 
+/// Whether `tokens` end in a function's head with no `->` yet: the last declaration keyword at the
+/// top level is `function`, and no `->` has come at the top level since.
+fn is_awaiting_results(tokens: &[(Token, Span)]) -> bool {
+    let mut depth = 0;
+    let mut is_awaiting = false;
+    for (token, _) in tokens {
+        match token {
+            Token::Keyword(Keyword::Declaration(kind)) if depth == 0 => {
+                is_awaiting = *kind == DeclarationKind::Function;
+            }
+            Token::Symbol("{") => depth += 1,
+            Token::Symbol("}") => depth -= 1,
+            Token::Symbol("->") if depth == 0 => is_awaiting = false,
+            Token::Name(_) | Token::Keyword(_) | Token::Number(_) | Token::Text(_) | Token::Symbol(_) | Token::End => {}
+        }
+    }
+    is_awaiting
+}
+
 /// Whether the last `(` in `tokens` is still open and follows `map`.
 fn is_inside_map(tokens: &[(Token, Span)]) -> bool {
     let Some(open) = tokens.iter().rposition(|(token, _)| *token == Token::Symbol("(")) else { return false };
@@ -100,6 +126,7 @@ fn is_inside_map(tokens: &[(Token, Span)]) -> bool {
     close.is_none_or(|close| close < open) && open > 0 && tokens[open - 1].0 == Token::Name(BuiltInType::Map.text())
 }
 
+/// What can be typed at `cursor`. Each symbol it reacts to is in `TRIGGER_CHARACTERS`.
 fn expected_at(tokens: &[(Token, Span)], cursor: Span) -> Expected {
     let before = tokens_before(tokens, cursor);
     let depth = brace_depth(&before);
@@ -107,6 +134,7 @@ fn expected_at(tokens: &[(Token, Span)], cursor: Span) -> Expected {
     let event = Token::Keyword(DeclarationKind::Event.keyword());
     match (from_end(2), from_end(1)) {
         (_, None) => Expected::Declaration,
+        (_, Some(Token::Symbol("}"))) if depth <= 0 && is_awaiting_results(&before) => Expected::Results,
         (_, Some(Token::Symbol("}"))) if depth <= 0 => Expected::Declaration,
         (
             Some(Token::Keyword(Keyword::Declaration(DeclarationKind::Event | DeclarationKind::Function))),
@@ -136,13 +164,17 @@ fn snippet(label: &str, kind: CompletionItemKind, text: &str, detail: Option<Str
 }
 
 fn declaration_items() -> Vec<CompletionItem> {
-    OFFERED_DECLARATIONS
-        .iter()
-        .map(|kind| {
-            let summary = declaration_summary(*kind).to_string();
-            snippet(kind.keyword().text(), CompletionItemKind::KEYWORD, &declaration_snippet(*kind), Some(summary))
-        })
-        .collect()
+    let mut items = Vec::new();
+    for kind in OFFERED_DECLARATIONS {
+        let summary = declaration_summary(kind).to_string();
+        items.push(snippet(
+            kind.keyword().text(),
+            CompletionItemKind::KEYWORD,
+            &declaration_snippet(kind),
+            Some(summary),
+        ));
+    }
+    items
 }
 
 /// A built-in type for completion: labelled with its name and `label_tail`, inserting its name and
@@ -151,43 +183,50 @@ fn built_in_type_item(name: impl fmt::Display, label_tail: &str, arguments: &str
     snippet(&format!("{name}{label_tail}"), CompletionItemKind::KEYWORD, &format!("{name}{arguments}"), None)
 }
 
-/// The built-in types, in the order completion offers them.
+/// The snippet completion inserts after a built-in type's name: its arguments, if it takes any.
+fn built_in_type_arguments(built_in: BuiltInType) -> String {
+    match built_in {
+        BuiltInType::Bool
+        | BuiltInType::F32
+        | BuiltInType::F64
+        | BuiltInType::Vector
+        | BuiltInType::Instance
+        | BuiltInType::Handle => String::new(),
+        BuiltInType::Int => "(${1:0}..${2:100})".to_string(),
+        BuiltInType::Float => "(${1:0}..${2:100}, ${3:0.01})".to_string(),
+        BuiltInType::Rotation => "(${1:0.5})".to_string(),
+        BuiltInType::Unit => "(${1:0.25})".to_string(),
+        BuiltInType::CFrame => "(${1:-1024}..${2:1024}, ${3:0.01}, ${4:0.5})".to_string(),
+        BuiltInType::String | BuiltInType::Ascii | BuiltInType::Buffer => "(..${1:100})".to_string(),
+        BuiltInType::Map => {
+            let byte = SizedInt { is_signed: false, width: 8 };
+            format!("(${{1:{}}}, ${{2:{byte}}}, ..${{3:100}})", BuiltInType::String)
+        }
+    }
+}
+
+/// The built-in types: the sized integers, each of `BuiltInType::ALL`, and the second way to
+/// write a vector.
 fn built_in_type_items() -> Vec<CompletionItem> {
-    let unsigned = |width| SizedInt { is_signed: false, width };
-    let signed = |width| SizedInt { is_signed: true, width };
-    let map_arguments = format!("(${{1:{}}}, ${{2:{}}}, ..${{3:100}})", BuiltInType::String, unsigned(8));
-    vec![
-        built_in_type_item(BuiltInType::Bool, "", ""),
-        built_in_type_item(unsigned(8), "", ""),
-        built_in_type_item(unsigned(16), "", ""),
-        built_in_type_item(unsigned(32), "", ""),
-        built_in_type_item(signed(8), "", ""),
-        built_in_type_item(signed(16), "", ""),
-        built_in_type_item(signed(32), "", ""),
-        built_in_type_item(BuiltInType::Int, "", "(${1:0}..${2:100})"),
-        built_in_type_item(BuiltInType::Float, "", "(${1:0}..${2:100}, ${3:0.01})"),
-        built_in_type_item(BuiltInType::F32, "", ""),
-        built_in_type_item(BuiltInType::F64, "", ""),
-        built_in_type_item(BuiltInType::Vector, "", ""),
-        built_in_type_item(BuiltInType::Vector, "(min..max, step)", "(${1:-1024}..${2:1024}, ${3:0.01})"),
-        built_in_type_item(BuiltInType::Rotation, "", "(${1:0.5})"),
-        built_in_type_item(BuiltInType::Unit, "", "(${1:0.25})"),
-        built_in_type_item(BuiltInType::CFrame, "", "(${1:-1024}..${2:1024}, ${3:0.01}, ${4:0.5})"),
-        built_in_type_item(BuiltInType::String, "", "(..${1:100})"),
-        built_in_type_item(BuiltInType::Ascii, "", "(..${1:100})"),
-        built_in_type_item(BuiltInType::Buffer, "", "(..${1:100})"),
-        built_in_type_item(BuiltInType::Instance, "", ""),
-        built_in_type_item(BuiltInType::Handle, "", ""),
-        built_in_type_item(BuiltInType::Map, "", &map_arguments),
-    ]
+    let mut items = Vec::new();
+    // The sized integers are a family of names, so `ALL` does not list them.
+    for is_signed in [false, true] {
+        for width in [8, 16, 32] {
+            items.push(built_in_type_item(SizedInt { is_signed, width }, "", ""));
+        }
+    }
+    for built_in in BuiltInType::ALL {
+        items.push(built_in_type_item(built_in, "", &built_in_type_arguments(built_in)));
+    }
+    let ranged_vector = "(${1:-1024}..${2:1024}, ${3:0.01})";
+    items.push(built_in_type_item(BuiltInType::Vector, "(min..max, step)", ranged_vector));
+    items
 }
 
 /// The detail completion shows for a declared type, such as `struct: 24 bits`: its keyword, and
-/// the size its hover text starts with.
+/// its size.
 fn declaration_detail(schema: &Schema, declaration: Declaration) -> Option<String> {
-    let text = declaration_text(schema, declaration.name)?;
-    let first_line = text.lines().next()?;
-    let size = first_line.split_once(": ").map_or(first_line, |(_, size)| size);
+    let size = declaration_size(schema, declaration.name)?;
     Some(format!("{}: {size}", declaration.kind.keyword()))
 }
 
@@ -215,10 +254,40 @@ fn type_items(files: &[(&str, &str)]) -> Vec<CompletionItem> {
     items
 }
 
-/// Completion for a lone file, wherever the cursor is: every type, then the declaration keywords.
-pub fn completions(text: &str) -> Vec<CompletionItem> {
-    let mut items = type_items(&[("", text)]);
-    items.extend(declaration_items());
+/// What completion says an attribute does.
+fn attribute_detail(attribute: AttributeName) -> &'static str {
+    match attribute {
+        AttributeName::Sorted => "items go up; sent as the gaps between them",
+        AttributeName::Distinct => "no two items are equal",
+        AttributeName::Soa => "held as a list per field, read with no table per item",
+        AttributeName::View => "read an item at a time with Read(Index)",
+        AttributeName::Delta => "sends only the fields that changed",
+        AttributeName::Hot => "sent often: a short id",
+        AttributeName::Cold => "sent rarely: a long id",
+        AttributeName::Weight => "how often it is sent against an event with none",
+    }
+}
+
+/// The snippet completion inserts for an attribute: its name, then a placeholder for each number
+/// it takes, in brackets.
+fn attribute_snippet(attribute: AttributeName) -> String {
+    if attribute.arguments() == 0 {
+        return attribute.text().to_string();
+    }
+    let placeholders: Vec<String> = (1..=attribute.arguments()).map(|number| format!("${number}")).collect();
+    format!("{}({})", attribute.text(), placeholders.join(", "))
+}
+
+/// The attributes that may be written at `place`, each with what it says.
+fn attribute_items(place: AttributePlace) -> Vec<CompletionItem> {
+    let mut items = Vec::new();
+    for attribute in AttributeName::ALL {
+        if attribute.place() != place {
+            continue;
+        }
+        let detail = attribute_detail(attribute).to_string();
+        items.push(snippet(attribute.text(), CompletionItemKind::KEYWORD, &attribute_snippet(attribute), Some(detail)));
+    }
     items
 }
 
@@ -239,31 +308,14 @@ pub fn completions_unit(files: &[(&str, &str)], current: usize, position: Positi
         Expected::Unreliable => {
             vec![keyword_item(Keyword::Unreliable, "may be lost or arrive out of order; cannot carry Instances")]
         }
+        Expected::Results => {
+            let detail = Some("the results the call waits for".to_string());
+            vec![snippet("->", CompletionItemKind::OPERATOR, "-> { $0 }", detail)]
+        }
         Expected::Type => type_items(files),
         Expected::Attribute(place) => attribute_items(place),
         Expected::Nothing => Vec::new(),
     }
-}
-
-/// The attributes that may be written at `place`, each with what it says.
-fn attribute_items(place: AttributePlace) -> Vec<CompletionItem> {
-    AttributeName::ALL
-        .into_iter()
-        .filter(|attribute| attribute.place() == place)
-        .map(|attribute| {
-            let (text, detail) = match attribute {
-                AttributeName::Sorted => ("sorted", "items go up; sent as the gaps between them"),
-                AttributeName::Distinct => ("distinct", "no two items are equal"),
-                AttributeName::Soa => ("soa", "held as a list per field, read with no table per item"),
-                AttributeName::View => ("view", "read an item at a time with Read(Index)"),
-                AttributeName::Delta => ("delta", "sends only the fields that changed"),
-                AttributeName::Hot => ("hot", "sent often: a short id"),
-                AttributeName::Cold => ("cold", "sent rarely: a long id"),
-                AttributeName::Weight => ("weight(${1:4})", "how often it is sent against an event with none"),
-            };
-            snippet(attribute.text(), CompletionItemKind::KEYWORD, text, Some(detail.to_string()))
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -289,5 +341,26 @@ mod tests {
         assert!(labels(&complete("enum E { A, B } ", 16)).contains(&"struct"));
         assert_eq!(labels(&complete("event Hit from Server @", 23)), ["delta", "hot", "cold", "weight"]);
         assert_eq!(labels(&complete("event Hit from Server { A: u8[] @", 33)), ["sorted", "distinct", "soa", "view"]);
+    }
+
+    #[test]
+    fn a_declared_type_shows_its_size_and_an_attribute_inserts_its_arguments() {
+        let files = [("A.courier", "struct Point { X: u8, Y: u8 }\nevent Hit from Server { A: u8 }")];
+        let types = completions_unit(&files, 0, Position::new(1, 27));
+        let point = types.iter().find(|item| item.label == "Point").expect("the struct is offered");
+        assert_eq!(point.detail.as_deref(), Some("struct: 16 bits"));
+        let attributes = completions_unit(&[("A.courier", "event Hit from Server @")], 0, Position::new(0, 23));
+        let inserts: Vec<Option<&str>> = attributes.iter().map(|item| item.insert_text.as_deref()).collect();
+        assert_eq!(inserts, [Some("delta"), Some("hot"), Some("cold"), Some("weight($1)")]);
+    }
+
+    #[test]
+    fn after_a_functions_arguments_only_the_arrow_fits() {
+        let complete =
+            |text: &str, character: u32| completions_unit(&[("A.courier", text)], 0, Position::new(0, character));
+        assert_eq!(labels(&complete("function Ask from Client { Q: u8 } ", 35)), ["->"]);
+        assert_eq!(labels(&complete("function Ask from Client @hot { Q: u8 } ", 40)), ["->"]);
+        let after_results = complete("function Ask from Client { Q: u8 } -> { A: u8 } ", 48);
+        assert!(labels(&after_results).contains(&"event"), "a whole function is followed by a declaration");
     }
 }

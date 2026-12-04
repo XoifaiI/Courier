@@ -58,12 +58,15 @@ fn find_editor(editor: &Editor) -> Option<PathBuf> {
 fn find_on_path(command: &str) -> Option<PathBuf> {
     let extensions: &[&str] = if cfg!(windows) { &["cmd", "exe"] } else { &[""] };
     let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).find_map(|folder| {
-        extensions
-            .iter()
-            .map(|extension| folder.join(command).with_extension(extension))
-            .find(|candidate| candidate.is_file())
-    })
+    for folder in std::env::split_paths(&path) {
+        for extension in extensions {
+            let candidate = folder.join(command).with_extension(extension);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 /// Installs the extension file `vsix` with the editor at `path`, printing what happened, and
@@ -89,8 +92,12 @@ fn install_into(path: &Path, name: &str, vsix: &Path) -> bool {
 /// Installs the extension into every editor found.
 pub(crate) fn install_extension() -> Result<ExitCode, Error> {
     let extension = EXTENSION.ok_or(Error::NoExtension)?;
-    let editors: Vec<(PathBuf, &str)> =
-        EDITORS.iter().filter_map(|editor| find_editor(editor).map(|path| (path, editor.name))).collect();
+    let mut editors: Vec<(PathBuf, &str)> = Vec::new();
+    for editor in &EDITORS {
+        if let Some(path) = find_editor(editor) {
+            editors.push((path, editor.name));
+        }
+    }
     if editors.is_empty() {
         return Err(Error::NoEditor);
     }

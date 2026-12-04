@@ -3,8 +3,10 @@
 //! pieces those use in turn, so it never holds a function nothing calls.
 //!
 //! Generated code names a piece only through `Emitter::piece` and `Emitter::call`, which
-//! record it. A piece's Luau is in `templates/`, written once; a number that depends on the
-//! schema or mode, such as `GAP`, is a constant `local` the compiler folds into its uses.
+//! record it. A piece's Luau is a line here or a function in `templates/`. A number that
+//! depends on the schema or mode, such as `GAP`, is a constant `local` the compiler folds into
+//! its uses, and a schema with delta events gets an `AppendTo` with a few more lines (see
+//! `append_to_resetting_delta`); `PieceSettings` holds what both depend on.
 
 use std::borrow::Cow;
 
@@ -74,6 +76,47 @@ enum Text {
     Luau(Cow<'static, str>),
     /// A constant `local` of this number.
     Number(u32),
+}
+
+impl Text {
+    fn luau(text: &'static str) -> Text {
+        Text::Luau(Cow::Borrowed(text))
+    }
+}
+
+/// What a module's pieces depend on, from its schema and mode: the numbers of the pieces that
+/// are constants, and which text of `AppendTo` it gets.
+pub struct PieceSettings {
+    /// `GAP`: the bits a writer may reach past its cursor, kept clear of a stream's strings.
+    pub gap: u32,
+    /// `READ_PAD`: the zero bytes after a frame being read, so a reader's last word stays in it.
+    pub read_pad: u32,
+    /// `SENDER`: how many levels up from a runtime function's `error` the sender is.
+    pub sender: u32,
+    /// Whether the schema has delta events, whose writers keep what each stream last sent, so
+    /// `AppendTo` must reset it.
+    pub delta: bool,
+}
+
+/// `AppendTo` for a schema with delta events. When `From` holds delta messages, written
+/// against what `From` last sent, `Stream`'s receiver ends up holding their values, so what
+/// `Stream` last sent is forgotten and its next messages are sent whole.
+///
+/// `From`'s own record is emptied too, since the next stream it is appended to may have got
+/// nothing from it, as when a scratch stream is reused after `Finish`. Emptied rather than
+/// dropped: appending the same messages to a second stream must still find that `From` holds
+/// delta messages, and forget what that stream last sent.
+fn append_to_resetting_delta() -> String {
+    let append_to = include_str!("templates/append_to.luau");
+    let (first, rest) = append_to.split_once('\n').expect("AppendTo is a function");
+    let reset = concat!(
+        "\tlocal Sent = DELTA_SENT[From]\n",
+        "\tif Sent then\n",
+        "\t\tDELTA_SENT[Stream] = nil\n",
+        "\t\ttable.clear(Sent)\n",
+        "\tend\n",
+    );
+    format!("{first}\n{reset}{rest}")
 }
 
 impl Piece {
@@ -182,7 +225,7 @@ impl Piece {
     }
 
     /// The pieces this one's Luau uses, each declared before it.
-    fn needs(self) -> &'static [Piece] {
+    fn needs(self, settings: &PieceSettings) -> &'static [Piece] {
         match self {
             Piece::NewStream => &[Piece::Header, Piece::HeaderBits],
             Piece::SetOnFull => &[Piece::OnFull],
@@ -192,6 +235,14 @@ impl Piece {
             Piece::Full => &[Piece::Header, Piece::Sender, Piece::OnFull, Piece::IsEmpty, Piece::Fits],
             Piece::Broadcast => &[Piece::Header, Piece::HeaderBits, Piece::NewStream, Piece::BroadcastScratch],
             Piece::Overflow => &[Piece::Header, Piece::Sender, Piece::OnFull, Piece::IsEmpty],
+            Piece::AppendTo if settings.delta => &[
+                Piece::Header,
+                Piece::HeaderBits,
+                Piece::Gap,
+                Piece::StreamInstanceLists,
+                Piece::DeltaSent,
+                Piece::Full,
+            ],
             Piece::AppendTo => &[Piece::Header, Piece::HeaderBits, Piece::Gap, Piece::StreamInstanceLists, Piece::Full],
             Piece::NewHandle => &[Piece::EmptyHandle, Piece::Handles],
             Piece::StreamInstances => &[Piece::StreamInstanceLists],
@@ -255,73 +306,99 @@ impl Piece {
             | Piece::BitsF32
             | Piece::F64Bits
             | Piece::BitsF64 => Compile::Native,
-            _ => Compile::Interpreted,
+            Piece::Header
+            | Piece::HeaderBits
+            | Piece::Gap
+            | Piece::ReadPad
+            | Piece::Sender
+            | Piece::Empty
+            | Piece::ReadScratch
+            | Piece::StreamInstanceLists
+            | Piece::DeltaSent
+            | Piece::DeltaKept
+            | Piece::Forget
+            | Piece::OnFull
+            | Piece::NewStream
+            | Piece::SetOnFull
+            | Piece::Fits
+            | Piece::Full
+            | Piece::BroadcastScratch
+            | Piece::Overflow
+            | Piece::EmptyList
+            | Piece::EmptyHandle
+            | Piece::Handles
+            | Piece::NewHandle
+            | Piece::StreamInstances
+            | Piece::StringScratch
+            | Piece::HalfSqrt2
+            | Piece::Sqrt2
+            | Piece::AsciiScratch
+            | Piece::FloatBits
+            | Piece::MapTemplates => Compile::Interpreted,
         }
     }
 
-    fn text(self, numbers: &Numbers) -> Text {
-        if self == Piece::AppendTo && numbers.delta {
-            return Text::Luau(Cow::Owned(forgetting_sent(include_str!("templates/append_to.luau"))));
-        }
-        Text::Luau(Cow::Borrowed(match self {
-            Piece::Gap => return Text::Number(numbers.gap),
-            Piece::ReadPad => return Text::Number(numbers.read_pad),
-            Piece::Sender => return Text::Number(numbers.sender),
-            Piece::Header => "local HEADER = 24\n",
-            Piece::HeaderBits => "local HEADER_BITS = 192\n",
-            Piece::Empty => "local EMPTY = buffer.create(0)\n",
-            Piece::ReadScratch => "local READ_SCRATCH = buffer.create(1024)\n",
-            Piece::StreamInstanceLists => {
-                "local STREAM_INSTANCES: { [Stream]: { any } } = setmetatable({}, { __mode = \"k\" }) :: any\n"
-            }
+    fn text(self, settings: &PieceSettings) -> Text {
+        match self {
+            Piece::Gap => Text::Number(settings.gap),
+            Piece::ReadPad => Text::Number(settings.read_pad),
+            Piece::Sender => Text::Number(settings.sender),
+            Piece::Header => Text::luau("local HEADER = 24\n"),
+            Piece::HeaderBits => Text::luau("local HEADER_BITS = 192\n"),
+            Piece::Empty => Text::luau("local EMPTY = buffer.create(0)\n"),
+            Piece::ReadScratch => Text::luau("local READ_SCRATCH = buffer.create(1024)\n"),
+            Piece::StreamInstanceLists => Text::luau(
+                "local STREAM_INSTANCES: { [Stream]: { any } } = setmetatable({}, { __mode = \"k\" }) :: any\n",
+            ),
             // What each stream last sent of each delta event, by event name then field name.
-            Piece::DeltaSent => {
-                "local DELTA_SENT: { [Stream]: { [string]: { [string]: any } } } = setmetatable({}, { __mode = \"k\" }) :: any\n"
-            }
+            Piece::DeltaSent => Text::luau(
+                "local DELTA_SENT: { [Stream]: { [string]: { [string]: any } } } = setmetatable({}, { __mode = \"k\" }) :: any\n",
+            ),
             // What each sender's last message of each delta event held: by player on the
             // server, under `true` on a client.
-            Piece::DeltaKept => "local DELTA_KEPT: { [any]: { [string]: { [string]: any } } } = {}\n",
+            Piece::DeltaKept => Text::luau("local DELTA_KEPT: { [any]: { [string]: { [string]: any } } } = {}\n"),
             // Drops what a player that left last sent of the delta events.
-            Piece::Forget => "local function Forget(Player: any)\n\tDELTA_KEPT[Player] = nil\nend\n",
-            Piece::OnFull => "local OnFull: ((Stream: Stream) -> ())? = nil\n",
-            Piece::NewStream => include_str!("templates/new_stream.luau"),
-            Piece::SetOnFull => include_str!("templates/set_on_full.luau"),
-            Piece::IsEmpty => include_str!("templates/is_empty.luau"),
-            Piece::Finish => include_str!("templates/finish.luau"),
-            Piece::Fits => include_str!("templates/fits.luau"),
-            Piece::Full => include_str!("templates/full.luau"),
-            Piece::BroadcastScratch => "local BROADCAST = buffer.create(0)\n",
-            Piece::Broadcast => include_str!("templates/broadcast.luau"),
-            Piece::Overflow => include_str!("templates/overflow.luau"),
-            Piece::AppendTo => include_str!("templates/append_to.luau"),
-            Piece::EmptyList => "local EMPTY_LIST: { any } = table.freeze({} :: { any })\n",
-            Piece::EmptyHandle => "local EMPTY_HANDLE = InstanceHandle.new(nil)\n",
+            Piece::Forget => Text::luau("local function Forget(Player: any)\n\tDELTA_KEPT[Player] = nil\nend\n"),
+            Piece::OnFull => Text::luau("local OnFull: ((Stream: Stream) -> ())? = nil\n"),
+            Piece::NewStream => Text::luau(include_str!("templates/new_stream.luau")),
+            Piece::SetOnFull => Text::luau(include_str!("templates/set_on_full.luau")),
+            Piece::IsEmpty => Text::luau(include_str!("templates/is_empty.luau")),
+            Piece::Finish => Text::luau(include_str!("templates/finish.luau")),
+            Piece::Fits => Text::luau(include_str!("templates/fits.luau")),
+            Piece::Full => Text::luau(include_str!("templates/full.luau")),
+            Piece::BroadcastScratch => Text::luau("local BROADCAST = buffer.create(0)\n"),
+            Piece::Broadcast => Text::luau(include_str!("templates/broadcast.luau")),
+            Piece::Overflow => Text::luau(include_str!("templates/overflow.luau")),
+            Piece::AppendTo if settings.delta => Text::Luau(Cow::Owned(append_to_resetting_delta())),
+            Piece::AppendTo => Text::luau(include_str!("templates/append_to.luau")),
+            Piece::EmptyList => Text::luau("local EMPTY_LIST: { any } = table.freeze({} :: { any })\n"),
+            Piece::EmptyHandle => Text::luau("local EMPTY_HANDLE = InstanceHandle.new(nil)\n"),
             Piece::Handles => {
-                "local HANDLES: { [any]: InstanceHandle } = setmetatable({}, { __mode = \"k\" }) :: any\n"
+                Text::luau("local HANDLES: { [any]: InstanceHandle } = setmetatable({}, { __mode = \"k\" }) :: any\n")
             }
-            Piece::NewHandle => include_str!("templates/new_handle.luau"),
-            Piece::StreamInstances => include_str!("templates/stream_instances.luau"),
-            Piece::AppendBits => include_str!("templates/append_bits.luau"),
-            Piece::WriteCoded => include_str!("templates/write_coded.luau"),
-            Piece::Peek => include_str!("templates/peek.luau"),
-            Piece::ReadCoded => include_str!("templates/read_coded.luau"),
-            Piece::StringScratch => "local STRING_SCRATCH: { string } = {}\n",
-            Piece::HalfSqrt2 => "local HALF_SQRT2 = 0.7071067811865476\n",
-            Piece::Sqrt2 => "local SQRT2 = 1.4142135623730951\n",
-            Piece::PackCFrame => include_str!("templates/pack_cframe.luau"),
-            Piece::UnpackRotation => include_str!("templates/unpack_rotation.luau"),
-            Piece::PackUnit => include_str!("templates/pack_unit.luau"),
-            Piece::UnpackUnit => include_str!("templates/unpack_unit.luau"),
-            Piece::PackAscii => include_str!("templates/pack_ascii.luau"),
-            Piece::AsciiScratch => "local ASCII_SCRATCH = buffer.create(64)\n",
-            Piece::UnpackAscii => include_str!("templates/unpack_ascii.luau"),
-            Piece::FloatBits => "local FLOAT_BITS = buffer.create(8)\n",
-            Piece::F32Bits => include_str!("templates/f32_bits.luau"),
-            Piece::BitsF32 => include_str!("templates/bits_f32.luau"),
-            Piece::F64Bits => include_str!("templates/f64_bits.luau"),
-            Piece::BitsF64 => include_str!("templates/bits_f64.luau"),
-            Piece::MapTemplates => include_str!("templates/map_templates.luau"),
-        }))
+            Piece::NewHandle => Text::luau(include_str!("templates/new_handle.luau")),
+            Piece::StreamInstances => Text::luau(include_str!("templates/stream_instances.luau")),
+            Piece::AppendBits => Text::luau(include_str!("templates/append_bits.luau")),
+            Piece::WriteCoded => Text::luau(include_str!("templates/write_coded.luau")),
+            Piece::Peek => Text::luau(include_str!("templates/peek.luau")),
+            Piece::ReadCoded => Text::luau(include_str!("templates/read_coded.luau")),
+            Piece::StringScratch => Text::luau("local STRING_SCRATCH: { string } = {}\n"),
+            Piece::HalfSqrt2 => Text::luau("local HALF_SQRT2 = 0.7071067811865476\n"),
+            Piece::Sqrt2 => Text::luau("local SQRT2 = 1.4142135623730951\n"),
+            Piece::PackCFrame => Text::luau(include_str!("templates/pack_cframe.luau")),
+            Piece::UnpackRotation => Text::luau(include_str!("templates/unpack_rotation.luau")),
+            Piece::PackUnit => Text::luau(include_str!("templates/pack_unit.luau")),
+            Piece::UnpackUnit => Text::luau(include_str!("templates/unpack_unit.luau")),
+            Piece::PackAscii => Text::luau(include_str!("templates/pack_ascii.luau")),
+            Piece::AsciiScratch => Text::luau("local ASCII_SCRATCH = buffer.create(64)\n"),
+            Piece::UnpackAscii => Text::luau(include_str!("templates/unpack_ascii.luau")),
+            Piece::FloatBits => Text::luau("local FLOAT_BITS = buffer.create(8)\n"),
+            Piece::F32Bits => Text::luau(include_str!("templates/f32_bits.luau")),
+            Piece::BitsF32 => Text::luau(include_str!("templates/bits_f32.luau")),
+            Piece::F64Bits => Text::luau(include_str!("templates/f64_bits.luau")),
+            Piece::BitsF64 => Text::luau(include_str!("templates/bits_f64.luau")),
+            Piece::MapTemplates => Text::luau(include_str!("templates/map_templates.luau")),
+        }
     }
 }
 
@@ -339,13 +416,13 @@ impl Pieces {
     }
 
     /// These pieces and every piece they need.
-    fn with_needs(self) -> Pieces {
+    fn with_needs(self, settings: &PieceSettings) -> Pieces {
         // A piece's needs come before it, so going backwards meets a needed piece only after
         // everything that needs it.
         let mut pieces = self;
         for piece in Piece::ALL.into_iter().rev() {
             if pieces.contains(piece) {
-                for needed in piece.needs() {
+                for needed in piece.needs(settings) {
                     pieces = pieces.with(*needed);
                 }
             }
@@ -354,34 +431,14 @@ impl Pieces {
     }
 }
 
-/// The numbers of the pieces that are constants, which depend on the schema and mode.
-pub struct Numbers {
-    /// `GAP`: the bits a writer may reach past its cursor, kept clear of a stream's strings.
-    pub gap: u32,
-    /// `READ_PAD`: the zero bytes after a frame being read, so a reader's last word stays in it.
-    pub read_pad: u32,
-    /// `SENDER`: how many levels up from a runtime function's `error` the sender is.
-    pub sender: u32,
-    /// Whether the schema has delta events, whose writers keep what each stream last sent.
-    pub delta: bool,
-}
-
-/// `AppendTo` that forgets what `Stream` last sent of each delta event when `From` holds
-/// delta messages: those were written against `From`'s last values, so the next ones written
-/// to `Stream` are sent whole.
-fn forgetting_sent(append_to: &str) -> String {
-    let (first, rest) = append_to.split_once('\n').expect("AppendTo is a function");
-    format!("{first}\n\tif DELTA_SENT[From] then\n\t\tDELTA_SENT[Stream] = nil\n\tend\n{rest}")
-}
-
 /// The statements that declare `used` and the pieces it needs, in order: a blank line around
 /// each piece longer than a line.
-pub fn declare<'a>(ast: &Ast<'a>, used: Pieces, numbers: &Numbers) -> Vec<Stmt<'a>> {
-    let used = used.with_needs();
+pub fn declare<'a>(ast: &Ast<'a>, used: Pieces, settings: &PieceSettings) -> Vec<Stmt<'a>> {
+    let used = used.with_needs(settings);
     let mut out = Vec::new();
     let mut was_long = false;
     for piece in Piece::ALL.into_iter().filter(|piece| used.contains(*piece)) {
-        let (statement, long) = match piece.text(numbers) {
+        let (statement, long) = match piece.text(settings) {
             Text::Luau(text) if piece.compile() == Compile::Native => {
                 (Stmt::Verbatim(format!("@native\n{text}").into()), true)
             }
@@ -389,7 +446,9 @@ pub fn declare<'a>(ast: &Ast<'a>, used: Pieces, numbers: &Numbers) -> Vec<Stmt<'
                 let long = text.lines().nth(1).is_some();
                 (Stmt::Verbatim(text), long)
             }
-            Text::Number(number) => (Stmt::Local(Name::Fixed(piece.name()), None, Some(ast.number(number))), false),
+            Text::Number(number) => {
+                (Stmt::Local { name: Name::Fixed(piece.name()), ty: None, value: Some(ast.number(number)) }, false)
+            }
         };
         if !out.is_empty() && (long || was_long) {
             out.push(Stmt::Blank);
@@ -404,7 +463,8 @@ pub fn declare<'a>(ast: &Ast<'a>, used: Pieces, numbers: &Numbers) -> Vec<Stmt<'
 mod tests {
     use super::*;
 
-    const NUMBERS: Numbers = Numbers { gap: 0, read_pad: 0, sender: 0, delta: false };
+    const PLAIN: PieceSettings = PieceSettings { gap: 0, read_pad: 0, sender: 0, delta: false };
+    const DELTA: PieceSettings = PieceSettings { delta: true, ..PLAIN };
 
     fn identifiers(text: &str) -> impl Iterator<Item = &str> {
         text.split(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
@@ -450,36 +510,40 @@ mod tests {
 
     #[test]
     fn a_piece_declares_its_name_and_needs_exactly_the_pieces_its_luau_uses() {
-        for piece in Piece::ALL {
-            let Text::Luau(text) = piece.text(&NUMBERS) else { continue };
-            let first = text.lines().next().expect("a piece has text");
-            let declared = first.strip_prefix("local function ").or_else(|| first.strip_prefix("local "));
-            let declared = declared.and_then(|rest| identifiers(rest).next());
-            assert_eq!(declared, Some(piece.name()), "{piece:?} starts by declaring its name");
-            assert!(text.ends_with('\n'), "{piece:?} ends its last line");
-            let mut used: Vec<Piece> = Piece::ALL
-                .into_iter()
-                .filter(|other| *other != piece && identifiers(&code(&text)).any(|word| word == other.name()))
-                .collect();
-            let mut needs = piece.needs().to_vec();
-            used.sort_by_key(|piece| *piece as usize);
-            needs.sort_by_key(|piece| *piece as usize);
-            assert_eq!(needs, used, "{piece:?} needs what its Luau uses");
+        for settings in [PLAIN, DELTA] {
+            for piece in Piece::ALL {
+                let Text::Luau(text) = piece.text(&settings) else { continue };
+                let first = text.lines().next().expect("a piece has text");
+                let declared = first.strip_prefix("local function ").or_else(|| first.strip_prefix("local "));
+                let declared = declared.and_then(|rest| identifiers(rest).next());
+                assert_eq!(declared, Some(piece.name()), "{piece:?} starts by declaring its name");
+                assert!(text.ends_with('\n'), "{piece:?} ends its last line");
+                let mut used: Vec<Piece> = Piece::ALL
+                    .into_iter()
+                    .filter(|other| *other != piece && identifiers(&code(&text)).any(|word| word == other.name()))
+                    .collect();
+                let mut needs = piece.needs(&settings).to_vec();
+                used.sort_by_key(|piece| *piece as usize);
+                needs.sort_by_key(|piece| *piece as usize);
+                assert_eq!(needs, used, "{piece:?} needs what its Luau uses, with delta {}", settings.delta);
+            }
         }
     }
 
     #[test]
     fn only_functions_are_compiled_natively() {
-        for piece in Piece::ALL.into_iter().filter(|piece| piece.compile() == Compile::Native) {
-            let Text::Luau(text) = piece.text(&NUMBERS) else { panic!("{piece:?} is a number, not a function") };
-            assert!(text.starts_with("local function "), "{piece:?} is a function, which `@native` can mark");
+        for settings in [PLAIN, DELTA] {
+            for piece in Piece::ALL.into_iter().filter(|piece| piece.compile() == Compile::Native) {
+                let Text::Luau(text) = piece.text(&settings) else { panic!("{piece:?} is a number, not a function") };
+                assert!(text.starts_with("local function "), "{piece:?} is a function, which `@native` can mark");
+            }
         }
     }
 
     #[test]
     fn a_native_piece_is_declared_with_the_attribute() {
         let ast = Ast::default();
-        let declared = declare(&ast, Pieces::default().with(Piece::IsEmpty).with(Piece::NewStream), &NUMBERS);
+        let declared = declare(&ast, Pieces::default().with(Piece::IsEmpty).with(Piece::NewStream), &PLAIN);
         let texts: Vec<&str> = declared
             .iter()
             .filter_map(|statement| match statement {
@@ -495,9 +559,11 @@ mod tests {
 
     #[test]
     fn a_piece_comes_after_what_it_needs() {
-        for piece in Piece::ALL {
-            for needed in piece.needs() {
-                assert!((*needed as usize) < piece as usize, "{needed:?} is declared before {piece:?}");
+        for settings in [PLAIN, DELTA] {
+            for piece in Piece::ALL {
+                for needed in piece.needs(&settings) {
+                    assert!((*needed as usize) < piece as usize, "{needed:?} is declared before {piece:?}");
+                }
             }
         }
     }
@@ -505,7 +571,7 @@ mod tests {
     #[test]
     fn a_module_declares_the_pieces_it_used_and_what_they_need() {
         let used = Pieces::default().with(Piece::AppendTo);
-        let all = used.with_needs();
+        let all = used.with_needs(&PLAIN);
         let expected = [
             Piece::Header,
             Piece::HeaderBits,

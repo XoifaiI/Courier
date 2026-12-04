@@ -439,9 +439,15 @@ local function CompareFields(Fields, Expected, Actual, Path: string): string?
 	return nil
 end
 
+-- A Vector3's axes are f32, so an axis read back may also be off by its own rounding, half a
+-- unit in its last place: a value half a step from two on the grid reads back a little past
+-- half a step from what was sent.
 local function CompareAxes(Type, Expected, Actual, Path: string): string?
 	for _, Axis in { "X", "Y", "Z" } do
-		if not CloseQuantized(Type, Expected[Axis], Actual[Axis]) then
+		local Rounding = math.abs(Actual[Axis]) * 2 ^ -24
+		local Allowed = Type.Step * 0.5 + Rounding + 1e-9 * math.max(1, math.abs(Expected[Axis]))
+		-- Written as `not <=` so a NaN is a mismatch.
+		if not (math.abs(Expected[Axis] - Actual[Axis]) <= Allowed) then
 			return Mismatch(`{Path}.{Axis}`, Expected[Axis], Actual[Axis])
 		end
 	end
@@ -804,7 +810,9 @@ local function Fail(Round: number, Problem: string)
 	error(`{NAME}, seed {SEED}, round {Round}: {Problem}`, 0)
 end
 
-local function CheckDelivered(Round: number, Sent)
+-- Sender is who a client's messages came from: SENDER unless given.
+local function CheckDelivered(Round: number, Sent, Sender: any?)
+	local From = Sender or SENDER
 	if #Delivered ~= #Sent then
 		Fail(Round, `sent {#Sent} messages, handlers received {#Delivered}`)
 	end
@@ -814,7 +822,7 @@ local function CheckDelivered(Round: number, Sent)
 			Fail(Round, `message {Index} was {Message.Event.Name}, read as {Received.Event.Name}`)
 		end
 		local Arguments, First = ReceivedFields(Received)
-		if Message.Event.FromClient and Arguments[1] ~= SENDER then
+		if Message.Event.FromClient and Arguments[1] ~= From then
 			Fail(Round, `{Message.Event.Name} did not pass the sender first`)
 		end
 		for FieldIndex, Field in Message.Event.Fields do
@@ -879,6 +887,68 @@ local function CheckDelta(Round: number, Side, Event): boolean
 	end
 	if Same and Lengths[2] >= Lengths[1] then
 		Fail(Round, `{Event.Name} sent {Lengths[2]} bytes unchanged, against {Lengths[1]} the first time`)
+	end
+	return true
+end
+
+-- Writes a delta event once to a scratch stream and appends it to two players' streams, as one
+-- message sent to several players is, then reuses the scratch stream after Finish for a third
+-- player. Each player's frames are read as their own sender, which stands for a receiver of its
+-- own, and every frame must read back whole: neither the reused scratch stream nor the second
+-- player's stream, which sent the event before the appended message, may leave out a field
+-- against values its receiver no longer holds. False unless a client sends Event as a delta event.
+local function CheckDeltaAppended(Round: number, Side, Event): boolean
+	if not (Event.Delta and Side.FromClient) then
+		return false
+	end
+	local function NewValues()
+		local Values = {}
+		for Index, Field in Event.Fields do
+			Values[Index] = Generate(Field.Type)
+		end
+		return Values
+	end
+	local function WriteValues(Stream, Values)
+		Codec.Write[Event.Name](Stream, table.unpack(Values, 1, #Event.Fields))
+	end
+	-- Finishes Stream and reads its frame as Sender's, which must deliver Values.
+	local function Deliver(Stream, Sender, Values, What: string)
+		local Frame, Instances = Codec.Finish(Stream)
+		table.clear(Delivered)
+		local Worked, Accepted = pcall(Side.Reader, Frame, Sender, Instances)
+		if not (Worked and Accepted) then
+			Fail(Round, `{Event.Name} refused {What}: {Accepted}`)
+		end
+		CheckDelivered(Round, { { Event = Event, Values = Values } }, Sender)
+	end
+
+	local Own, Shared = NewValues(), NewValues()
+	local Scratch = Codec.NewStream(STREAM_BYTES)
+	local First, Second, Third =
+		Codec.NewStream(STREAM_BYTES), Codec.NewStream(STREAM_BYTES), Codec.NewStream(STREAM_BYTES)
+	local FirstSender, SecondSender, ThirdSender = { Name = "First" }, { Name = "Second" }, { Name = "Third" }
+
+	WriteValues(Second, Own)
+	Deliver(Second, SecondSender, Own, "the second player's own message")
+
+	WriteValues(Scratch, Shared)
+	Codec.Append(First, Scratch)
+	Codec.Append(Second, Scratch)
+	Codec.Finish(Scratch)
+	Deliver(First, FirstSender, Shared, "the message appended to the first player")
+	Deliver(Second, SecondSender, Shared, "the message appended to the second player")
+
+	-- The second player's receiver now holds the appended values, not those its stream sent.
+	WriteValues(Second, Own)
+	Deliver(Second, SecondSender, Own, "the second player's message after the appended one")
+
+	WriteValues(Scratch, Shared)
+	Codec.Append(Third, Scratch)
+	Codec.Finish(Scratch)
+	Deliver(Third, ThirdSender, Shared, "a message appended from a reused scratch stream")
+
+	for _, Sender in { FirstSender, SecondSender, ThirdSender } do
+		Codec.Forget(Sender)
 	end
 	return true
 end
@@ -1484,31 +1554,88 @@ local function Disordered(Type)
 	return Items
 end
 
--- Writes a client's distinct list with a repeat, which only the server checks, and fails
--- unless it refuses the message.
-local function CheckRepeats(Round: number, Channel: Channel, Event): boolean
+-- A list for a distinct list's Type of at least two items, whose last is its first again.
+local function Repeated(Type)
+	local Items
+	repeat
+		Items = Generate(Type)
+	until #Items >= 3
+	local Element = Type.Element
+	local Ways = { "same" }
+	if (Element.Kind == "string" or Element.Kind == "ascii") and Element.Max ~= nil then
+		table.insert(Ways, "cut")
+	elseif Element.Kind == "int" then
+		table.insert(Ways, "range")
+	end
+	local Way = Pick(Ways)
+	if Way == "cut" then
+		-- Two strings alike up to the maximum the writer cuts them to.
+		local Longest = string.rep("x", Element.Max)
+		Items[#Items - 1], Items[#Items] = `{Longest}a`, `{Longest}b`
+	elseif Way == "range" then
+		-- Past the maximum, an int is clamped to it, or a sized int wraps round to the minimum.
+		Items[#Items - 2], Items[#Items - 1], Items[#Items] = Element.Max, Element.Max + 1, Element.Min
+	else
+		Items[#Items] = Items[1]
+	end
+	return Items
+end
+
+-- Writes a distinct list with a repeat as its reader would see it, and fails unless the writer
+-- refuses it, naming the list and blaming the sender.
+local function CheckRepeatsWritten(Round: number, Event): boolean
 	local Fields = OrderedLists(Event, function(Type)
 		return Type.Distinct and not Type.Sorted
 	end)
-	if not Channel.FromClient or #Fields == 0 then
+	if #Fields == 0 then
 		return false
 	end
 	local Target = Pick(Fields)
 	local Values = {}
 	for Index, Field in Event.Fields do
-		Values[Index] = Generate(Field.Type)
-		if Field == Target then
-			local Items = Values[Index]
-			while #Items < 2 do
-				Items = Generate(Field.Type)
-			end
-			Items[#Items] = Items[1]
-			Values[Index] = Items
-		end
+		Values[Index] = if Field == Target then Repeated(Field.Type) else Generate(Field.Type)
+	end
+	local Stream = Codec.NewStream(STREAM_BYTES)
+	local Worked, Problem = pcall(Send, Codec.Write[Event.Name], Stream, table.unpack(Values, 1, #Event.Fields))
+	if Worked then
+		Fail(Round, `{Event.Name} wrote a repeat in its distinct {Target.Name} instead of refusing it`)
+	end
+	if not BlamesSender(Problem) then
+		Fail(Round, `{Event.Name} refused a repeat in {Target.Name} without blaming the line that sent it: {Problem}`)
+	end
+	if not string.find(Problem, `Courier: {Event.Name}.{Target.Name} must hold no item twice`, 1, true) then
+		Fail(Round, `{Event.Name} refused a repeat in {Target.Name} naming another: {Problem}`)
+	end
+	return true
+end
+
+-- A writer refuses a repeat, so a client's frame holds one only if it is hostile. Writes a
+-- client's distinct list of strings, copies one item's bytes over another's in the frame, and
+-- fails unless the server refuses the message.
+local function CheckRepeats(Round: number, Channel: Channel, Event): boolean
+	local Fields = OrderedLists(Event, function(Type)
+		return Type.Distinct and not Type.Sorted and Type.Element.Kind == "string" and Type.Element.Max ~= nil
+	end)
+	if not Channel.FromClient or #Fields == 0 then
+		return false
+	end
+	local Target = Pick(Fields)
+	local Length = Target.Type.Element.Max
+	-- Bytes no other value of the frame is likely to hold, so each is found once.
+	local First, Second = string.rep("", Length), string.rep("", Length)
+	local Values = {}
+	for Index, Field in Event.Fields do
+		Values[Index] = if Field == Target then { First, Second } else Generate(Field.Type)
 	end
 	local Stream = Codec.NewStream(STREAM_BYTES)
 	Codec.Write[Event.Name](Stream, table.unpack(Values, 1, #Event.Fields))
 	local Frame, Instances = Codec.Finish(Stream)
+	local Text = buffer.tostring(Frame)
+	local At = string.find(Text, Second, 1, true)
+	if At == nil or string.find(Text, Second, At + 1, true) ~= nil or string.find(Text, First, 1, true) == nil then
+		return false
+	end
+	buffer.writestring(Frame, At - 1, First)
 	local Worked, Accepted = pcall(Read, Channel, Frame, Instances)
 	if not Worked then
 		Fail(Round, `{Event.Name} raised an error on a repeat in {Target.Name}: {Accepted}`)
@@ -1602,7 +1729,8 @@ for _, FromClient in { false, true } do
 end
 
 local Messages, DamagedFrames, CrossedFrames, SpoiledWrites, PoisonedWrites, NonFiniteReads, BadTexts = 0, 0, 0, 0, 0, 0, 0
-local NoDirections, Repeats, Unsorted, NotAscii, Ragged, Deltas = 0, 0, 0, 0, 0, 0
+local NoDirections, Repeats, Unsorted, NotAscii, Ragged, Deltas, AppendedDeltas = 0, 0, 0, 0, 0, 0, 0
+local RepeatsWritten = 0
 
 -- Random bytes, which a client may send to a remote even when no event goes over it.
 for _, Channel in ServerRemotes do
@@ -1660,6 +1788,9 @@ for Round = 1, ROUNDS do
 	if CheckRepeats(Round, Side, Pick(Side.Events)) then
 		Repeats += 1
 	end
+	if CheckRepeatsWritten(Round, Pick(Side.Events)) then
+		RepeatsWritten += 1
+	end
 	if CheckUnsorted(Round, Pick(Side.Events)) then
 		Unsorted += 1
 	end
@@ -1671,6 +1802,9 @@ for Round = 1, ROUNDS do
 	end
 	if CheckDelta(Round, Side, Pick(Side.Events)) then
 		Deltas += 1
+	end
+	if CheckDeltaAppended(Round, Side, Pick(Side.Events)) then
+		AppendedDeltas += 1
 	end
 
 	-- Only the server defends itself: a client trusts what the server sends.
@@ -1790,4 +1924,4 @@ if EmptyStreamsHandled > 0 then
 	Fail(0, `the full handler was given an empty stream {EmptyStreamsHandled} times`)
 end
 
-print(`ok {NAME}: {Messages} messages round tripped, {DamagedFrames} damaged frames read safely, {LimitsRefused} values over their largest refused, {CrossedFrames} frames sent to the other remote kept out, {SpoiledWrites} bad names refused, {PoisonedWrites} bad floats refused, {NonFiniteReads} non-finite floats refused, {BadTexts} strings not UTF-8 refused, {NoDirections} vectors with no direction refused, {Repeats} repeats refused, {Unsorted} unsorted lists refused, {NotAscii} bytes past ASCII refused, {Ragged} ragged columns refused, {Deltas} deltas read back, {FullWrites} full streams blamed their senders`)
+print(`ok {NAME}: {Messages} messages round tripped, {DamagedFrames} damaged frames read safely, {LimitsRefused} values over their largest refused, {CrossedFrames} frames sent to the other remote kept out, {SpoiledWrites} bad names refused, {PoisonedWrites} bad floats refused, {NonFiniteReads} non-finite floats refused, {BadTexts} strings not UTF-8 refused, {NoDirections} vectors with no direction refused, {Repeats} repeats refused, {RepeatsWritten} repeats refused by writers, {Unsorted} unsorted lists refused, {NotAscii} bytes past ASCII refused, {Ragged} ragged columns refused, {Deltas} deltas read back, {AppendedDeltas} appended deltas read back, {FullWrites} full streams blamed their senders`)

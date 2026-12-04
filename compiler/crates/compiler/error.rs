@@ -65,7 +65,7 @@ pub enum SchemaError {
     HoldsItself(String),
     #[error("integer width must be 1 to 32, got {0}")]
     IntWidth(u64),
-    #[error("int needs whole numbers with min below max, got {min}..{max}")]
+    #[error("int needs whole numbers from -2^53 to 2^53 with min below max, got {min}..{max}")]
     IntRange { min: f64, max: f64 },
     #[error("{kind} needs min below max and a positive step, got {min}..{max}, {step}")]
     QuantizedRange { kind: &'static str, min: f64, max: f64, step: f64 },
@@ -104,7 +104,7 @@ pub enum SchemaError {
     #[error("\"@distinct\" needs a list of bools, numbers, enums, strings or ascii")]
     DistinctElements,
     #[error("\"@soa\" needs a list of structs with no field optional or an Instance")]
-    SoaElements,
+    ColumnElements,
     #[error("\"@view\" may only be written on an event's own fields")]
     ViewPlace,
     #[error("\"@view\" cannot be written with \"@sorted\", \"@distinct\" or \"@soa\"")]
@@ -114,7 +114,7 @@ pub enum SchemaError {
     #[error("\"@delta\" may only be written on an event, not a function")]
     DeltaFunction,
     #[error(
-        "\"@delta\" needs a field it can leave out when unchanged: a number, enum, vector, CFrame, string, or an optional of one or of a bool"
+        "\"@delta\" needs a field it can leave out when unchanged: a number, enum, vector, rotation, unit, CFrame, string or ascii, or an optional of one or of a bool"
     )]
     DeltaFields,
     #[error("an event or function takes one of \"@hot\", \"@cold\" and \"@weight\"")]
@@ -131,4 +131,6 @@ pub enum LayoutError {
     EmptyElement,
     #[error("a view's items must have a fixed size: no strings, buffers, lists, maps, optionals, unions or Instances")]
     ViewElement,
+    #[error("takes more than 128 MiB at least: shorten its fixed lists")]
+    TooLarge,
 }

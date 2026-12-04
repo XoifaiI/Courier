@@ -9,56 +9,6 @@ use crate::luau::builtins::{BAND, BTEST, READU8, READU32, RSHIFT, TABLE_CREATE, 
 use crate::luau::{Block, ExprId, Name, Stmt, assign, increase, local, when};
 
 impl<'a> Writer<'_, '_, 'a> {
-    /// Bools at any bit: each byte's worth is added to a word.
-    pub(super) fn write_bools(&self, list: ExprId, total: ExprId) -> Block<'a> {
-        let (emitter, ast) = (self.emitter, self.emitter.ast);
-        let word = Accumulator::new(self);
-        let (step, byte_value, position) = (emitter.temp('P'), emitter.temp('V'), emitter.temp('I'));
-        let mut eights = self.bool_byte(list, step, byte_value);
-        let byte_room = ast.number((1u64 << BOOLS_PER_BYTE) as f64);
-        eights.extend(word.add(self, ast.name(byte_value), byte_room, ast.number(BOOLS_PER_BYTE)));
-        let bit = ast.if_else(ast.index(list, ast.name(position)), ast.number(1), ast.number(0));
-        let single = word.add(self, bit, ast.number(2), ast.number(1));
-        let groups = ast.floor_div(total, ast.number(BOOLS_PER_BYTE));
-        let done = ast.mul(groups, ast.number(BOOLS_PER_BYTE));
-        let mut block = word.open(self);
-        block.extend([
-            Stmt::For(step, ast.number(1), groups, eights),
-            Stmt::For(position, ast.add(done, ast.number(1)), total, single),
-            word.close(self),
-        ]);
-        vec![Stmt::Do(block), increase(self.cursor(), total)]
-    }
-
-    /// Bools in a padded list, which starts on a byte: each byte is written as it is.
-    pub(super) fn write_bool_bytes(&self, list: ExprId, total: ExprId) -> Block<'a> {
-        let (emitter, ast) = (self.emitter, self.emitter.ast);
-        let (byte, step, byte_value) = (emitter.temp('B'), emitter.temp('P'), emitter.temp('V'));
-        let (position, rest, bit) = (emitter.temp('I'), emitter.temp('Q'), emitter.temp('G'));
-        let groups = ast.floor_div(total, ast.number(BOOLS_PER_BYTE));
-        let done = ast.mul(groups, ast.number(BOOLS_PER_BYTE));
-        let mut each = self.bool_byte(list, step, byte_value);
-        let at = ast.add(ast.name(byte), ast.name(step));
-        each.push(Stmt::Call(ast.invoke(WRITEU8, [self.stream(), at, ast.name(byte_value)])));
-        let single = vec![
-            increase(ast.name(rest), ast.if_else(ast.index(list, ast.name(position)), ast.name(bit), ast.number(0))),
-            increase(ast.name(bit), ast.name(bit)),
-        ];
-        // `byte` is one before the first, since `step` counts from 1.
-        let last = ast.add(ast.name(byte), ast.add(groups, ast.number(1)));
-        vec![
-            Stmt::Do(vec![
-                local(byte, ast.minus(ast.floor_div(self.cursor(), ast.number(8)), 1.0)),
-                Stmt::For(step, ast.number(1), groups, each),
-                local(rest, ast.number(0)),
-                local(bit, ast.number(1)),
-                Stmt::For(position, ast.add(done, ast.number(1)), total, single),
-                Stmt::Call(ast.invoke(WRITEU8, [self.stream(), last, ast.name(rest)])),
-            ]),
-            increase(self.cursor(), total),
-        ]
-    }
-
     /// The byte of bools `8 * step - 7` to `8 * step`, in the local `byte_value`.
     fn bool_byte(&self, list: ExprId, step: Name<'a>, byte_value: Name<'a>) -> Block<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
@@ -75,6 +25,56 @@ impl<'a> Writer<'_, '_, 'a> {
             out.push(when(ast.name(*bool), vec![increase(ast.name(byte_value), ast.hex(1 << at))]));
         }
         out
+    }
+
+    /// Bools at any bit: each byte's worth is added to a word.
+    pub(super) fn write_bools(&self, list: ExprId, total: ExprId) -> Block<'a> {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let word = Accumulator::new(self);
+        let (step, byte_value, position) = (emitter.temp('P'), emitter.temp('V'), emitter.temp('I'));
+        let mut eights = self.bool_byte(list, step, byte_value);
+        let byte_room = ast.number((1u64 << BOOLS_PER_BYTE) as f64);
+        eights.extend(word.add(self, ast.name(byte_value), byte_room, ast.number(BOOLS_PER_BYTE)));
+        let bit = ast.if_else(ast.index(list, ast.name(position)), ast.number(1), ast.number(0));
+        let single = word.add(self, bit, ast.number(2), ast.number(1));
+        let whole_bytes = ast.floor_div(total, ast.number(BOOLS_PER_BYTE));
+        let done = ast.mul(whole_bytes, ast.number(BOOLS_PER_BYTE));
+        let mut block = word.open(self);
+        block.extend([
+            Stmt::For { variable: step, from: ast.number(1), to: whole_bytes, body: eights },
+            Stmt::For { variable: position, from: ast.add(done, ast.number(1)), to: total, body: single },
+            word.close(self),
+        ]);
+        vec![Stmt::Do(block), increase(self.cursor(), total)]
+    }
+
+    /// Bools in a padded list, which starts on a byte: each byte is written as it is.
+    pub(super) fn write_bool_bytes(&self, list: ExprId, total: ExprId) -> Block<'a> {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let (byte, step, byte_value) = (emitter.temp('B'), emitter.temp('P'), emitter.temp('V'));
+        let (position, rest, bit) = (emitter.temp('I'), emitter.temp('Q'), emitter.temp('G'));
+        let whole_bytes = ast.floor_div(total, ast.number(BOOLS_PER_BYTE));
+        let done = ast.mul(whole_bytes, ast.number(BOOLS_PER_BYTE));
+        let mut each = self.bool_byte(list, step, byte_value);
+        let at = ast.add(ast.name(byte), ast.name(step));
+        each.push(Stmt::Call(ast.invoke(WRITEU8, [self.stream(), at, ast.name(byte_value)])));
+        let single = vec![
+            increase(ast.name(rest), ast.if_else(ast.index(list, ast.name(position)), ast.name(bit), ast.number(0))),
+            increase(ast.name(bit), ast.name(bit)),
+        ];
+        // `byte` is one before the first, since `step` counts from 1.
+        let last = ast.add(ast.name(byte), ast.add(whole_bytes, ast.number(1)));
+        vec![
+            Stmt::Do(vec![
+                local(byte, ast.minus(ast.floor_div(self.cursor(), ast.number(8)), 1.0)),
+                Stmt::For { variable: step, from: ast.number(1), to: whole_bytes, body: each },
+                local(rest, ast.number(0)),
+                local(bit, ast.number(1)),
+                Stmt::For { variable: position, from: ast.add(done, ast.number(1)), to: total, body: single },
+                Stmt::Call(ast.invoke(WRITEU8, [self.stream(), last, ast.name(rest)])),
+            ]),
+            increase(self.cursor(), total),
+        ]
     }
 }
 
@@ -114,7 +114,7 @@ impl<'a> Reader<'_, '_, 'a> {
         if !context.start.is_aligned() {
             walk.push(local(shift, ast.invoke(BAND, [self.cursor(), ast.number(7)])));
         }
-        walk.push(Stmt::For(position, ast.number(1), ast.name(bytes), body));
+        walk.push(Stmt::For { variable: position, from: ast.number(1), to: ast.name(bytes), body });
         out.push(Stmt::Do(walk));
         let whole = ast.mul(ast.name(bytes), ast.number(BOOLS_PER_BYTE));
         out.push(increase(self.cursor(), whole));
@@ -124,6 +124,6 @@ impl<'a> Reader<'_, '_, 'a> {
         let value =
             self.node_read(ReadContext { start: Start::Bit, ..context }, element, HeadCheck::Done, None, &mut rest);
         rest.push(assign(ast.index(ast.name(list), ast.name(index)), value));
-        out.push(Stmt::For(index, ast.add(whole, ast.number(1)), total, rest));
+        out.push(Stmt::For { variable: index, from: ast.add(whole, ast.number(1)), to: total, body: rest });
     }
 }

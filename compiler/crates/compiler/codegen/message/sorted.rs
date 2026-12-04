@@ -7,33 +7,50 @@
 //! A reader refuses a gap that takes an item past the list's range, so a client cannot send a
 //! list out of order or with repeats where they are ruled out.
 
+use super::BITS_PAST_CURSOR;
 use super::read::Reader;
 use super::write::{Context, Writer};
 use crate::codegen::pieces::Piece;
 use crate::layout::Layout;
-use crate::layout::{Codec, LeafKind, NodeId, PathId, SORTED_K_BITS, bits_for, mask};
+use crate::layout::{Codec, LeafKind, MAX_SORTED_K, NodeId, PathId, SORTED_K_BITS, bits_for, mask};
 use crate::luau::builtins::{BAND, COUNTLZ, LSHIFT, MAX, MIN, RSHIFT, TABLE_CREATE};
 use crate::luau::{BinOp, Block, ExprId, Name, Stmt, TableStyle, assign, increase, local, when};
 
-/// The most bits `AppendBits` writes, and `Peek` reads, at once.
-const WINDOW_BITS: u32 = 25;
-
-/// The bits of a sorted list's first item and `k`, from its element's only leaf.
-struct Items {
+/// The range of a sorted list's items, from its element's only leaf, an int: `min` to
+/// `min + span`. The first item is sent less `min`, in `bits`.
+struct ItemRange {
     min: i64,
     span: u64,
     bits: u32,
 }
 
-impl Items {
-    fn of(layout: &Layout, element: NodeId) -> Items {
+impl ItemRange {
+    fn of(layout: &Layout, element: NodeId) -> ItemRange {
         let [leaf] = layout.leaves(element) else { panic!("a sorted list's element is one int") };
         let LeafKind::Value(Codec::Int { min, span, .. }) = leaf.kind else { panic!("a sorted list holds ints") };
-        Items { min, span, bits: bits_for(span) }
+        ItemRange { min, span, bits: bits_for(span) }
     }
 }
 
 impl<'a> Writer<'_, '_, 'a> {
+    /// Appends the first item, of `bits`, then the order, in as few writes as fit.
+    fn append_head(&self, first: ExprId, order: ExprId, bits: u32) -> Block<'a> {
+        let ast = self.emitter.ast;
+        let append = |value: ExprId, width: u32| {
+            assign(
+                self.cursor(),
+                self.emitter.call(Piece::AppendBits, [self.stream(), self.cursor(), value, ast.number(width)]),
+            )
+        };
+        if bits + SORTED_K_BITS <= BITS_PAST_CURSOR {
+            let joined = ast.add(first, ast.mul(order, ast.number(f64::from(1u32 << bits))));
+            return vec![append(joined, bits + SORTED_K_BITS)];
+        }
+        let high = ast.invoke(RSHIFT, [first, ast.number(16)]);
+        let joined = ast.add(high, ast.mul(order, ast.number(f64::from(1u32 << (bits - 16)))));
+        vec![append(ast.invoke(BAND, [first, ast.hex(0xFFFF)]), 16), append(joined, bits - 16 + SORTED_K_BITS)]
+    }
+
     /// Writes a sorted list of `total` items, raising an error on an item out of order or out
     /// of range.
     pub(super) fn write_sorted(
@@ -45,7 +62,7 @@ impl<'a> Writer<'_, '_, 'a> {
         context: Context,
     ) -> Block<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
-        let Items { min, span, bits } = Items::of(emitter.layout, element);
+        let ItemRange { min, span, bits } = ItemRange::of(emitter.layout, element);
         let list = emitter.temp('L');
         let (previous, order, position, value, gap) =
             (emitter.temp('P'), emitter.temp('K'), emitter.temp('I'), emitter.temp('V'), emitter.temp('G'));
@@ -93,26 +110,8 @@ impl<'a> Writer<'_, '_, 'a> {
             assign(self.cursor(), write),
             assign(ast.name(previous), ast.name(value)),
         ];
-        body.push(Stmt::For(position, ast.number(2), total, each));
+        body.push(Stmt::For { variable: position, from: ast.number(2), to: total, body: each });
         vec![when(ast.lt(ast.number(0), total), body)]
-    }
-
-    /// Appends the first item, of `bits`, then the order, in as few writes as fit.
-    fn append_head(&self, first: ExprId, order: ExprId, bits: u32) -> Block<'a> {
-        let ast = self.emitter.ast;
-        let append = |value: ExprId, width: u32| {
-            assign(
-                self.cursor(),
-                self.emitter.call(Piece::AppendBits, [self.stream(), self.cursor(), value, ast.number(width)]),
-            )
-        };
-        if bits + SORTED_K_BITS <= WINDOW_BITS {
-            let joined = ast.add(first, ast.mul(order, ast.number(f64::from(1u32 << bits))));
-            return vec![append(joined, bits + SORTED_K_BITS)];
-        }
-        let high = ast.invoke(RSHIFT, [first, ast.number(16)]);
-        let joined = ast.add(high, ast.mul(order, ast.number(f64::from(1u32 << (bits - 16)))));
-        vec![append(ast.invoke(BAND, [first, ast.hex(0xFFFF)]), 16), append(joined, bits - 16 + SORTED_K_BITS)]
     }
 }
 
@@ -128,11 +127,11 @@ impl<'a> Reader<'_, '_, 'a> {
         out: &mut Block<'a>,
     ) {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
-        let Items { min, span, bits } = Items::of(emitter.layout, element);
+        let ItemRange { min, span, bits } = ItemRange::of(emitter.layout, element);
         let (previous, order, position, gap) =
             (emitter.temp('P'), emitter.temp('K'), emitter.temp('I'), emitter.temp('G'));
         let peek = |at: ExprId| self.emitter.call(Piece::Peek, [self.source(), at]);
-        let first = if bits <= WINDOW_BITS {
+        let first = if bits <= BITS_PAST_CURSOR {
             ast.invoke(BAND, [peek(self.cursor()), ast.hex(mask(bits))])
         } else {
             let high = ast.invoke(BAND, [peek(ast.add(self.cursor(), ast.number(16))), ast.hex(mask(bits - 16))]);
@@ -153,7 +152,7 @@ impl<'a> Reader<'_, '_, 'a> {
             ast.gt(self.cursor(), self.bit_limit()),
         );
         let each = vec![
-            Stmt::Local(gap, None, None),
+            Stmt::Local { name: gap, ty: None, value: None },
             Stmt::Assign(
                 vec![ast.name(gap), self.cursor()],
                 vec![emitter.call(Piece::ReadCoded, [self.source(), self.cursor(), ast.name(order)])],
@@ -164,8 +163,11 @@ impl<'a> Reader<'_, '_, 'a> {
         ];
         // A bit at least for each gap after the first item and the order.
         let least = ast.add(total, ast.number(f64::from(bits + SORTED_K_BITS - 1)));
-        let order_bad =
-            ast.binary(BinOp::Or, ast.lt(ast.name(order), ast.number(1)), ast.gt(ast.name(order), ast.number(30)));
+        let order_bad = ast.binary(
+            BinOp::Or,
+            ast.lt(ast.name(order), ast.number(1)),
+            ast.gt(ast.name(order), ast.number(MAX_SORTED_K)),
+        );
         let head_bad = ast.binary(BinOp::Or, ast.gt(ast.name(previous), ast.number(span as f64)), order_bad);
         // Checked before the table is made, so a short frame cannot make the server allocate.
         let too_many = ast.binary(BinOp::And, ast.lt(ast.number(0), total), ast.gt(least, self.room()));
@@ -173,11 +175,11 @@ impl<'a> Reader<'_, '_, 'a> {
         let body = vec![
             local(previous, first),
             increase(self.cursor(), ast.number(bits)),
-            local(order, ast.invoke(BAND, [peek(self.cursor()), ast.number(31)])),
+            local(order, ast.invoke(BAND, [peek(self.cursor()), ast.number(mask(SORTED_K_BITS) as f64)])),
             increase(self.cursor(), ast.number(SORTED_K_BITS)),
             when(head_bad, vec![self.refuse()]),
             assign(ast.index(ast.name(list), ast.number(1)), stored(ast.name(previous))),
-            Stmt::For(position, ast.number(2), total, each),
+            Stmt::For { variable: position, from: ast.number(2), to: total, body: each },
         ];
         out.push(local(list, ast.cast(ast.invoke(TABLE_CREATE, [total]), "any")));
         out.push(when(ast.lt(ast.number(0), total), body));
@@ -193,8 +195,12 @@ impl<'a> Reader<'_, '_, 'a> {
             assign(ast.index(ast.name(seen), ast.name(value)), ast.boolean(true)),
         ];
         Stmt::Do(vec![
-            Stmt::Local(seen, Some("{ [any]: boolean }".into()), Some(ast.table(Vec::new(), TableStyle::OneLine))),
-            Stmt::For(position, ast.number(1), total, each),
+            Stmt::Local {
+                name: seen,
+                ty: Some("{ [any]: boolean }".into()),
+                value: Some(ast.table(Vec::new(), TableStyle::OneLine)),
+            },
+            Stmt::For { variable: position, from: ast.number(1), to: total, body: each },
         ])
     }
 }

@@ -5,7 +5,7 @@ use super::read::{ReadContext, Reader};
 use super::write::{Context, Writer};
 use crate::codegen::pieces::Piece;
 use crate::layout::{BytesKind, Count, PathId, ascii_bytes};
-use crate::luau::builtins::{COPY, CREATE, READSTRING, RSHIFT, UTF8_LEN, WRITESTRING};
+use crate::luau::builtins::{BUFFER_COPY, BUFFER_CREATE, READSTRING, RSHIFT, UTF8_LEN, WRITESTRING};
 use crate::luau::{Ast, Block, ExprId, Name, Stmt, assign, decrease, local, when};
 use crate::schema::Side;
 
@@ -15,6 +15,36 @@ fn ascii_length(ast: &Ast, characters: ExprId) -> ExprId {
 }
 
 impl<'a> Writer<'_, '_, 'a> {
+    /// Moves `Limit` down to `Top`, less `GAP`: a word written at the front may reach a
+    /// few bytes past the cursor, and must not touch the strings.
+    pub(super) fn limit_at_top(&self) -> Block<'a> {
+        let ast = self.emitter.ast;
+        vec![assign(
+            ast.fixed("Limit"),
+            ast.sub(ast.mul(ast.fixed("Top"), ast.number(8)), self.emitter.piece(Piece::Gap)),
+        )]
+    }
+
+    /// Makes room for `length` bytes at the back.
+    pub(super) fn lower_top(&self, length: ExprId) -> Block<'a> {
+        let mut out = vec![decrease(self.emitter.ast.fixed("Top"), length)];
+        out.extend(self.limit_at_top());
+        out
+    }
+
+    /// Copies the string or buffer at `path` to `Top`.
+    pub(super) fn copy_bytes(&self, path: PathId, kind: BytesKind, length: ExprId) -> Stmt<'a> {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let copy = match kind {
+            BytesKind::String => ast.invoke(WRITESTRING, [self.stream(), ast.fixed("Top"), emitter.read(path), length]),
+            BytesKind::Buffer => {
+                ast.invoke(BUFFER_COPY, [self.stream(), ast.fixed("Top"), emitter.read(path), ast.number(0), length])
+            }
+            BytesKind::Ascii => panic!("ASCII is packed by `write_bytes`"),
+        };
+        Stmt::Call(copy)
+    }
+
     /// `count_local` holds the length when it is sent.
     pub(super) fn write_bytes(
         &self,
@@ -30,7 +60,7 @@ impl<'a> Writer<'_, '_, 'a> {
         let length = match (kind, count) {
             (BytesKind::Ascii, Count::Fixed(fixed)) => ast.number(ascii_bytes(fixed)),
             (BytesKind::Ascii, _) => ascii_length(ast, total),
-            (BytesKind::Text | BytesKind::Buffer, _) => total,
+            (BytesKind::String | BytesKind::Buffer, _) => total,
         };
         match count {
             Count::Fixed(0) => {}
@@ -54,56 +84,26 @@ impl<'a> Writer<'_, '_, 'a> {
         }
         out
     }
-
-    /// Makes room for `length` bytes at the back.
-    pub(super) fn lower_top(&self, length: ExprId) -> Block<'a> {
-        let mut out = vec![decrease(self.emitter.ast.fixed("Top"), length)];
-        out.extend(self.limit_at_top());
-        out
-    }
-
-    /// Moves `Limit` down to `Top`, less `GAP`: a word written at the front may reach a
-    /// few bytes past the cursor, and must not touch the strings.
-    pub(super) fn limit_at_top(&self) -> Block<'a> {
-        let ast = self.emitter.ast;
-        vec![assign(
-            ast.fixed("Limit"),
-            ast.sub(ast.mul(ast.fixed("Top"), ast.number(8)), self.emitter.piece(Piece::Gap)),
-        )]
-    }
-
-    /// Copies the string or buffer at `path` to `Top`.
-    pub(super) fn copy_bytes(&self, path: PathId, kind: BytesKind, length: ExprId) -> Stmt<'a> {
-        let (emitter, ast) = (self.emitter, self.emitter.ast);
-        let copy = match kind {
-            BytesKind::Text => ast.invoke(WRITESTRING, [self.stream(), ast.fixed("Top"), emitter.read(path), length]),
-            BytesKind::Buffer => {
-                ast.invoke(COPY, [self.stream(), ast.fixed("Top"), emitter.read(path), ast.number(0), length])
-            }
-            BytesKind::Ascii => panic!("ASCII is packed by `write_bytes`"),
-        };
-        Stmt::Call(copy)
-    }
 }
 
 impl<'a> Reader<'_, '_, 'a> {
-    /// Reads `total` bytes from the back into the local `value`.
+    /// Reads a string or buffer of `length` from the back into the local `value`: `length`
+    /// characters of ASCII, or else `length` bytes.
     pub(super) fn read_bytes(
         &self,
         context: ReadContext<'a>,
         kind: BytesKind,
-        total: ExprId,
+        length: ExprId,
         value: Name<'a>,
         out: &mut Block<'a>,
     ) {
         let ast = self.emitter.ast;
-        let characters = total;
-        let total = if kind == BytesKind::Ascii {
-            let bytes = self.emitter.temp('B');
-            out.push(local(bytes, ascii_length(ast, characters)));
-            ast.name(bytes)
+        let bytes = if kind == BytesKind::Ascii {
+            let byte_count = self.emitter.temp('B');
+            out.push(local(byte_count, ascii_length(ast, length)));
+            ast.name(byte_count)
         } else {
-            total
+            length
         };
         // Already checked for every item at once when the list was validated.
         if !context.checked {
@@ -112,12 +112,12 @@ impl<'a> Reader<'_, '_, 'a> {
                 None => ast.invoke(RSHIFT, [ast.add(self.cursor(), ast.number(7)), ast.number(3)]),
             };
             let room = ast.sub(ast.fixed("ByteCursor"), front);
-            out.push(when(ast.gt(total, room), vec![self.refuse()]));
+            out.push(when(ast.gt(bytes, room), vec![self.refuse()]));
         }
-        out.push(decrease(ast.fixed("ByteCursor"), total));
+        out.push(decrease(ast.fixed("ByteCursor"), bytes));
         match kind {
-            BytesKind::Text => {
-                out.push(local(value, ast.invoke(READSTRING, [self.source(), ast.fixed("ByteCursor"), total])));
+            BytesKind::String => {
+                out.push(local(value, ast.invoke(READSTRING, [self.source(), ast.fixed("ByteCursor"), bytes])));
                 // A server refuses a client's string that is not UTF-8, which Roblox's text
                 // services and data stores do not take. `utf8.len` reads each byte: Bench's 500
                 // strings took 15 µs more to read, 22 µs before. Testing for bytes past ASCII
@@ -129,14 +129,15 @@ impl<'a> Reader<'_, '_, 'a> {
                 }
             }
             BytesKind::Ascii => {
-                let unpacked =
-                    self.emitter.call(Piece::UnpackAscii, [self.source(), ast.fixed("ByteCursor"), characters]);
+                let unpacked = self.emitter.call(Piece::UnpackAscii, [self.source(), ast.fixed("ByteCursor"), length]);
                 out.push(local(value, unpacked));
             }
             BytesKind::Buffer => {
-                out.push(local(value, ast.invoke(CREATE, [total])));
-                let copy =
-                    ast.invoke(COPY, [ast.name(value), ast.number(0), self.source(), ast.fixed("ByteCursor"), total]);
+                out.push(local(value, ast.invoke(BUFFER_CREATE, [bytes])));
+                let copy = ast.invoke(
+                    BUFFER_COPY,
+                    [ast.name(value), ast.number(0), self.source(), ast.fixed("ByteCursor"), bytes],
+                );
                 out.push(Stmt::Call(copy));
             }
         }

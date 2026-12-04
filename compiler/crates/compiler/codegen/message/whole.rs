@@ -1,17 +1,19 @@
 //! Whole values in a padded list: an item whose leaves sit on byte boundaries is written and
-//! read leaf by leaf with buffer calls (`writeu16`, `writef32`, `writevector`), not
-//! assembled into words.
+//! read leaf by leaf with buffer calls (`writeu16`, `writef32`, and `writevector` where
+//! `BUFFER_VECTORS` allows), not added to a word bit by bit. A list of one-leaf items of one or
+//! two bytes is moved by word instead: four bytes of items joined into one `writeu32`, and
+//! split from one `readu32`.
 
 use super::arrays::Items;
 use super::head::at_byte;
 use super::read::{ReadContext, Reader};
 use super::values::Stores;
 use super::write::{Context, WriteLocals, Writer};
-use crate::codegen::emitter::Base;
+use crate::codegen::emitter::Binding;
 use crate::layout::{Codec, Layout, Leaf, LeafKind, LeafSlot, NodeId, PathId, mask};
 use crate::luau::builtins::{
-    BAND, BOR, BUFFER_VECTORS, EXTRACT, LSHIFT, MAX, READF32, READF64, READU8, READU16, READU32, READVEC, RSHIFT,
-    VECTOR3_ZERO, WRITEF32, WRITEF64, WRITEU8, WRITEU16, WRITEU32, WRITEVEC,
+    BAND, BOR, EXTRACT, LSHIFT, MAX, READF32, READF64, READU8, READU16, READU32, READVEC, RSHIFT, VECTOR3_ZERO,
+    WRITEF32, WRITEF64, WRITEU8, WRITEU16, WRITEU32, WRITEVEC,
 };
 use crate::luau::{Block, ExprId, Name, Stmt, assign, increase, local, when};
 
@@ -71,6 +73,11 @@ impl Direct {
     }
 }
 
+/// Whether vectors in padded lists are read and written whole, with `READVEC` and `WRITEVEC`.
+/// Roblox has them behind fast flags not yet on everywhere; until they are, each axis is read
+/// and written as its own f32. Turn the flags on in Studio to run this with it set.
+const BUFFER_VECTORS: bool = false;
+
 /// The vectors of a padded item written and read whole, if `BUFFER_VECTORS` allows: those of
 /// three f32s in a row.
 fn whole_vectors(layout: &Layout, node: NodeId) -> Vec<[LeafSlot; 3]> {
@@ -99,33 +106,6 @@ impl<'a> Writer<'_, '_, 'a> {
         let floats = leaves.iter().any(is_float);
         let raw = leaves.iter().all(|leaf| is_raw_int(leaf) || is_float(leaf));
         (leaves.len() == 1 || floats || raw).then_some(writes)
-    }
-
-    pub(super) fn write_whole(
-        &self,
-        element: NodeId,
-        writes: &[Direct],
-        items: &Items<'a>,
-        context: Context,
-    ) -> Block<'a> {
-        let (emitter, ast) = (self.emitter, self.emitter.ast);
-        let byte = emitter.temp('B');
-        let vectors: Vec<([LeafSlot; 3], Name<'a>)> =
-            whole_vectors(emitter.layout, element).into_iter().map(|axes| (axes, emitter.temp('A'))).collect();
-        let mut body = vec![items.fetch(self)];
-        body.extend(self.write_whole_item(element, writes, byte, &vectors, context));
-        let mut block = vec![local(byte, ast.floor_div(self.cursor(), ast.number(8)))];
-        for (_, sum) in &vectors {
-            block.push(Stmt::Local(*sum, Some("Vector3".into()), Some(ast.fixed(VECTOR3_ZERO))));
-        }
-        block.push(Stmt::For(items.position, ast.number(1), items.total, body));
-        for (axes, sum) in &vectors {
-            let place = self.place(context, self.vector_path(element, axes));
-            let message = format!("Courier: {place} must have finite components, not NaN or infinity");
-            block.push(when(ast.ne(ast.name(*sum), ast.fixed(VECTOR3_ZERO)), vec![self.fail(message)]));
-        }
-        let bits = emitter.layout.node(element).bits;
-        vec![Stmt::Do(block), increase(self.cursor(), ast.mul(items.total, ast.number(bits)))]
     }
 
     fn vector_path(&self, element: NodeId, axes: &[LeafSlot; 3]) -> PathId {
@@ -161,11 +141,11 @@ impl<'a> Writer<'_, '_, 'a> {
             ));
             for (axes, sum) in vectors {
                 let vector = locals.leaves[axes[0].0 as usize];
-                out.push(Stmt::Local(
-                    vector,
-                    Some("Vector3".into()),
-                    Some(emitter.read(self.vector_path(element, axes))),
-                ));
+                out.push(Stmt::Local {
+                    name: vector,
+                    ty: Some("Vector3".into()),
+                    value: Some(emitter.read(self.vector_path(element, axes))),
+                });
                 out.push(increase(ast.name(*sum), ast.mul(ast.name(vector), ast.number(0))));
             }
             let leaves = emitter.layout.leaves(element);
@@ -185,11 +165,38 @@ impl<'a> Writer<'_, '_, 'a> {
         })
     }
 
+    pub(super) fn write_whole(
+        &self,
+        element: NodeId,
+        writes: &[Direct],
+        items: &Items<'a>,
+        context: Context,
+    ) -> Block<'a> {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let byte = emitter.temp('B');
+        let vectors: Vec<([LeafSlot; 3], Name<'a>)> =
+            whole_vectors(emitter.layout, element).into_iter().map(|axes| (axes, emitter.temp('A'))).collect();
+        let mut body = vec![items.fetch(self)];
+        body.extend(self.write_whole_item(element, writes, byte, &vectors, context));
+        let mut block = vec![local(byte, ast.floor_div(self.cursor(), ast.number(8)))];
+        for (_, sum) in &vectors {
+            block.push(Stmt::Local { name: *sum, ty: Some("Vector3".into()), value: Some(ast.fixed(VECTOR3_ZERO)) });
+        }
+        block.push(Stmt::For { variable: items.position, from: ast.number(1), to: items.total, body });
+        for (axes, sum) in &vectors {
+            let place = self.place(context, self.vector_path(element, axes));
+            let message = format!("Courier: {place} must have finite components, not NaN or infinity");
+            block.push(when(ast.ne(ast.name(*sum), ast.fixed(VECTOR3_ZERO)), vec![self.fail(message)]));
+        }
+        let bits = emitter.layout.node(element).bits;
+        vec![Stmt::Do(block), increase(self.cursor(), ast.mul(items.total, ast.number(bits)))]
+    }
+
     /// A list of one-leaf items of one or two bytes: four bytes' worth of items are joined
     /// into one `writeu32`, and the items left over are written one at a time. Joined with
     /// `bit32.bor` and shifts rather than sums of products: 2000 bytes wrote in 3380 ns
     /// against 3460 natively, and 19.2 µs against 21.9 interpreted.
-    pub(super) fn write_grouped(
+    pub(super) fn write_by_word(
         &self,
         element: NodeId,
         write: Direct,
@@ -202,16 +209,16 @@ impl<'a> Writer<'_, '_, 'a> {
         let factor = 32 / bits;
         let list = emitter.read(items.path);
         let (byte, step, end) = (emitter.temp('B'), emitter.temp('P'), emitter.temp('E'));
-        let mut group = vec![local(end, ast.mul(ast.name(step), ast.number(factor)))];
+        let mut each_word = vec![local(end, ast.mul(ast.name(step), ast.number(factor)))];
         let mut terms = Vec::new();
         for at in 0..factor {
             let item = emitter.temp('X');
-            emitter.bind(base, Base::Local(item));
+            emitter.bind(base, Binding::Local(item));
             let back = f64::from(factor - 1 - at);
             let index = if back == 0.0 { ast.name(end) } else { ast.minus(ast.name(end), back) };
-            group.push(local(item, ast.index(list, index)));
+            each_word.push(local(item, ast.index(list, index)));
             let mut stored = None;
-            group.extend(emitter.scope(base, || {
+            each_word.extend(emitter.scope(base, || {
                 let locals = WriteLocals::new(emitter, element);
                 let mut out = self.early_values(element, &locals, context);
                 out.extend(self.store_leaves(element, &locals, context, Stores::ALL));
@@ -222,18 +229,23 @@ impl<'a> Writer<'_, '_, 'a> {
             let shift = at * bits;
             terms.push(if shift == 0 { value } else { ast.invoke(LSHIFT, [value, ast.number(shift)]) });
         }
-        group.push(Stmt::Call(ast.invoke(WRITEU32, [self.stream(), ast.name(byte), ast.invoke(BOR, terms)])));
-        group.push(increase(ast.name(byte), ast.number(4)));
-        emitter.bind(base, Base::Local(items.item));
+        each_word.push(Stmt::Call(ast.invoke(WRITEU32, [self.stream(), ast.name(byte), ast.invoke(BOR, terms)])));
+        each_word.push(increase(ast.name(byte), ast.number(4)));
+        emitter.bind(base, Binding::Local(items.item));
         let mut single = vec![items.fetch(self)];
         single.extend(self.write_whole_item(element, &[write], byte, &[], context));
-        let groups = ast.floor_div(items.total, ast.number(factor));
-        let done = ast.mul(groups, ast.number(factor));
+        let words = ast.floor_div(items.total, ast.number(factor));
+        let done = ast.mul(words, ast.number(factor));
         vec![
             Stmt::Do(vec![
                 local(byte, ast.floor_div(self.cursor(), ast.number(8))),
-                Stmt::For(step, ast.number(1), groups, group),
-                Stmt::For(items.position, ast.add(done, ast.number(1)), items.total, single),
+                Stmt::For { variable: step, from: ast.number(1), to: words, body: each_word },
+                Stmt::For {
+                    variable: items.position,
+                    from: ast.add(done, ast.number(1)),
+                    to: items.total,
+                    body: single,
+                },
             ]),
             increase(self.cursor(), ast.mul(items.total, ast.number(bits))),
         ]
@@ -266,7 +278,7 @@ impl<'a> Reader<'_, '_, 'a> {
     /// and how many items it reads; the caller reads the rest one at a time. One read rather
     /// than one per item filled a list of 2000 bytes in 16.0 µs against 19.0 interpreted, and
     /// the same 2.8 µs natively.
-    pub(super) fn read_grouped(
+    pub(super) fn read_by_word(
         &self,
         context: ReadContext<'a>,
         element: NodeId,
@@ -275,19 +287,19 @@ impl<'a> Reader<'_, '_, 'a> {
         list: Name<'a>,
     ) -> (Stmt<'a>, ExprId) {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
-        let [leaf] = emitter.layout.leaves(element) else { panic!("a grouped item is one leaf") };
+        let [leaf] = emitter.layout.leaves(element) else { panic!("an item read by word is one leaf") };
         let bits = leaf.bits;
         let factor = 32 / bits;
         let (step, end, word) = (emitter.temp('P'), emitter.temp('E'), emitter.temp('W'));
         let start = ast.minus(ast.name(end), f64::from(factor - 1));
         let offset = if bits == 8 { start } else { ast.mul(start, ast.number(bits / 8)) };
-        let mut group = vec![
+        let mut each_word = vec![
             local(end, ast.mul(ast.name(step), ast.number(factor))),
-            Stmt::Local(
-                word,
-                Some("number".into()),
-                Some(ast.invoke(READU32, [self.source(), ast.add(ast.name(base), offset)])),
-            ),
+            Stmt::Local {
+                name: word,
+                ty: Some("number".into()),
+                value: Some(ast.invoke(READU32, [self.source(), ast.add(ast.name(base), offset)])),
+            },
         ];
         let mut raws = Vec::new();
         for at in 0..factor {
@@ -298,21 +310,21 @@ impl<'a> Reader<'_, '_, 'a> {
                 _ => ast.invoke(EXTRACT, [ast.name(word), ast.number(shift), ast.number(bits)]),
             };
             let raw = emitter.temp('R');
-            group.push(Stmt::Local(raw, Some("number".into()), Some(split)));
+            each_word.push(Stmt::Local { name: raw, ty: Some("number".into()), value: Some(split) });
             raws.push(ast.name(raw));
             let shape = emitter.layout.node(element).shape;
             let value = self.shape_value(shape, &[self.leaf_value(context, leaf, ast.name(raw))], &[], &[], None);
             let ahead = f64::from(factor - 1 - at);
             let index = if ahead == 0.0 { ast.name(end) } else { ast.minus(ast.name(end), ahead) };
-            group.push(assign(ast.index(ast.name(list), index), value));
+            each_word.push(assign(ast.index(ast.name(list), index), value));
         }
         if let Some(max) = leaf.check_max {
             let pairs: Vec<ExprId> = raws.chunks(2).map(|pair| ast.invoke(MAX, [pair[0], pair[1]])).collect();
             let highest = if let [one, two] = pairs[..] { ast.invoke(MAX, [one, two]) } else { pairs[0] };
-            group.push(when(ast.gt(highest, ast.number(max as f64)), vec![self.refuse()]));
+            each_word.push(when(ast.gt(highest, ast.number(max as f64)), vec![self.refuse()]));
         }
-        let groups = ast.floor_div(total, ast.number(factor));
-        let done = ast.mul(groups, ast.number(factor));
-        (Stmt::For(step, ast.number(1), groups, group), done)
+        let words = ast.floor_div(total, ast.number(factor));
+        let done = ast.mul(words, ast.number(factor));
+        (Stmt::For { variable: step, from: ast.number(1), to: words, body: each_word }, done)
     }
 }

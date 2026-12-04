@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, fs};
 
-use common::{Execution, SHIMS, luau, with_test_globals};
+use common::{Execution, SHIMS, luau, run, schemas_folder, with_test_globals};
 
 use courier_compiler::codegen::{Mode, Options, Runtime};
 use courier_compiler::compile_schema;
@@ -123,7 +123,7 @@ fn describe(schema: &Schema, ty: TypeId) -> String {
             describe(schema, *value),
             bounds(limits.min, limits.max)
         ),
-        Type::Text(limits) => format!("{{ Kind = \"string\", {} }}", bounds(limits.min, limits.max)),
+        Type::String(limits) => format!("{{ Kind = \"string\", {} }}", bounds(limits.min, limits.max)),
         Type::Ascii(limits) => format!("{{ Kind = \"ascii\", {} }}", bounds(limits.min, limits.max)),
         Type::Buffer(limits) => format!("{{ Kind = \"buffer\", {} }}", bounds(limits.min, limits.max)),
         Type::Instance { class } => match class {
@@ -149,19 +149,22 @@ fn limits(layout: &Layout, event: &EventLayout) -> String {
         })
         .collect();
     let root = layout.node(event.node).base;
-    let items: Vec<String> = layout
-        .tails(event.node)
-        .iter()
-        .filter_map(|tail| {
-            let Tail::Array { path, element, padded: true, .. } = tail else { return None };
-            let field = layout.path(*path).field.filter(|_| layout.path(*path).parent == Some(root))?;
-            let [leaf] = layout.leaves(*element) else { return None };
-            let (LeafKind::Value(Codec::Int { min, .. }), Some(max)) = (leaf.kind, leaf.check_max) else { return None };
-            let bytes = leaf.bits / 8;
-            (leaf.bits % 8 == 0)
-                .then(|| format!("{{ Field = \"{field}\", Min = {min}, Bytes = {bytes}, Max = {max} }}"))
-        })
-        .collect();
+    let mut items: Vec<String> = Vec::new();
+    for tail in layout.tails(event.node) {
+        let Tail::Array { path, element, padded: true, .. } = tail else { continue };
+        let array_path = layout.path(*path);
+        if array_path.parent != Some(root) {
+            continue;
+        }
+        let Some(field) = array_path.field else { continue };
+        let [leaf] = layout.leaves(*element) else { continue };
+        let (LeafKind::Value(Codec::Int { min, .. }), Some(max)) = (leaf.kind, leaf.check_max) else { continue };
+        if leaf.bits % 8 != 0 {
+            continue;
+        }
+        let bytes = leaf.bits / 8;
+        items.push(format!("{{ Field = \"{field}\", Min = {min}, Bytes = {bytes}, Max = {max} }}"));
+    }
     format!(
         "Code = {}, CodeBits = {}, Limits = {{ {} }}, Items = {{ {} }}",
         event.code,
@@ -221,8 +224,7 @@ fn write_round_trip(folder: &Path, name: &str, schema: &Schema, generated: &str,
 }
 
 fn load(name: &str) -> String {
-    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("schemas");
-    fs::read_to_string(folder.join(format!("{name}.courier"))).expect("the test schema exists")
+    fs::read_to_string(schemas_folder().join(format!("{name}.courier"))).expect("the test schema exists")
 }
 
 /// Round trips a schema both ways and checks that all its generated code compiles natively.
@@ -247,16 +249,7 @@ fn round_trip(name: &str, schema: &Schema, generated: &str, execution: Execution
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("round_trip_{name}_{execution:?}"));
     let rounds = setting("COURIER_ROUNDS", DEFAULT_ROUNDS);
     let script = write_round_trip(&folder, name, schema, generated, rounds);
-    let output = Command::new(luau()).args(execution.flags()).arg(&script).output().unwrap_or_else(|problem| {
-        panic!("could not run luau ({problem}); set LUAU to a Luau interpreter or put luau on PATH")
-    });
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success() && stdout.contains(&format!("ok {name}")),
-        "the {execution:?} round trip of {name} failed; rerun with the same COURIER_SEED to repeat it, script at {}\n{stdout}\n{stderr}",
-        script.display()
-    );
+    run(&script, execution, &format!("the round trip of {name} (rerun with the same COURIER_SEED to repeat it)"));
 }
 
 /// Compiles one generated file to native code for each target, and fails if any function was

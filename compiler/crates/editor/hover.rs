@@ -15,28 +15,6 @@ fn field_text(schema: &Schema, tokens: &[(Token, Span)], index: usize) -> Option
     Some(format!("`{name}`: {}", type_text(schema, field_type(schema, tokens, index)?)))
 }
 
-/// Hover for a lone file.
-pub fn hover(text: &str, position: Position) -> Option<Hover> {
-    hover_unit(&[("", text)], 0, position)
-}
-
-/// Hover for the name at `position`: the size of an event's or function's messages, a declared
-/// type's size and contents, or a field's size. A built-in type shows its field. Nothing when the
-/// unit does not lay out.
-pub fn hover_unit(files: &[(&str, &str)], current: usize, position: Position) -> Option<Hover> {
-    let text = files.get(current)?.1;
-    let tokens = tokenize(text).ok()?;
-    let index = token_at(&tokens, span_at(text, position))?;
-    let schema = parse_unit(files).ok()?;
-    let layout = layout::layout(&schema).ok()?;
-    let markdown = hover_markdown(&schema, &layout, &tokens, index)?;
-    let (token, start) = tokens[index];
-    Some(Hover {
-        contents: HoverContents::Markup(MarkupContent { kind: MarkupKind::Markdown, value: markdown }),
-        range: Some(lsp_range(text, start, token_width(&token))),
-    })
-}
-
 fn hover_markdown(schema: &Schema, layout: &Layout, tokens: &[(Token, Span)], index: usize) -> Option<String> {
     match name_use(tokens, index)? {
         NameUse::Declaration { kind: DeclarationKind::Event | DeclarationKind::Function, name } => {
@@ -56,6 +34,23 @@ fn hover_markdown(schema: &Schema, layout: &Layout, tokens: &[(Token, Span)], in
         },
         NameUse::Field { .. } => field_text(schema, tokens, index),
     }
+}
+
+/// Hover for the name at `position`: the size of an event's or function's messages, a declared
+/// type's size and contents, or a field's size. A built-in type shows its field. Nothing when the
+/// unit does not lay out.
+pub fn hover_unit(files: &[(&str, &str)], current: usize, position: Position) -> Option<Hover> {
+    let text = files.get(current)?.1;
+    let tokens = tokenize(text).ok()?;
+    let index = token_at(&tokens, span_at(text, position))?;
+    let schema = parse_unit(files).ok()?;
+    let layout = layout::layout(&schema).ok()?;
+    let markdown = hover_markdown(&schema, &layout, &tokens, index)?;
+    let (token, start) = tokens[index];
+    Some(Hover {
+        contents: HoverContents::Markup(MarkupContent { kind: MarkupKind::Markdown, value: markdown }),
+        range: Some(lsp_range(text, start, token_width(&token))),
+    })
 }
 
 #[cfg(test)]

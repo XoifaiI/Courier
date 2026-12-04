@@ -1,8 +1,10 @@
-//! Luau types for schema types and handlers.
+//! The Luau types the generated code declares and annotates with: of schema types, handlers
+//! and middleware calls. Types only; the tables the module declares are named in
+//! `declarations`.
 
 use super::module::Mode;
-use crate::luau::{Ast, Name, Parameter};
-use crate::schema::{Enum, Event, Field, Role, Schema, Side, Type, TypeId, Union};
+use crate::luau::{Name, Parameter};
+use crate::schema::{Event, Field, Role, Schema, Side, Type, TypeId};
 
 /// Whose view of a value a Luau type describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11,6 +13,11 @@ pub enum Perspective {
     Sender,
     /// What a receiver gets: nil for an instance that did not arrive.
     Receiver,
+}
+
+/// The Luau class of an instance: its schema's class, or any instance.
+pub fn instance_class(class: Option<&str>) -> &str {
+    class.unwrap_or("Instance")
 }
 
 /// The Luau type of a schema type, as `perspective` sees it.
@@ -58,23 +65,23 @@ pub fn luau_type(schema: &Schema, ty: TypeId, perspective: Perspective) -> Strin
         // A list or map skips instances that did not arrive, so its instances are never nil.
         Type::Array { element, .. } => {
             if let Type::Instance { class } = schema.ty(*element) {
-                format!("{{ {} }}", class.as_deref().unwrap_or("Instance"))
+                format!("{{ {} }}", instance_class(class.as_deref()))
             } else {
                 format!("{{ {} }}", luau_type(schema, *element, perspective))
             }
         }
         Type::Map { key, value, .. } => {
             let value = if let Type::Instance { class } = schema.ty(*value) {
-                class.as_deref().unwrap_or("Instance").to_string()
+                instance_class(class.as_deref()).to_string()
             } else {
                 luau_type(schema, *value, perspective)
             };
             format!("{{ [{}]: {value} }}", luau_type(schema, *key, perspective))
         }
-        Type::Text(_) => "string".to_string(),
+        Type::String(_) => "string".to_string(),
         Type::Buffer(_) => "buffer".to_string(),
         Type::Instance { class } => {
-            let class = class.as_deref().unwrap_or("Instance");
+            let class = instance_class(class.as_deref());
             match perspective {
                 Perspective::Sender => class.to_string(),
                 Perspective::Receiver => format!("{class}?"),
@@ -116,9 +123,9 @@ pub fn parameters<'a>(typed: &[Typed<'a>]) -> Vec<Parameter<'a>> {
     typed.iter().map(Typed::parameter).collect()
 }
 
-pub fn function_type(arguments: &[Typed], returns: &str) -> String {
-    let arguments: Vec<String> = arguments.iter().map(|typed| format!("{}: {}", typed.name, typed.ty)).collect();
-    format!("({}) -> {returns}", arguments.join(", "))
+pub fn function_type(typed: &[Typed], results: &str) -> String {
+    let labelled: Vec<String> = typed.iter().map(|each| format!("{}: {}", each.name, each.ty)).collect();
+    format!("({}) -> {results}", labelled.join(", "))
 }
 
 pub fn returns(schema: &Schema, fields: &[Field], perspective: Perspective) -> String {
@@ -134,30 +141,32 @@ pub fn sender_type(mode: Mode) -> &'static str {
     }
 }
 
-/// The type of an event's handler; None for a reply, which has none.
-pub fn handler_type(schema: &Schema, event: &Event, mode: Mode) -> Option<String> {
-    let mut arguments = Vec::new();
-    if event.from == Side::Client {
-        arguments.push(Typed::new("Sender", sender_type(mode)));
-    }
-    match (mode, event.role) {
-        (Mode::Codec, _) | (Mode::Api, Role::Message) => {
-            arguments.extend(fields_typed(schema, &event.fields, Perspective::Receiver));
-            Some(function_type(&arguments, "()"))
-        }
-        (Mode::Api, Role::Request(function)) => {
-            arguments.extend(fields_typed(schema, &event.fields[1..], Perspective::Receiver));
-            Some(function_type(&arguments, &returns(schema, &schema.function(function).results, Perspective::Sender)))
-        }
-        (Mode::Api, Role::Reply(_)) => None,
-    }
-}
-
 /// The fields a caller passes: a request's first field is its call id.
 pub fn arguments<'e, 's>(event: &'e Event<'s>) -> &'e [Field<'s>] {
     match event.role {
         Role::Request(_) => &event.fields[1..],
         Role::Message | Role::Reply(_) => &event.fields[..],
+    }
+}
+
+/// The type of an event's handler. `None` only for a reply in an API module: a codec has a
+/// handler for every event, replies included.
+pub fn handler_type(schema: &Schema, event: &Event, mode: Mode) -> Option<String> {
+    let mut handler_parameters = Vec::new();
+    if event.from == Side::Client {
+        handler_parameters.push(Typed::new("Sender", sender_type(mode)));
+    }
+    match (mode, event.role) {
+        (Mode::Codec, _) | (Mode::Api, Role::Message) => {
+            handler_parameters.extend(fields_typed(schema, &event.fields, Perspective::Receiver));
+            Some(function_type(&handler_parameters, "()"))
+        }
+        (Mode::Api, Role::Request(function)) => {
+            handler_parameters.extend(fields_typed(schema, arguments(event), Perspective::Receiver));
+            let results = returns(schema, &schema.function(function).results, Perspective::Sender);
+            Some(function_type(&handler_parameters, &results))
+        }
+        (Mode::Api, Role::Reply(_)) => None,
     }
 }
 
@@ -173,27 +182,6 @@ pub fn call_type(schema: &Schema, event: &Event) -> String {
         "{{ read Name: \"{}\", read Player: {player}, Args: {args}, read Shared: {{ [unknown]: unknown }}, read Reject: (self: unknown, Reason: string) -> () }}",
         event.name
     )
-}
-
-/// The array of an enum's names, in order: `Weapon_NAMES`. Printed apart from any other name
-/// spelled alike (`luau::OwnNames`).
-pub fn enum_names<'a>(ast: &Ast<'a>, declared: &Enum) -> Name<'a> {
-    ast.symbol("enum names", format!("{}_NAMES", declared.name))
-}
-
-/// The table from a large enum's names to their indexes from 0.
-pub fn enum_index_table<'a>(ast: &Ast<'a>, declared: &Enum) -> Name<'a> {
-    index_table(ast, &declared.name)
-}
-
-/// The table from a large union's variant names to their indexes from 0.
-pub fn union_index_table<'a>(ast: &Ast<'a>, declared: &Union) -> Name<'a> {
-    index_table(ast, &declared.name)
-}
-
-/// Enums and unions share one namespace, so their index tables can share one form.
-fn index_table<'a>(ast: &Ast<'a>, name: &str) -> Name<'a> {
-    ast.symbol("index table", format!("{name}_INDEX"))
 }
 
 #[cfg(test)]

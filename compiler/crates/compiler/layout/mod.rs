@@ -19,14 +19,14 @@
 //!      heavier events;
 //!   2. the head: the event's fixed-size values at the bit positions of its leaves;
 //!   3. its tails (`Tail`) in order, the values whose size is known only once sent: a list's or
-//!      map's count and items, a string's or buffer's length, an optional's or union variant's
+//!      map's count and items, a string's, ascii's or buffer's length, an optional's or union variant's
 //!      node, each item and node with a head and tails of its own. A padded list's items
 //!      start after zero bits up to the next byte.
 //!
 //!   Unused bits of the section's last byte are zero. A reader stops at id 0, which those zero
 //!   bits read as, or when fewer bits than an id's first read are left before the bytes not yet
 //!   read.
-//! - The byte section holds the bytes of strings and buffers, written from the end of the
+//! - The byte section holds the bytes of strings, ascii and buffers, written from the end of the
 //!   frame backwards: the first one written is last. A reader keeps a cursor at the frame's end
 //!   and moves it down by each value's length, so by the end of the last message it is where
 //!   the bit section ends.

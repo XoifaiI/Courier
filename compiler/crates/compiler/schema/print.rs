@@ -155,7 +155,7 @@ impl Schema<'_> {
                 self.write_type(out, *element)?;
                 write!(out, "[{}]", BoundsText(*bounds))?;
             }
-            Type::Text(bounds) => write_bytes_type(out, BuiltInType::String, *bounds)?,
+            Type::String(bounds) => write_bytes_type(out, BuiltInType::String, *bounds)?,
             Type::Ascii(bounds) => write_bytes_type(out, BuiltInType::Ascii, *bounds)?,
             Type::Buffer(bounds) => write_bytes_type(out, BuiltInType::Buffer, *bounds)?,
             Type::Instance { class: Some(class) } => write!(out, "{}({class})", BuiltInType::Instance)?,
@@ -179,7 +179,7 @@ fn write_weight(out: &mut String, weight: f64) -> fmt::Result {
     }
 }
 
-/// `string` or `buffer`, with its length bounds if it has a maximum.
+/// `string`, `ascii` or `buffer`, with its length bounds if it has a maximum.
 fn write_bytes_type(out: &mut String, built_in: BuiltInType, bounds: Bounds) -> fmt::Result {
     write!(out, "{built_in}")?;
     if bounds.max.is_some() {

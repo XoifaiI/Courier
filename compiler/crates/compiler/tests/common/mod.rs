@@ -1,5 +1,5 @@
-//! What the tests that run generated Luau share: finding luau.exe, and turning a generated
-//! module into one luau.exe can require.
+//! What the integration tests share: the folder of test schemas, finding luau.exe, and turning a
+//! generated module into one luau.exe can require.
 //!
 //! A module is required, so luau.exe compiles it as Roblox does: at `-O2`, and with `--codegen`
 //! its `@native` functions to machine code (a `loadstring` chunk is neither). What luau.exe
@@ -26,6 +26,11 @@ const RENAMED_CALLS: [(&str, &str); 3] = [
     ("buffer.writevectorf32x3(", "SHIM_WRITE_VECTOR("),
     ("table.create(", "SHIM_TABLE_CREATE("),
 ];
+
+/// The folder of test schemas, `tests/schemas`.
+pub fn schemas_folder() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("schemas")
+}
 
 /// The Luau interpreter: `LUAU`, or `luau` on `PATH`.
 pub fn luau() -> PathBuf {

@@ -11,12 +11,17 @@ pub fn float_steps(min: f64, max: f64, step: f64) -> u64 {
     ((max - min) / step - 1e-9).ceil() as u64
 }
 
+/// The fewest bits whose `2^bits - 2` steps reach `3√2 / radians`, the steps a value needs
+/// for an error of at most `degrees` when a step's error is at most `3√2 / steps` radians.
+fn step_bits(degrees: f64) -> u32 {
+    let needed = (3.0 * std::f64::consts::SQRT_2 / degrees.to_radians()).ceil() as u64;
+    bits_for(needed + 1)
+}
+
 /// How many steps each of a rotation's three sent quaternion components is split into, for
 /// an error of at most `degrees`: `2^bits - 2`, for 4 to 16 bits.
 pub fn rotation_steps(degrees: f64) -> u32 {
-    let radians = degrees.to_radians();
-    let needed = (3.0 * std::f64::consts::SQRT_2 / radians).ceil() as u64 + 1;
-    let bits = (64 - needed.leading_zeros()).clamp(4, 16);
+    let bits = step_bits(degrees).clamp(4, 16);
     (1 << bits) - 2
 }
 
@@ -26,9 +31,7 @@ pub fn rotation_steps(degrees: f64) -> u32 {
 /// range of 2, and turning the coordinates back into a direction stretches a move by at most
 /// 3 (on the cube's diagonals), so the error is at most `3√2 / steps` radians.
 pub fn unit_steps(degrees: f64) -> u32 {
-    let needed = (3.0 * std::f64::consts::SQRT_2 / degrees.to_radians()).ceil() as u64;
-    // The fewest bits whose `2^bits - 2` reaches `needed`.
-    (1 << bits_for(needed + 1)) - 2
+    (1 << step_bits(degrees)) - 2
 }
 
 /// The most bits an event's id takes past the fewest that number every symbol of its channel:

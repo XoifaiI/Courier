@@ -51,12 +51,20 @@ pub(crate) fn tidy_path(path: &Path) -> PathBuf {
     if tidied.as_os_str().is_empty() { PathBuf::from(".") } else { tidied }
 }
 
-/// The schemas in `folder`, in file name order. An unreadable folder has none.
+/// Puts one folder's schemas in the order they are compiled in, which decides their ids: by path,
+/// which in one folder is by file name. A schema listed twice is kept once.
+pub(crate) fn sort_schemas(schemas: &mut Vec<PathBuf>) {
+    schemas.sort();
+    schemas.dedup();
+}
+
+/// The schemas in `folder`, in the order they are compiled in (`sort_schemas`). An unreadable
+/// folder has none.
 pub(crate) fn schemas_in(folder: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
     let mut schemas: Vec<PathBuf> =
         entries.flatten().map(|entry| entry.path()).filter(|path| is_schema(path)).collect();
-    schemas.sort();
+    sort_schemas(&mut schemas);
     schemas
 }
 

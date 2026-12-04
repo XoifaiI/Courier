@@ -1,4 +1,7 @@
-//! The Luau globals generated code calls.
+//! The Luau globals and library functions, and the Roblox datatype members, that generated
+//! code uses, spelled as they are printed: `typeof`, `buffer.readu8`, `Vector3.new`. Each is
+//! used by that fixed name, so `OwnNames` keeps the module's own names clear of its first part
+//! (`buffer`).
 
 pub const BAND: &str = "bit32.band";
 pub const BOR: &str = "bit32.bor";
@@ -19,21 +22,16 @@ pub const READF32: &str = "buffer.readf32";
 pub const WRITEF32: &str = "buffer.writef32";
 pub const READF64: &str = "buffer.readf64";
 pub const WRITEF64: &str = "buffer.writef64";
-/// Whether vectors in padded lists are read and written whole, with `READVEC` and `WRITEVEC`.
-/// Roblox has them behind fast flags not yet on everywhere; until they are, each axis is read
-/// and written as its own f32. Turn the flags on in Studio to run this with it set.
-pub const BUFFER_VECTORS: bool = false;
 pub const READVEC: &str = "buffer.readvectorf32x3";
 pub const WRITEVEC: &str = "buffer.writevectorf32x3";
 pub const READSTRING: &str = "buffer.readstring";
 pub const WRITESTRING: &str = "buffer.writestring";
-pub const COPY: &str = "buffer.copy";
-pub const CREATE: &str = "buffer.create";
-pub const FILL: &str = "buffer.fill";
-pub const LEN: &str = "buffer.len";
+pub const BUFFER_COPY: &str = "buffer.copy";
+pub const BUFFER_CREATE: &str = "buffer.create";
+pub const BUFFER_FILL: &str = "buffer.fill";
+pub const BUFFER_LEN: &str = "buffer.len";
 
 pub const ABS: &str = "math.abs";
-pub const UTF8_LEN: &str = "utf8.len";
 pub const FLOOR: &str = "math.floor";
 pub const MAX: &str = "math.max";
 pub const MIN: &str = "math.min";
@@ -41,9 +39,12 @@ pub const ROUND: &str = "math.round";
 
 pub const TABLE_CREATE: &str = "table.create";
 pub const TABLE_CLONE: &str = "table.clone";
+pub const TABLE_CONCAT: &str = "table.concat";
+
 pub const STRING_LEN: &str = "string.len";
 pub const STRING_SUB: &str = "string.sub";
-pub const TABLE_CONCAT: &str = "table.concat";
+pub const UTF8_LEN: &str = "utf8.len";
+
 pub const TYPEOF: &str = "typeof";
 pub const ERROR: &str = "error";
 pub const REQUIRE: &str = "require";

@@ -12,36 +12,62 @@ use super::read::Reader;
 use super::write::Writer;
 use crate::codegen::emitter::Emitter;
 use crate::codegen::pieces::Piece;
-use crate::layout::{EventLayout, PathId, Tail};
+use crate::layout::{Layout, NodeId, PathId, Tail};
 use crate::luau::{BinOp, Block, ExprId, Name, Stmt, TableStyle, assign, local, when};
 use crate::schema::Side;
 
-/// The fields a delta event may leave out, each with the local that says whether it changed.
+/// A field a delta event may leave out: one of the optional tails of its event's node.
+#[derive(Clone, Copy)]
+pub(super) struct DeltaField<'a> {
+    /// The field's place among the tails of its event's node.
+    tail: usize,
+    path: PathId,
+    name: &'a str,
+}
+
+/// The name of the delta field at `path`.
+fn field_name<'a>(layout: &Layout<'a>, path: PathId) -> &'a str {
+    layout.path(path).field.expect("a delta field is a field of its event, so it has a name")
+}
+
+/// The fields the event whose node is `node` may leave out, in the order of its tails. Only a
+/// delta event's optional tails are marked `delta`, so the list is empty for any other event.
+pub(super) fn delta_fields<'a>(layout: &Layout<'a>, node: NodeId) -> Vec<DeltaField<'a>> {
+    let mut fields = Vec::new();
+    for (index, tail) in layout.tails(node).iter().enumerate() {
+        if let Tail::Optional { path, delta: true, .. } = *tail {
+            fields.push(DeltaField { tail: index, path, name: field_name(layout, path) });
+        }
+    }
+    fields
+}
+
+/// A delta field as its writer holds it, with the local that says whether it changed since the
+/// stream's last message of the event.
+struct ChangedField<'a> {
+    field: DeltaField<'a>,
+    changed: Name<'a>,
+}
+
+/// The fields a delta event's writer may leave out: none when it is not a delta event.
 pub(super) struct DeltaFields<'a> {
-    fields: Vec<(PathId, &'a str, Name<'a>)>,
+    fields: Vec<ChangedField<'a>>,
 }
 
 impl<'a> DeltaFields<'a> {
-    /// The fields of `event`, or none when it is not a delta event.
-    pub(super) fn of(emitter: &Emitter<'_, 'a>, event: &EventLayout) -> DeltaFields<'a> {
-        let layout = emitter.layout;
-        let fields = layout
-            .tails(event.node)
-            .iter()
-            .filter_map(|tail| match *tail {
-                Tail::Optional { path, delta: true, .. } => {
-                    let name = layout.path(path).field.expect("a delta event's field has a name");
-                    Some((path, name, emitter.temp('D')))
-                }
-                _ => None,
-            })
-            .collect();
+    /// The fields of the event whose node is `node`, each with a new local.
+    pub(super) fn of(emitter: &Emitter<'_, 'a>, node: NodeId) -> DeltaFields<'a> {
+        let mut fields = Vec::new();
+        for field in delta_fields(emitter.layout, node) {
+            fields.push(ChangedField { field, changed: emitter.temp('D') });
+        }
         DeltaFields { fields }
     }
 
-    /// The local that says whether the field at `path` changed.
+    /// The local that says whether the delta field at `path` changed.
     pub(super) fn changed(&self, path: PathId) -> Name<'a> {
-        self.fields.iter().find(|(field, ..)| *field == path).map(|(.., changed)| *changed).expect("a delta field")
+        let found = self.fields.iter().find(|delta| delta.field.path == path);
+        found.expect("only a delta field's tail and its Changed flag ask, and `of` gave each a local").changed
     }
 
     fn is_empty(&self) -> bool {
@@ -50,16 +76,16 @@ impl<'a> DeltaFields<'a> {
 }
 
 /// `local Kept = table[key]; local Previous = Kept and Kept.Event`.
-fn previous<'a>(emitter: &Emitter<'_, 'a>, table: Piece, key: ExprId, event: &'a str) -> Block<'a> {
+fn previous<'a>(emitter: &Emitter<'_, 'a>, table: Piece, key: ExprId, event_name: &'a str) -> Block<'a> {
     let ast = emitter.ast;
     let kept = ast.fixed("Kept");
     vec![
         local(Name::Fixed("Kept"), ast.index(emitter.piece(table), key)),
-        Stmt::Local(
-            Name::Fixed("Previous"),
-            Some("{ [string]: any }?".into()),
-            Some(ast.binary(BinOp::And, kept, ast.field(kept, event))),
-        ),
+        Stmt::Local {
+            name: Name::Fixed("Previous"),
+            ty: Some("{ [string]: any }?".into()),
+            value: Some(ast.binary(BinOp::And, kept, ast.field(kept, event_name))),
+        },
     ]
 }
 
@@ -68,7 +94,7 @@ fn keep<'a>(
     emitter: &Emitter<'_, 'a>,
     table: Piece,
     key: ExprId,
-    event: &'a str,
+    event_name: &'a str,
     values: impl IntoIterator<Item = (&'a str, ExprId)>,
 ) -> Block<'a> {
     let ast = emitter.ast;
@@ -76,12 +102,16 @@ fn keep<'a>(
     let empty = || ast.table(Vec::new(), TableStyle::OneLine);
     let made = vec![
         when(ast.eq(kept, ast.nil()), vec![assign(kept, empty()), assign(ast.index(emitter.piece(table), key), kept)]),
-        assign(ast.field(kept, event), saved),
+        assign(ast.field(kept, event_name), saved),
     ];
     // Into a local that is never nil, which Luau's type checker follows where `Previous`,
     // set inside the `if`, would still be optional.
     let mut out = vec![
-        Stmt::Local(Name::Fixed("Saved"), Some("{ [string]: any }".into()), Some(ast.or(previous, empty()))),
+        Stmt::Local {
+            name: Name::Fixed("Saved"),
+            ty: Some("{ [string]: any }".into()),
+            value: Some(ast.or(previous, empty())),
+        },
         when(ast.eq(previous, ast.nil()), made),
     ];
     out.extend(values.into_iter().map(|(field, value)| assign(ast.field(saved, field), value)));
@@ -90,28 +120,28 @@ fn keep<'a>(
 
 impl<'a> Writer<'_, '_, 'a> {
     /// Finds what the stream last sent of the event, and whether each field changed since.
-    pub(super) fn delta_start(&self, fields: &DeltaFields<'a>) -> Block<'a> {
-        if fields.is_empty() {
+    pub(super) fn delta_start(&self) -> Block<'a> {
+        if self.delta.is_empty() {
             return Vec::new();
         }
         let (emitter, ast) = (self.emitter, self.emitter.ast);
-        let mut out = previous(emitter, Piece::DeltaSent, self.stream(), self.event);
+        let mut out = previous(emitter, Piece::DeltaSent, self.stream(), self.event_name);
         let previous = ast.fixed("Previous");
-        for &(path, field, changed) in &fields.fields {
-            let differs = ast.ne(ast.field(previous, field), emitter.read(path));
+        for &ChangedField { field, changed } in &self.delta.fields {
+            let differs = ast.ne(ast.field(previous, field.name), emitter.read(field.path));
             out.push(local(changed, ast.binary(BinOp::Or, ast.eq(previous, ast.nil()), differs)));
         }
         out
     }
 
     /// Keeps what the message sent, once it is written.
-    pub(super) fn delta_end(&self, fields: &DeltaFields<'a>) -> Block<'a> {
-        if fields.is_empty() {
+    pub(super) fn delta_end(&self) -> Block<'a> {
+        if self.delta.is_empty() {
             return Vec::new();
         }
         let emitter = self.emitter;
-        let values = fields.fields.iter().map(|&(path, field, _)| (field, emitter.read(path)));
-        keep(emitter, Piece::DeltaSent, self.stream(), self.event, values)
+        let values = self.delta.fields.iter().map(|delta| (delta.field.name, emitter.read(delta.field.path)));
+        keep(emitter, Piece::DeltaSent, self.stream(), self.event_name, values)
     }
 }
 
@@ -125,24 +155,36 @@ impl<'a> Reader<'_, '_, 'a> {
         }
     }
 
-    /// Finds what the sender's last message of the event held.
-    pub(super) fn delta_start(&self, event: &'a str) -> Block<'a> {
-        previous(self.emitter, Piece::DeltaKept, self.delta_key(), event)
+    /// Finds what the sender's last message of the event held; nothing when `fields` is empty.
+    pub(super) fn delta_start(&self, event_name: &'a str, fields: &[DeltaField<'a>]) -> Block<'a> {
+        if fields.is_empty() {
+            return Vec::new();
+        }
+        previous(self.emitter, Piece::DeltaKept, self.delta_key(), event_name)
     }
 
-    /// The statements that give a field left out its last value: refusing the frame when there
-    /// is none.
-    pub(super) fn kept_value(&self, field: &'a str, value: Name<'a>) -> Block<'a> {
+    /// The statements that give the delta field at `path`, left out, its last value in the
+    /// local `value`: refusing the frame when there is none.
+    pub(super) fn kept_value(&self, path: PathId, value: Name<'a>) -> Block<'a> {
         let ast = self.emitter.ast;
         let previous = ast.fixed("Previous");
         vec![
             when(ast.eq(previous, ast.nil()), vec![self.refuse()]),
-            assign(ast.name(value), ast.field(previous, field)),
+            assign(ast.name(value), ast.field(previous, field_name(self.emitter.layout, path))),
         ]
     }
 
-    /// Keeps the message's values of the fields it may leave out, before its handler runs.
-    pub(super) fn delta_end(&self, event: &'a str, values: Vec<(&'a str, ExprId)>) -> Block<'a> {
-        keep(self.emitter, Piece::DeltaKept, self.delta_key(), event, values)
+    /// Keeps the message's values of `fields`, read into the event's tail locals `tails`,
+    /// before its handler runs; nothing when `fields` is empty.
+    pub(super) fn delta_end(&self, event_name: &'a str, fields: &[DeltaField<'a>], tails: &[Name<'a>]) -> Block<'a> {
+        if fields.is_empty() {
+            return Vec::new();
+        }
+        let ast = self.emitter.ast;
+        let mut values = Vec::new();
+        for field in fields {
+            values.push((field.name, ast.name(tails[field.tail])));
+        }
+        keep(self.emitter, Piece::DeltaKept, self.delta_key(), event_name, values)
     }
 }

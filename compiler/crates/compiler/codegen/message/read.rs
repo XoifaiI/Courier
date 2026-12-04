@@ -1,6 +1,7 @@
 //! The reader of one event: a Luau function that reads a message from a frame and calls the
 //! event's handler. It checks every value on the way, so a bad frame never reaches a handler;
-//! it refuses by returning a cursor of -1.
+//! it refuses by returning a cursor of -1. The exception is a view (`view.rs`): a client does
+//! not check a view's items before the handler, and its `Read` raises an error on a bad one.
 //!
 //! Bits are read from the front of the frame at `Cursor`, and string bytes from the back at
 //! `ByteCursor`. Each kind of tail is read by the module named for it; `frame.rs` holds the
@@ -10,16 +11,17 @@ use crate::codegen::pieces::Piece;
 use std::cell::Cell;
 use std::ops::Range;
 
-use super::HeadCheck;
+use super::delta::delta_fields;
 use super::head::FirstWord;
-use super::pieces::{HeadSize, reach, read_pieces};
+use super::segments::{HeadSize, reach, read_segments};
 use super::values::{Check, LimitRun, any_non_finite};
 use super::whole::Direct;
+use super::{HeadCheck, align_cursor};
 use crate::codegen::emitter::Emitter;
 use crate::codegen::luau_types::sender_type;
 use crate::codegen::module::{Mode, Storage};
 use crate::layout::{Codec, EventLayout, LeafKind, LeafSlot, NodeId, Shape, ShapeId, Tail};
-use crate::luau::builtins::{BAND, CFRAME_NEW, ERROR, RSHIFT, VECTOR3_NEW};
+use crate::luau::builtins::{CFRAME_NEW, ERROR, RSHIFT, VECTOR3_NEW};
 use crate::luau::{Block, Compile, Entry, ExprId, Name, Parameter, Stmt, TableStyle, assign, increase, local, when};
 use crate::schema::{RESULT_OK, Role, Side, UNION_TAG};
 
@@ -62,7 +64,7 @@ impl Start {
 /// finite `x` and NaN otherwise, so a sum stays 0 only if every value is finite.
 #[derive(Clone, Copy, Default)]
 pub(super) struct NonFiniteSums<'a> {
-    /// Over the list's f32s.
+    /// Over the list's floats.
     pub(super) floats: Option<Name<'a>>,
     /// Over its whole vectors.
     pub(super) vectors: Option<Name<'a>>,
@@ -110,13 +112,17 @@ fn axis_of(vectors: &[[LeafSlot; 3]], slot: usize) -> Option<usize> {
     vectors.iter().find_map(|axes| axes.iter().position(|axis| axis.0 as usize == slot))
 }
 
+pub(super) fn reader_name<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout) -> Name<'a> {
+    emitter.ast.symbol("reader", format!("Read{}", emitter.schema.events[event.event].name))
+}
+
 impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
     pub fn new(emitter: &'f Emitter<'e, 'a>, from: Side, mode: Mode, storage: Storage) -> Reader<'f, 'e, 'a> {
         Reader { emitter, from, mode, storage, unrolled: Cell::new(0), viewing: Cell::new(false) }
     }
 
     pub(super) fn cursor(&self) -> ExprId {
-        self.emitter.fixed("Cursor")
+        self.emitter.ast.fixed("Cursor")
     }
 
     pub(super) fn cursor_byte(&self) -> ExprId {
@@ -125,7 +131,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
     }
 
     pub(super) fn source(&self) -> ExprId {
-        self.emitter.fixed("Source")
+        self.emitter.ast.fixed("Source")
     }
 
     /// Where the bits end: the strings' bytes start at `ByteCursor`.
@@ -155,13 +161,6 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         let made = make();
         self.viewing.set(false);
         made
-    }
-
-    /// Moves the cursor up to the next byte, where a padded list starts.
-    fn align_cursor(&self) -> Stmt<'a> {
-        let ast = self.emitter.ast;
-        let past = ast.add(self.cursor(), ast.number(7));
-        assign(self.cursor(), ast.invoke(BAND, [past, ast.hex(0xFFFF_FFF8)]))
     }
 
     pub(super) fn names(&self, names: &[Name<'a>]) -> Vec<ExprId> {
@@ -214,7 +213,8 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         }
     }
 
-    /// The values of an event's fields, in order: the arguments of its handler.
+    /// The values of a struct node's fields, in order: the arguments of an event's handler,
+    /// the results of a reply's variant, or what a view's `Read` returns for an item.
     pub(super) fn field_values(
         &self,
         node: NodeId,
@@ -224,7 +224,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
     ) -> Vec<ExprId> {
         let layout = self.emitter.layout;
         let Shape::Struct(fields) = layout.shape(layout.node(node).shape) else {
-            panic!("an event's shape is its fields");
+            panic!("field_values takes a struct node: an event, a reply's variant or a view's struct item");
         };
         layout.fields(fields).iter().map(|field| self.shape_value(field.shape, leaves, tails, vectors, None)).collect()
     }
@@ -283,7 +283,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         vectors
     }
 
-    /// Reads a node's head into its leaves' locals, a piece at a time if it is wide.
+    /// Reads a node's head into its leaves' locals, a segment at a time if it is wide.
     fn read_head(
         &self,
         context: ReadContext<'a>,
@@ -293,13 +293,13 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         out: &mut Block<'a>,
     ) {
         out.push(self.declare_leaves(context, node, locals, vectors));
-        let pieces = read_pieces(self.emitter.layout, node);
-        let size = if pieces.len() > 1 { HeadSize::Pieces } else { HeadSize::Whole };
+        let segments = read_segments(self.emitter.layout, node);
+        let size = if segments.len() > 1 { HeadSize::Segments } else { HeadSize::Whole };
         let mut blocks: Vec<Block<'a>> =
-            pieces.into_iter().map(|words| self.read_piece(context, node, locals, vectors, words, size)).collect();
+            segments.into_iter().map(|words| self.read_segment(context, node, locals, vectors, words, size)).collect();
         blocks.extend(self.read_groups(context, node, &locals.leaves, size));
         match size {
-            HeadSize::Pieces => out.extend(blocks.into_iter().map(Stmt::Do)),
+            HeadSize::Segments => out.extend(blocks.into_iter().map(Stmt::Do)),
             HeadSize::Whole => out.push(Stmt::Do(blocks.into_iter().flatten().collect())),
         }
     }
@@ -325,9 +325,9 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         Stmt::Declare(declared.collect())
     }
 
-    /// Reads the leaves that start in some words of a node's head. In a head read in pieces,
+    /// Reads the leaves that start in some words of a node's head. In a head read in segments,
     /// a leaf's statements get their own block, so their locals end there.
-    fn read_piece(
+    fn read_segment(
         &self,
         context: ReadContext<'a>,
         node: NodeId,
@@ -339,7 +339,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let layout = emitter.layout;
         let add = |body: &mut Block<'a>, statements: Block<'a>| {
-            if size == HeadSize::Pieces && statements.len() > 1 {
+            if size == HeadSize::Segments && statements.len() > 1 {
                 body.push(Stmt::Do(statements));
             } else {
                 body.extend(statements);
@@ -450,8 +450,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
                     body.push(assign(ast.name(value), read));
                     let present = ast.name(locals.leaves[present.0 as usize]);
                     if *delta {
-                        let field = self.emitter.layout.path(*path).field.expect("a delta event's field has a name");
-                        out.push(Stmt::If(vec![(present, body)], Some(self.kept_value(field, value))));
+                        out.push(Stmt::If(vec![(present, body)], Some(self.kept_value(*path, value))));
                     } else {
                         out.push(when(present, body));
                     }
@@ -478,7 +477,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
                 Tail::Array { count, chunk: None, padded, form, .. } => {
                     let total = self.count_read(*count, locals, out);
                     if *padded {
-                        out.push(self.align_cursor());
+                        out.push(align_cursor(ast));
                     }
                     let start = if *padded { Start::Byte } else { Start::Bit };
                     let list = ReadContext { start, ..context };
@@ -511,25 +510,14 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         match (self.mode, event.role) {
             (Mode::Api, Role::Reply(_)) => self.read_reply(event, &locals, &mut body),
             _ => {
-                let declared = &emitter.schema.events[event.event];
-                if declared.delta {
-                    body.extend(self.delta_start(&declared.name));
-                }
+                let event_name: &'a str = &emitter.schema.events[event.event].name;
+                let delta = delta_fields(emitter.layout, event.node);
+                body.extend(self.delta_start(event_name, &delta));
                 let context = ReadContext::default();
                 let vectors = self.read_into(context, event.node, &locals, HeadCheck::Needed, &mut body);
                 let leaves = self.names(&locals.leaves);
                 let values = self.field_values(event.node, &leaves, &self.names(&locals.tails), &vectors);
-                if declared.delta {
-                    let kept =
-                        emitter.layout.tails(event.node).iter().zip(&locals.tails).filter_map(|(tail, value)| {
-                            let Tail::Optional { path, delta: true, .. } = *tail else { return None };
-                            Some((
-                                emitter.layout.path(path).field.expect("a delta event's field has a name"),
-                                ast.name(*value),
-                            ))
-                        });
-                    body.extend(self.delta_end(&declared.name, kept.collect()));
-                }
+                body.extend(self.delta_end(event_name, &delta, &locals.tails));
                 body.extend(self.deliver(event, values, Stmt::Call));
             }
         }
@@ -549,7 +537,13 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
             parameters.push(Parameter::new(Name::Fixed("Sender"), sender_type(self.mode)));
         }
         let name = reader_name(emitter, event);
-        Stmt::Function { compile: Compile::Native, name, parameters, returns: "(number, number, number)".into(), body }
+        Stmt::Function {
+            compile: Compile::Native,
+            name,
+            parameters,
+            returns: Some("(number, number, number)".into()),
+            body,
+        }
     }
 
     /// Reads a reply in the API and completes its call from inside the variant read, with the
@@ -592,8 +586,4 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
     pub(super) fn has_instances(&self, node: NodeId) -> bool {
         self.emitter.layout.any_tail(node, &|tail| matches!(tail, Tail::Instance { .. }))
     }
-}
-
-pub(super) fn reader_name<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout) -> Name<'a> {
-    emitter.ast.symbol("reader", format!("Read{}", emitter.schema.events[event.event].name))
 }

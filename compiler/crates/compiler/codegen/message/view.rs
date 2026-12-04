@@ -32,7 +32,7 @@ impl<'a> Reader<'_, '_, 'a> {
         if self.from == Side::Client {
             let mut each = Vec::new();
             self.read_into(item_context, element, &ReadLocals::unused(emitter, element), HeadCheck::Done, &mut each);
-            out.push(Stmt::For(emitter.temp('I'), ast.number(1), total, each));
+            out.push(Stmt::For { variable: emitter.temp('I'), from: ast.number(1), to: total, body: each });
         } else {
             out.push(increase(self.cursor(), ast.mul(total, ast.number(bits))));
         }
@@ -48,11 +48,11 @@ impl<'a> Reader<'_, '_, 'a> {
                 ast.not(ast.binary(BinOp::And, within, whole)),
                 vec![Stmt::Call(ast.invoke(ERROR, [message, ast.number(2)]))],
             ),
-            Stmt::Local(
-                Name::Fixed("Cursor"),
-                Some("number".into()),
-                Some(ast.add(ast.name(start), ast.mul(ast.sub(index, ast.number(1)), ast.number(bits)))),
-            ),
+            Stmt::Local {
+                name: Name::Fixed("Cursor"),
+                ty: Some("number".into()),
+                value: Some(ast.add(ast.name(start), ast.mul(ast.sub(index, ast.number(1)), ast.number(bits)))),
+            },
         ];
         let locals = ReadLocals::new(emitter, element);
         let vectors = self.in_view(|| self.read_into(item_context, element, &locals, HeadCheck::Done, &mut body));
@@ -62,7 +62,12 @@ impl<'a> Reader<'_, '_, 'a> {
             _ => vec![self.shape_value(emitter.layout.node(element).shape, &leaves, &tails, &vectors, None)],
         };
         body.push(Stmt::Return(values));
-        let read = ast.function(Compile::Native, vec![Parameter::new(Name::Fixed("Index"), "number")], "...any", body);
+        let read = ast.function(
+            Compile::Native,
+            vec![Parameter::new(Name::Fixed("Index"), "number")],
+            Some("...any".into()),
+            body,
+        );
         let entries =
             [Entry { key: Some("Count".into()), value: total }, Entry { key: Some("Read".into()), value: read }];
         out.push(local(list, ast.cast(ast.table(entries, TableStyle::OneLine), "any")));

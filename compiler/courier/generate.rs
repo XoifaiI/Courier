@@ -23,17 +23,19 @@ const BUNDLED_RUNTIME: [(&str, &str); 4] = [
 /// and is never overwritten.
 const GENERATED_INIT_MARKER: &str = "require(\"@self/Implementation\")";
 
-/// Line `line` of `source`, with a `^` under `column` on the line below. The tabs before the
-/// column are kept, so the caret lines up however wide a tab is shown.
+/// Line `line` of `source`, with a `^` under `column` on the line below. `column` counts bytes
+/// from 1, as compiler spans do; one past the line's end, or inside a character, puts the caret
+/// at the end. The tabs before the column are kept, so the caret lines up however wide a tab is
+/// shown.
 fn excerpt(source: &str, line: u32, column: u32) -> String {
-    let line_text = source.lines().nth(line as usize - 1).unwrap_or("");
+    let line_text = source.lines().nth((line as usize).saturating_sub(1)).unwrap_or("");
     let line_number = line.to_string();
     let gutter = " ".repeat(line_number.len());
-    let indent: String = line_text
-        .chars()
-        .take(column as usize - 1)
-        .map(|character| if character == '\t' { '\t' } else { ' ' })
-        .collect();
+    let before = line_text.get(..(column as usize).saturating_sub(1)).unwrap_or(line_text);
+    let mut indent = String::with_capacity(before.len());
+    for character in before.chars() {
+        indent.push(if character == '\t' { '\t' } else { ' ' });
+    }
     format!("{line_number} | {line_text}\n{gutter} | {indent}^")
 }
 
@@ -133,4 +135,17 @@ pub(crate) fn compile_all(options: &Options, target: &Target) -> Result<ExitCode
         failed |= !compile_and_report(options, &unit.schemas, &unit.output);
     }
     Ok(if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_caret_counts_bytes_before_it_as_spans_do() {
+        // `é` is two bytes, so `x` starts at byte column 4.
+        assert_eq!(excerpt("é x", 1, 4), "1 | é x\n  |   ^");
+        assert_eq!(excerpt("\tx", 1, 2), "1 | \tx\n  | \t^", "a tab stays a tab");
+        assert_eq!(excerpt("ab", 1, 9), "1 | ab\n  |   ^", "a column past the end is the end");
+    }
 }

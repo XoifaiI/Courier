@@ -56,22 +56,6 @@ impl BinOp {
             BinOp::FloorDiv => "//",
         }
     }
-
-    pub fn precedence(self) -> u8 {
-        match self {
-            BinOp::Or => 1,
-            BinOp::And => 2,
-            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Eq | BinOp::Ne => 3,
-            BinOp::Add | BinOp::Sub => 5,
-            BinOp::Mul | BinOp::FloorDiv => 6,
-        }
-    }
-
-    /// Whether `a op (b op c)` equals `(a op b) op c`, so the right side needs no
-    /// parentheses at the same precedence.
-    pub fn associative(self) -> bool {
-        matches!(self, BinOp::Add | BinOp::Mul | BinOp::Or | BinOp::And)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -90,7 +74,12 @@ pub enum Expr<'a> {
     Binary(BinOp, ExprId, ExprId),
     Not(ExprId),
     Length(ExprId),
-    If(ExprId, ExprId, ExprId),
+    /// `if condition then then else otherwise`.
+    If {
+        condition: ExprId,
+        then: ExprId,
+        otherwise: ExprId,
+    },
     Table(Range<u32>, TableStyle),
     Cast(ExprId, TypeText<'a>),
     /// An index into the arena's functions.
@@ -124,6 +113,10 @@ impl<'a> Parameter<'a> {
     pub fn vararg() -> Parameter<'a> {
         Parameter { name: Name::Fixed("..."), ty: Cow::Borrowed("any") }
     }
+
+    pub fn is_vararg(&self) -> bool {
+        self.name == Name::Fixed("...")
+    }
 }
 
 /// How Luau runs a function. Once a module marks any function `@native`, it runs every
@@ -142,7 +135,8 @@ pub enum Compile {
 pub struct Function<'a> {
     pub compile: Compile,
     pub parameters: Vec<Parameter<'a>>,
-    pub returns: TypeText<'a>,
+    /// The return type; `None` leaves it to Luau to infer.
+    pub returns: Option<TypeText<'a>>,
     pub body: Block<'a>,
 }
 
@@ -156,7 +150,11 @@ pub enum TypeBody<'a> {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stmt<'a> {
-    Local(Name<'a>, Option<TypeText<'a>>, Option<ExprId>),
+    Local {
+        name: Name<'a>,
+        ty: Option<TypeText<'a>>,
+        value: Option<ExprId>,
+    },
     /// `local a, b: T = f()`: several results of one value.
     Locals(Vec<Name<'a>>, Option<TypeText<'a>>, ExprId),
     /// `local a: A, b: B`, with no values.
@@ -168,7 +166,13 @@ pub enum Stmt<'a> {
     CallLines(ExprId),
     If(Vec<(ExprId, Block<'a>)>, Option<Block<'a>>),
     While(ExprId, Block<'a>),
-    For(Name<'a>, ExprId, ExprId, Block<'a>),
+    /// `for variable = from, to do body end`.
+    For {
+        variable: Name<'a>,
+        from: ExprId,
+        to: ExprId,
+        body: Block<'a>,
+    },
     ForIn(Vec<Name<'a>>, Vec<ExprId>, Block<'a>),
     Do(Block<'a>),
     Return(Vec<ExprId>),
@@ -177,7 +181,8 @@ pub enum Stmt<'a> {
         compile: Compile,
         name: Name<'a>,
         parameters: Vec<Parameter<'a>>,
-        returns: TypeText<'a>,
+        /// As `Function::returns`.
+        returns: Option<TypeText<'a>>,
         body: Block<'a>,
     },
     TypeAlias {
@@ -227,6 +232,10 @@ impl<'a> Arena<'a> {
     pub fn entries(&self, range: &Range<u32>) -> &[Entry<'a>] {
         &self.entries[range.start as usize..range.end as usize]
     }
+
+    pub fn function_at(&self, index: u32) -> &Function<'a> {
+        &self.functions[index as usize]
+    }
 }
 
 impl<'a> Ast<'a> {
@@ -263,17 +272,17 @@ impl<'a> Ast<'a> {
         Name::Symbol(id)
     }
 
-    pub fn get(&self, id: ExprId) -> Expr<'a> {
+    pub fn expr(&self, id: ExprId) -> Expr<'a> {
         self.exprs.borrow()[id.0 as usize].clone()
     }
 
     /// The arguments of a call, as `Expr::Call` and `Expr::Method` hold them.
-    pub fn arguments(&self, range: &Range<u32>) -> Vec<ExprId> {
+    pub fn list(&self, range: &Range<u32>) -> Vec<ExprId> {
         self.lists.borrow()[range.start as usize..range.end as usize].to_vec()
     }
 
     /// The entries of a table, as `Expr::Table` holds them.
-    pub fn table_entries(&self, range: &Range<u32>) -> Vec<Entry<'a>> {
+    pub fn entries(&self, range: &Range<u32>) -> Vec<Entry<'a>> {
         self.entries.borrow()[range.start as usize..range.end as usize].to_vec()
     }
 
@@ -302,7 +311,7 @@ impl<'a> Ast<'a> {
         ExprId(exprs.len() as u32 - 1)
     }
 
-    fn list(&self, items: impl IntoIterator<Item = ExprId>) -> Range<u32> {
+    fn push_list(&self, items: impl IntoIterator<Item = ExprId>) -> Range<u32> {
         let mut lists = self.lists.borrow_mut();
         let start = lists.len() as u32;
         lists.extend(items);
@@ -326,7 +335,7 @@ impl<'a> Ast<'a> {
     }
 
     pub fn call(&self, callee: ExprId, arguments: impl IntoIterator<Item = ExprId>) -> ExprId {
-        let arguments = self.list(arguments);
+        let arguments = self.push_list(arguments);
         self.push(Expr::Call(callee, arguments))
     }
 
@@ -337,7 +346,7 @@ impl<'a> Ast<'a> {
     }
 
     pub fn method(&self, object: ExprId, method: &'a str, arguments: impl IntoIterator<Item = ExprId>) -> ExprId {
-        let arguments = self.list(arguments);
+        let arguments = self.push_list(arguments);
         self.push(Expr::Method(object, method, arguments))
     }
 
@@ -418,7 +427,7 @@ impl<'a> Ast<'a> {
     }
 
     pub fn if_else(&self, condition: ExprId, then: ExprId, otherwise: ExprId) -> ExprId {
-        self.push(Expr::If(condition, then, otherwise))
+        self.push(Expr::If { condition, then, otherwise })
     }
 
     pub fn cast(&self, inner: ExprId, ty: impl Into<TypeText<'a>>) -> ExprId {
@@ -438,11 +447,11 @@ impl<'a> Ast<'a> {
         &self,
         compile: Compile,
         parameters: Vec<Parameter<'a>>,
-        returns: impl Into<TypeText<'a>>,
+        returns: Option<TypeText<'a>>,
         body: Block<'a>,
     ) -> ExprId {
         let mut functions = self.functions.borrow_mut();
-        functions.push(Function { compile, parameters, returns: returns.into(), body });
+        functions.push(Function { compile, parameters, returns, body });
         let index = functions.len() as u32 - 1;
         drop(functions);
         self.push(Expr::Function(index))
@@ -468,7 +477,7 @@ impl<'a> Ast<'a> {
 }
 
 pub fn local<'a>(name: Name<'a>, value: ExprId) -> Stmt<'a> {
-    Stmt::Local(name, None, Some(value))
+    Stmt::Local { name, ty: None, value: Some(value) }
 }
 
 pub fn assign<'a>(target: ExprId, value: ExprId) -> Stmt<'a> {

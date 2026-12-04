@@ -7,7 +7,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use courier_editor::{
-    completions_unit, definition_unit, diagnose_unit, hover_unit, inlay_hints, references_unit, rename_unit, symbols,
+    TRIGGER_CHARACTERS, completions_unit, definition_unit, diagnose_unit, hover_unit, inlay_hints_unit,
+    references_unit, rename_unit, symbols,
 };
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, Response};
 use lsp_types::request::{
@@ -22,9 +23,9 @@ use lsp_types::{
 use crate::command::default_options;
 use crate::error::Error;
 use crate::generate::compile;
-use crate::schemas::{file_name, file_names, is_schema, schemas_in};
+use crate::schemas::{file_name, file_names, is_schema, schemas_in, sort_schemas};
 
-type ServerError = Box<dyn std::error::Error + Send + Sync>;
+pub(crate) type ServerError = Box<dyn std::error::Error + Send + Sync>;
 
 /// The text of each open document, by its URI as the editor sent it.
 type Documents = HashMap<String, String>;
@@ -43,37 +44,8 @@ impl Unit {
     }
 }
 
-/// Runs the server on stdin and stdout until the editor shuts it down.
-pub fn serve() -> Result<(), ServerError> {
-    let (connection, io_threads) = Connection::stdio();
-    let initialize_params = connection.initialize(serde_json::to_value(capabilities())?)?;
-    let compile_on_save = initialize_params
-        .pointer("/initializationOptions/compileOnSave")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(true);
-    let mut documents = Documents::new();
-    for message in &connection.receiver {
-        match message {
-            Message::Request(request) => {
-                if connection.handle_shutdown(&request)? {
-                    break;
-                }
-                connection.sender.send(Message::Response(answer(&documents, request)))?;
-            }
-            Message::Notification(notification) => {
-                if compile_on_save && notification.method == "textDocument/didSave" {
-                    compile_saved(&connection, &notification)?;
-                }
-                sync_documents(&connection, &mut documents, notification)?;
-            }
-            Message::Response(_) => {}
-        }
-    }
-    drop(io_threads);
-    Ok(())
-}
-
 fn capabilities() -> ServerCapabilities {
+    let trigger_characters: Vec<String> = TRIGGER_CHARACTERS.iter().map(|character| character.to_string()).collect();
     ServerCapabilities {
         text_document_sync: Some(TextDocumentSyncCapability::Options(TextDocumentSyncOptions {
             open_close: Some(true),
@@ -88,74 +60,21 @@ fn capabilities() -> ServerCapabilities {
         inlay_hint_provider: Some(OneOf::Left(true)),
         document_symbol_provider: Some(OneOf::Left(true)),
         completion_provider: Some(CompletionOptions {
-            trigger_characters: Some(vec![":".into(), "(".into(), ",".into()]),
+            trigger_characters: Some(trigger_characters),
             ..CompletionOptions::default()
         }),
         ..ServerCapabilities::default()
     }
 }
 
-/// Compiles the folder of the document a `didSave` notification names, and tells the editor how it
-/// went when there is something to tell (`compile_report`).
-fn compile_saved(connection: &Connection, notification: &Notification) -> Result<(), ServerError> {
-    let saved: Option<lsp_types::DidSaveTextDocumentParams> = serde_json::from_value(notification.params.clone()).ok();
-    if let Some(report) = saved.and_then(|saved| compile_report(saved.text_document.uri.as_str())) {
-        connection.sender.send(Message::Notification(report))?;
-    }
-    Ok(())
-}
-
-/// Keeps `documents` in step with the editor, and publishes the errors of the changed document's
-/// folder.
-fn sync_documents(
-    connection: &Connection,
-    documents: &mut Documents,
-    notification: Notification,
-) -> Result<(), ServerError> {
-    let Some(uri) = update_documents(documents, notification) else { return Ok(()) };
-    let unit = unit_of(documents, &uri);
-    for (diagnostics, uri) in diagnose_unit(&unit.files()).into_iter().zip(unit.uris) {
-        let params = PublishDiagnosticsParams { uri, diagnostics, version: None };
-        let published = Notification::new("textDocument/publishDiagnostics".into(), params);
-        connection.sender.send(Message::Notification(published))?;
-    }
-    Ok(())
-}
-
-/// Compiles the folder of the schema at `uri` as plain `courier` would, and returns the message
-/// to show: a log line when it compiled, a warning when it did not. Nothing when the folder holds
-/// no schema, or when the schema has an error the editor already shows.
-fn compile_report(uri: &str) -> Option<Notification> {
-    let folder = path_from_uri(uri)?.parent()?.to_path_buf();
-    let schemas = schemas_in(&folder);
-    if schemas.is_empty() {
+/// The byte two hex digits name, or nothing when `pair` is not two hex digits. `from_str_radix`
+/// alone would also take a sign, as in `+1`.
+fn hex_byte(pair: &[u8]) -> Option<u8> {
+    if pair.len() != 2 || !pair.iter().all(u8::is_ascii_hexdigit) {
         return None;
     }
-    let (method, params) = match compile(&default_options(), &schemas, &folder) {
-        Ok(()) => {
-            let message = format!("compiled {} into {}", file_names(&schemas), folder.display());
-            ("window/logMessage", serde_json::to_value(LogMessageParams { typ: MessageType::INFO, message }).ok()?)
-        }
-        // `diagnose_unit` reports these as diagnostics.
-        Err(Error::Schema { .. } | Error::Compile { problem: courier_compiler::Error::Layout { .. }, .. }) => {
-            return None;
-        }
-        Err(
-            problem @ (Error::Usage
-            | Error::NoExtension
-            | Error::NoEditor
-            | Error::Read { .. }
-            | Error::Compile { .. }
-            | Error::Write { .. }
-            | Error::NotOurs { .. }
-            | Error::NoSchemas(_)
-            | Error::NothingToCompile),
-        ) => {
-            let message = format!("Courier: {problem}");
-            ("window/showMessage", serde_json::to_value(ShowMessageParams { typ: MessageType::WARNING, message }).ok()?)
-        }
-    };
-    Some(Notification::new(method.into(), params))
+    let digits = std::str::from_utf8(pair).expect("hex digits are ASCII");
+    Some(u8::from_str_radix(digits, 16).expect("two hex digits make a byte"))
 }
 
 /// `text` with each `%` and two hex digits replaced by the byte they name.
@@ -164,14 +83,17 @@ fn percent_decode(text: &str) -> String {
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
-        let hex_digits = bytes.get(index + 1..index + 3).and_then(|pair| std::str::from_utf8(pair).ok());
-        match (bytes[index], hex_digits.and_then(|pair| u8::from_str_radix(pair, 16).ok())) {
-            (b'%', Some(byte)) => {
+        let escaped = match (bytes[index], bytes.get(index + 1..index + 3)) {
+            (b'%', Some(pair)) => hex_byte(pair),
+            _ => None,
+        };
+        match escaped {
+            Some(byte) => {
                 decoded.push(byte);
                 index += 3;
             }
-            (byte, _) => {
-                decoded.push(byte);
+            None => {
+                decoded.push(bytes[index]);
                 index += 1;
             }
         }
@@ -209,19 +131,17 @@ fn lone_unit(documents: &Documents, uri: &Uri) -> Unit {
     }
 }
 
-/// The schemas in the folder of `path`, on disk or open in the editor, with `path` among them,
-/// sorted by file name.
+/// The schemas in `folder`, on disk or open in the editor, with `path` among them, in the order
+/// courier compiles them.
 fn folder_schema_paths(path: &Path, folder: &Path, open_paths: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(folder)
-        .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
-        .unwrap_or_default();
-    paths.extend(open_paths);
-    paths.retain(|candidate| candidate.parent() == Some(folder) && is_schema(candidate));
-    if !paths.contains(&path.to_path_buf()) {
-        paths.push(path.to_path_buf());
+    let mut paths = schemas_in(folder);
+    for open_path in open_paths {
+        if open_path.parent() == Some(folder) && is_schema(&open_path) {
+            paths.push(open_path);
+        }
     }
-    paths.sort_by_key(|candidate| candidate.file_name().map(|name| name.to_os_string()));
-    paths.dedup();
+    paths.push(path.to_path_buf());
+    sort_schemas(&mut paths);
     paths
 }
 
@@ -282,6 +202,70 @@ fn update_documents(documents: &mut Documents, notification: Notification) -> Op
     }
 }
 
+/// Compiles the folder of the schema at `uri` as plain `courier` would, and returns the message
+/// to show: a log line when it compiled, a warning when it did not. Nothing when the folder holds
+/// no schema, or when the schema has an error the editor already shows.
+fn compile_report(uri: &str) -> Option<Notification> {
+    let folder = path_from_uri(uri)?.parent()?.to_path_buf();
+    let schemas = schemas_in(&folder);
+    if schemas.is_empty() {
+        return None;
+    }
+    let (method, params) = match compile(&default_options(), &schemas, &folder) {
+        Ok(()) => {
+            let message = format!("compiled {} into {}", file_names(&schemas), folder.display());
+            ("window/logMessage", serde_json::to_value(LogMessageParams { typ: MessageType::INFO, message }).ok()?)
+        }
+        // `diagnose_unit` reports these as diagnostics.
+        Err(Error::Schema { .. } | Error::Compile { problem: courier_compiler::Error::Layout { .. }, .. }) => {
+            return None;
+        }
+        Err(
+            problem @ (Error::Usage
+            | Error::NoExtension
+            | Error::NoEditor
+            | Error::Read { .. }
+            | Error::Compile { .. }
+            | Error::Write { .. }
+            | Error::NotOurs { .. }
+            | Error::NoSchemas(_)
+            | Error::NothingToCompile
+            | Error::Lsp(_)),
+        ) => {
+            let message = format!("Courier: {problem}");
+            ("window/showMessage", serde_json::to_value(ShowMessageParams { typ: MessageType::WARNING, message }).ok()?)
+        }
+    };
+    Some(Notification::new(method.into(), params))
+}
+
+/// Compiles the folder of the document a `didSave` notification names, and tells the editor how it
+/// went when there is something to tell (`compile_report`).
+fn compile_saved(connection: &Connection, notification: &Notification) -> Result<(), ServerError> {
+    let saved: Option<lsp_types::DidSaveTextDocumentParams> = serde_json::from_value(notification.params.clone()).ok();
+    if let Some(report) = saved.and_then(|saved| compile_report(saved.text_document.uri.as_str())) {
+        connection.sender.send(Message::Notification(report))?;
+    }
+    Ok(())
+}
+
+/// Keeps `documents` in step with the editor, and publishes the errors of the changed document's
+/// folder.
+fn sync_documents(
+    connection: &Connection,
+    documents: &mut Documents,
+    notification: Notification,
+) -> Result<(), ServerError> {
+    let Some(uri) = update_documents(documents, notification) else { return Ok(()) };
+    let unit = unit_of(documents, &uri);
+    for (diagnostics, uri) in diagnose_unit(&unit.files()).into_iter().zip(unit.uris) {
+        let params = PublishDiagnosticsParams { uri, diagnostics, version: None };
+        let published = Notification::new("textDocument/publishDiagnostics".into(), params);
+        connection.sender.send(Message::Notification(published))?;
+    }
+    Ok(())
+}
+
 /// The JSON result of request `R`, or nothing when its parameters do not parse.
 fn reply<R: lsp_types::request::Request>(
     params: serde_json::Value,
@@ -314,7 +298,7 @@ fn answer(documents: &Documents, request: Request) -> Response {
         }),
         "textDocument/inlayHint" => reply::<InlayHintRequest>(params, |params| {
             let unit = unit_of(documents, &params.text_document.uri);
-            Some(inlay_hints(&unit.files(), unit.current))
+            Some(inlay_hints_unit(&unit.files(), unit.current))
         }),
         "textDocument/references" => reply::<References>(params, |params| {
             let place = params.text_document_position;
@@ -344,6 +328,36 @@ fn answer(documents: &Documents, request: Request) -> Response {
     Response::new_ok(id, result.unwrap_or(serde_json::Value::Null))
 }
 
+/// Runs the server on stdin and stdout until the editor shuts it down.
+pub(crate) fn serve() -> Result<(), ServerError> {
+    let (connection, io_threads) = Connection::stdio();
+    let initialize_params = connection.initialize(serde_json::to_value(capabilities())?)?;
+    let compile_on_save = initialize_params
+        .pointer("/initializationOptions/compileOnSave")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let mut documents = Documents::new();
+    for message in &connection.receiver {
+        match message {
+            Message::Request(request) => {
+                if connection.handle_shutdown(&request)? {
+                    break;
+                }
+                connection.sender.send(Message::Response(answer(&documents, request)))?;
+            }
+            Message::Notification(notification) => {
+                if compile_on_save && notification.method == "textDocument/didSave" {
+                    compile_saved(&connection, &notification)?;
+                }
+                sync_documents(&connection, &mut documents, notification)?;
+            }
+            Message::Response(_) => {}
+        }
+    }
+    drop(io_threads);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,5 +370,12 @@ mod tests {
         assert_eq!(uri.as_str(), "file:///e%3A/src/Net/My%20Game.courier");
         assert_eq!(path_from_uri("file:///home/me/Net.courier"), Some(PathBuf::from("/home/me/Net.courier")));
         assert_eq!(path_from_uri("untitled:Untitled-1"), None);
+    }
+
+    #[test]
+    fn only_a_percent_and_two_hex_digits_is_decoded() {
+        assert_eq!(percent_decode("a%41%4a"), "aAJ");
+        assert_eq!(percent_decode("a%+1b%-1c% 1"), "a%+1b%-1c% 1", "a sign is no hex digit");
+        assert_eq!(percent_decode("%4"), "%4");
     }
 }

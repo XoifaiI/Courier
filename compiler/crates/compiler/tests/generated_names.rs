@@ -3,9 +3,10 @@
 //! top level is declared once, so no function or table hides another. Compiles every test
 //! schema in both modes, so a clash fails here rather than in a user's game.
 
+mod common;
+
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
 
 use courier_compiler::codegen::{Mode, Options, Runtime};
 use courier_compiler::compile_schema;
@@ -64,8 +65,7 @@ fn identifier(text: &str) -> &str {
 
 /// The test schemas, each with its file name.
 fn schemas() -> Vec<(String, String)> {
-    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("schemas");
-    let entries = fs::read_dir(&folder).expect("the test schemas exist");
+    let entries = fs::read_dir(common::schemas_folder()).expect("the test schemas exist");
     let mut paths: Vec<_> = entries.map(|entry| entry.expect("a test schema is listed").path()).collect();
     paths.sort();
     paths

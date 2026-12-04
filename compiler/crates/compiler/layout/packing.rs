@@ -87,42 +87,58 @@ fn saves_bits(maxes: &[u64], members: &[usize]) -> bool {
     members.len() >= 2 && product.is_some_and(|product| product <= MAX_PRODUCT && group_bits(product) < apart)
 }
 
+/// What a split of leaves costs: its bits first, then how many leaves it groups, since each
+/// grouped leaf costs its reader and writer a division or a multiplication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Cost {
+    bits: u32,
+    grouped: u32,
+}
+
+/// The cheapest split of a set of leaves: what it costs, and the group holding the set's
+/// lowest member, the rest being split as `best` says for them.
+#[derive(Debug, Clone, Copy)]
+struct Split {
+    cost: Cost,
+    group: usize,
+}
+
 /// The best split of `candidates`, found over every subset: `best[set]` is the cheapest split
-/// of the candidates in `set`, as its bits and leaves grouped, built from the group holding
-/// its lowest member and the best split of the rest.
+/// of the candidates in `set`, built from the group holding its lowest member and the best
+/// split of the rest.
 fn exact_groups(maxes: &[u64], candidates: &[usize]) -> Vec<Vec<usize>> {
     let count = candidates.len();
     let full = (1usize << count) - 1;
     let members =
         |set: usize| -> Vec<usize> { (0..count).filter(|at| set >> at & 1 == 1).map(|at| candidates[at]).collect() };
-    // What a subset costs as one group, or alone if it is one leaf; None if it may not be one.
-    let alone: Vec<Option<(u32, u32)>> = (0..=full)
+    // What each subset costs as one group, or alone if it is one leaf; None if it may not be one.
+    let group_cost: Vec<Option<Cost>> = (0..=full)
         .map(|set: usize| match set.count_ones() {
-            0 => Some((0, 0)),
-            1 => Some((bits_for(maxes[candidates[set.trailing_zeros() as usize]]), 0)),
+            0 => Some(Cost { bits: 0, grouped: 0 }),
+            1 => Some(Cost { bits: bits_for(maxes[candidates[set.trailing_zeros() as usize]]), grouped: 0 }),
             grouped => {
                 let members = members(set);
                 saves_bits(maxes, &members).then(|| {
                     let product = members.iter().map(|&index| maxes[index] + 1).product::<u64>();
-                    (group_bits(product), grouped)
+                    Cost { bits: group_bits(product), grouped }
                 })
             }
         })
         .collect();
-    let mut best: Vec<((u32, u32), usize)> = vec![((0, 0), 0); full + 1];
+    let mut best: Vec<Split> = vec![Split { cost: Cost { bits: 0, grouped: 0 }, group: 0 }; full + 1];
     for set in 1..=full {
         let lowest = set.isolate_lowest_one();
         let rest = set ^ lowest;
-        let mut choice: Option<((u32, u32), usize)> = None;
+        let mut choice: Option<Split> = None;
         // Every subset of `set` that holds its lowest member, as `lowest | part`.
         let mut part = rest;
         loop {
             let group = lowest | part;
-            if let Some((bits, grouped)) = alone[group] {
-                let (others, _) = best[set ^ group];
-                let cost = (bits + others.0, grouped + others.1);
-                if choice.is_none_or(|(chosen, _)| cost < chosen) {
-                    choice = Some((cost, group));
+            if let Some(cost) = group_cost[group] {
+                let others = best[set ^ group].cost;
+                let cost = Cost { bits: cost.bits + others.bits, grouped: cost.grouped + others.grouped };
+                if choice.is_none_or(|chosen| cost < chosen.cost) {
+                    choice = Some(Split { cost, group });
                 }
             }
             if part == 0 {
@@ -135,7 +151,7 @@ fn exact_groups(maxes: &[u64], candidates: &[usize]) -> Vec<Vec<usize>> {
     let mut out = Vec::new();
     let mut set = full;
     while set != 0 {
-        let group = best[set].1;
+        let group = best[set].group;
         if group.count_ones() >= 2 {
             out.push(members(group));
         }
@@ -148,16 +164,18 @@ fn exact_groups(maxes: &[u64], candidates: &[usize]) -> Vec<Vec<usize>> {
 /// `MAX_PRODUCT`.
 fn greedy_groups(maxes: &[u64], candidates: &[usize]) -> Vec<Vec<usize>> {
     let mut found: Vec<Vec<usize>> = Vec::new();
-    let mut open: (Vec<usize>, u64) = (Vec::new(), 1);
+    let mut members: Vec<usize> = Vec::new();
+    let mut product = 1u64;
     for &index in candidates {
         let base = maxes[index] + 1;
-        if u128::from(open.1) * u128::from(base) > u128::from(MAX_PRODUCT) {
-            found.push(std::mem::replace(&mut open, (Vec::new(), 1)).0);
+        if u128::from(product) * u128::from(base) > u128::from(MAX_PRODUCT) {
+            found.push(std::mem::take(&mut members));
+            product = 1;
         }
-        open.0.push(index);
-        open.1 *= base;
+        members.push(index);
+        product *= base;
     }
-    found.push(open.0);
+    found.push(members);
     found
 }
 

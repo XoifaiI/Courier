@@ -2,27 +2,58 @@
 
 use std::fmt::Write as _;
 
-use super::ast::{Arena, Compile, Entry, Expr, ExprId, Name, Parameter, Stmt, TableStyle, TypeBody};
+use super::ast::{Arena, BinOp, Compile, Entry, Expr, ExprId, Name, Parameter, Stmt, TableStyle, TypeBody};
 use super::own_names::OwnNames;
 
-/// Precedences beside `BinOp::precedence`: a unary operator binds tighter than any binary
-/// one, an atom never needs parentheses, and an if-expression, cast or function binds
-/// loosest of all.
+/// Precedences beside `binary_precedence`: a unary operator binds tighter than any binary
+/// one, an atom never needs parentheses, and an if-expression or function binds loosest of
+/// all. A cast's `::` binds tighter than every operator, so what it casts is printed as an
+/// atom; the cast itself is still wrapped wherever it is an operand, since what follows its
+/// type could read as more of the type (`X :: T < 3` as a generic).
 const UNARY: u8 = 7;
 const ATOM: u8 = 10;
 const LOOSEST: u8 = 0;
 
-/// Prints a block of statements as Luau source.
-pub fn print(arena: &Arena, block: &[Stmt]) -> String {
-    let names = OwnNames::of(arena, block);
-    let mut printer = Printer { arena, names, out: String::with_capacity(block.len() * 48) };
-    printer.block(block, 0);
-    printer.out
+/// How tightly a binary operator binds, in Luau's order.
+fn binary_precedence(op: BinOp) -> u8 {
+    match op {
+        BinOp::Or => 1,
+        BinOp::And => 2,
+        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Eq | BinOp::Ne => 3,
+        BinOp::Add | BinOp::Sub => 5,
+        BinOp::Mul | BinOp::FloorDiv => 6,
+    }
+}
+
+/// Whether `a op (b op c)` equals `(a op b) op c`, so the right side needs no parentheses at
+/// the same precedence.
+fn is_associative(op: BinOp) -> bool {
+    matches!(op, BinOp::Add | BinOp::Mul | BinOp::Or | BinOp::And)
 }
 
 /// A number as Luau source: a whole number without a fraction.
 pub fn number(value: f64) -> String {
     if value.fract() == 0.0 && value.abs() < 1e15 { format!("{}", value as i64) } else { format!("{value:?}") }
+}
+
+/// `text` as a Luau string literal on one line: quotes, backslashes and control characters
+/// are escaped. Other characters, UTF-8 included, are written as they are.
+fn quote(out: &mut String, text: &str) {
+    out.push('"');
+    for character in text.chars() {
+        match character {
+            '"' => out.push_str(r#"\""#),
+            '\\' => out.push_str(r"\\"),
+            '\n' => out.push_str(r"\n"),
+            '\r' => out.push_str(r"\r"),
+            '\t' => out.push_str(r"\t"),
+            control if control.is_ascii_control() => {
+                let _ = write!(out, r"\x{:02X}", u32::from(control));
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('"');
 }
 
 struct Printer<'p, 'a> {
@@ -75,6 +106,13 @@ impl Printer<'_, '_> {
         self.out.push(')');
     }
 
+    /// `: type` after a function's parameters, if it has a return type.
+    fn returns(&mut self, returns: Option<&str>) {
+        if let Some(returns) = returns {
+            let _ = write!(self.out, ": {returns}");
+        }
+    }
+
     fn list(&mut self, items: &[ExprId], depth: usize) {
         self.separated(items, |printer, item| printer.expr(*item, depth));
     }
@@ -96,7 +134,7 @@ impl Printer<'_, '_> {
             self.indent(depth);
         }
         match statement {
-            Stmt::Local(name, ty, value) => {
+            Stmt::Local { name, ty, value } => {
                 self.out.push_str("local ");
                 self.name(*name);
                 if let Some(ty) = ty {
@@ -164,7 +202,7 @@ impl Printer<'_, '_> {
                 self.out.push_str(" do\n");
                 self.body(body, depth);
             }
-            Stmt::For(variable, from, to, body) => {
+            Stmt::For { variable, from, to, body } => {
                 self.out.push_str("for ");
                 self.name(*variable);
                 self.out.push_str(" = ");
@@ -197,16 +235,14 @@ impl Printer<'_, '_> {
             Stmt::Break => self.out.push_str("break\n"),
             Stmt::Function { compile, name, parameters, returns, body } => {
                 if *compile == Compile::Native {
-                    self.out.push_str(
-                        "@native
-",
-                    );
+                    self.out.push_str("@native\n");
                     self.indent(depth);
                 }
                 self.out.push_str("local function ");
                 self.name(*name);
                 self.parameters(parameters);
-                let _ = writeln!(self.out, ": {returns}");
+                self.returns(returns.as_deref());
+                self.out.push('\n');
                 self.body(body, depth);
             }
             Stmt::TypeAlias { name, generics, body } => match body {
@@ -254,7 +290,7 @@ impl Printer<'_, '_> {
             | Expr::Binary(..)
             | Expr::Not(_)
             | Expr::Length(_)
-            | Expr::If(..)
+            | Expr::If { .. }
             | Expr::Table(..)
             | Expr::Cast(..)
             | Expr::Function(_) => {
@@ -279,9 +315,9 @@ impl Printer<'_, '_> {
 
     fn precedence(&self, id: ExprId) -> u8 {
         match self.arena.expr(id) {
-            Expr::Binary(op, ..) => op.precedence(),
+            Expr::Binary(op, ..) => binary_precedence(*op),
             Expr::Not(_) | Expr::Length(_) => UNARY,
-            Expr::If(..) | Expr::Cast(..) | Expr::Function(_) => LOOSEST,
+            Expr::If { .. } | Expr::Cast(..) | Expr::Function(_) => LOOSEST,
             Expr::Number(value) if *value < 0.0 => UNARY,
             Expr::Name(_)
             | Expr::Field(..)
@@ -345,8 +381,8 @@ impl Printer<'_, '_> {
             Expr::Bool(value) => self.out.push_str(if *value { "true" } else { "false" }),
             Expr::Vararg => self.out.push_str("..."),
             Expr::Binary(op, left, right) => {
-                let own = op.precedence();
-                let right_needed = if op.associative() { own } else { own + 1 };
+                let own = binary_precedence(*op);
+                let right_needed = if is_associative(*op) { own } else { own + 1 };
                 self.operand(*left, own, depth);
                 let _ = write!(self.out, " {} ", op.symbol());
                 self.operand(*right, right_needed, depth);
@@ -359,13 +395,13 @@ impl Printer<'_, '_> {
                 self.out.push('#');
                 self.operand(*inner, UNARY, depth);
             }
-            Expr::If(condition, then, otherwise) => {
+            Expr::If { condition, then, otherwise } => {
                 self.out.push_str("if ");
                 self.expr(*condition, depth);
                 self.out.push_str(" then ");
                 self.expr(*then, depth);
                 let mut rest = *otherwise;
-                while let Expr::If(condition, then, otherwise) = arena.expr(rest) {
+                while let Expr::If { condition, then, otherwise } = arena.expr(rest) {
                     self.out.push_str(" elseif ");
                     self.expr(*condition, depth);
                     self.out.push_str(" then ");
@@ -377,19 +413,17 @@ impl Printer<'_, '_> {
             }
             Expr::Table(entries, style) => self.table(arena.entries(entries), *style, depth),
             Expr::Cast(inner, ty) => {
-                self.operand(*inner, LOOSEST + 1, depth);
+                self.operand(*inner, ATOM, depth);
                 let _ = write!(self.out, " :: {ty}");
             }
             Expr::Function(index) => {
-                let function = &arena.functions[*index as usize];
+                let function = arena.function_at(*index);
                 if function.compile == Compile::Native {
                     self.out.push_str("@native ");
                 }
                 self.out.push_str("function");
                 self.parameters(&function.parameters);
-                if !function.returns.is_empty() {
-                    let _ = write!(self.out, ": {}", function.returns);
-                }
+                self.returns(function.returns.as_deref());
                 self.out.push('\n');
                 self.block(&function.body, depth + 1);
                 self.indent(depth);
@@ -434,24 +468,12 @@ impl Printer<'_, '_> {
     }
 }
 
-/// `text` as a Luau string literal on one line: quotes, backslashes and control characters
-/// are escaped. Other characters, UTF-8 included, are written as they are.
-fn quote(out: &mut String, text: &str) {
-    out.push('"');
-    for character in text.chars() {
-        match character {
-            '"' => out.push_str(r#"\""#),
-            '\\' => out.push_str(r"\\"),
-            '\n' => out.push_str(r"\n"),
-            '\r' => out.push_str(r"\r"),
-            '\t' => out.push_str(r"\t"),
-            control if control.is_ascii_control() => {
-                let _ = write!(out, r"\x{:02X}", u32::from(control));
-            }
-            other => out.push(other),
-        }
-    }
-    out.push('"');
+/// Prints a block of statements as Luau source.
+pub fn print(arena: &Arena, block: &[Stmt]) -> String {
+    let names = OwnNames::of(arena, block);
+    let mut printer = Printer { arena, names, out: String::with_capacity(block.len() * 48) };
+    printer.block(block, 0);
+    printer.out
 }
 
 #[cfg(test)]
@@ -492,7 +514,7 @@ mod tests {
         let text = printed(|ast| {
             let closure = |ast: &Ast<'static>| {
                 let parameters = vec![Parameter::new(Name::Fixed("A"), "number")];
-                ast.function(Compile::Interpreted, parameters, "", vec![Stmt::Return(vec![ast.fixed("A")])])
+                ast.function(Compile::Interpreted, parameters, None, vec![Stmt::Return(vec![ast.fixed("A")])])
             };
             let table = ast.table([Entry { key: Some("F".into()), value: closure(ast) }], TableStyle::EntryPerLine);
             let called = ast.call(closure(ast), []);
@@ -509,12 +531,12 @@ mod tests {
         let text = printed(|ast| {
             let body = || vec![Stmt::Return(vec![ast.fixed("A")])];
             let parameters = || vec![Parameter::new(Name::Fixed("A"), "number")];
-            let closure = ast.function(Compile::Native, parameters(), "number", body());
+            let closure = ast.function(Compile::Native, parameters(), Some("number".into()), body());
             let local_function = Stmt::Function {
                 compile: Compile::Native,
                 name: Name::Fixed("Read"),
                 parameters: parameters(),
-                returns: "number".into(),
+                returns: Some("number".into()),
                 body: body(),
             };
             vec![Stmt::Do(vec![local_function]), local(Name::Fixed("F"), closure)]
@@ -523,6 +545,33 @@ mod tests {
             text,
             "do\n\t@native\n\tlocal function Read(A: number): number\n\t\treturn A\n\tend\nend\nlocal F = @native function(A: number): number\n\treturn A\nend\n"
         );
+    }
+
+    #[test]
+    fn a_cast_holds_its_whole_operand() {
+        let text = printed(|ast| {
+            let sum = ast.cast(ast.add(ast.fixed("A"), ast.fixed("B")), "number");
+            let negated = ast.cast(ast.not(ast.fixed("A")), "boolean");
+            let name = ast.cast(ast.fixed("A"), "any");
+            vec![local(Name::Fixed("X"), sum), local(Name::Fixed("Y"), negated), local(Name::Fixed("Z"), name)]
+        });
+        assert_eq!(text, "local X = (A + B) :: number\nlocal Y = (not A) :: boolean\nlocal Z = A :: any\n");
+    }
+
+    #[test]
+    fn a_function_with_no_return_type_prints_none() {
+        let text = printed(|ast| {
+            let closure = ast.function(Compile::Interpreted, Vec::new(), None, Vec::new());
+            let local_function = Stmt::Function {
+                compile: Compile::Interpreted,
+                name: Name::Fixed("F"),
+                parameters: Vec::new(),
+                returns: None,
+                body: Vec::new(),
+            };
+            vec![local_function, local(Name::Fixed("G"), closure)]
+        });
+        assert_eq!(text, "local function F()\nend\nlocal G = function()\nend\n");
     }
 
     #[test]

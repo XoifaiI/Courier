@@ -10,7 +10,8 @@ use crate::sizes::{DOES_NOT_LAY_OUT, Size, bits_text, message_layouts, message_m
 use crate::source::{lsp_position, token_width};
 
 /// The index of the last token of the field type that starts at `start`. The type ends before the
-/// next `,`, `}` or end of file, or before a `)` that does not close a bracket of its own.
+/// next `,`, `}`, `@` (its attributes) or end of file, or before a `)` that does not close a
+/// bracket of its own.
 fn type_end(tokens: &[(Token, Span)], start: usize) -> usize {
     let mut depth = 0;
     let mut last = start;
@@ -18,7 +19,7 @@ fn type_end(tokens: &[(Token, Span)], start: usize) -> usize {
         match token {
             Token::Symbol("(" | "[") => depth += 1,
             Token::Symbol(")" | "]") if depth > 0 => depth -= 1,
-            Token::Symbol("," | "}" | ")") | Token::End => break,
+            Token::Symbol("," | "}" | ")" | "@") | Token::End => break,
             Token::Name(_) | Token::Keyword(_) | Token::Number(_) | Token::Text(_) | Token::Symbol(_) => {}
         }
         last = index;
@@ -67,7 +68,7 @@ fn hint_after(text: &str, (token, span): (Token, Span), label: String) -> InlayH
 /// A hint after each field's type with its bits, and after each event or function name with its
 /// messages' bits (`, reply ` between a function's request and reply). None when the unit does not
 /// lay out.
-pub fn inlay_hints(files: &[(&str, &str)], current: usize) -> Vec<InlayHint> {
+pub fn inlay_hints_unit(files: &[(&str, &str)], current: usize) -> Vec<InlayHint> {
     let Some((_, text)) = files.get(current) else { return Vec::new() };
     let (Ok(tokens), Ok(schema)) = (tokenize(text), parse_unit(files)) else { return Vec::new() };
     let Ok(layout) = layout::layout(&schema) else { return Vec::new() };
@@ -109,7 +110,7 @@ mod tests {
     #[test]
     fn hints_give_each_field_and_message_its_bits() {
         let files = [("A.courier", "event Hit from Server { Damage: int(0..100), Tags: u8[..4] }")];
-        let hints: Vec<(Position, String)> = inlay_hints(&files, 0)
+        let hints: Vec<(Position, String)> = inlay_hints_unit(&files, 0)
             .into_iter()
             .map(|hint| match hint.label {
                 InlayHintLabel::String(label) => (hint.position, label),
@@ -119,5 +120,12 @@ mod tests {
         assert_eq!(hints[0].1, "10+ bits");
         assert_eq!(hints[1], (Position::new(0, 43), "7 bits".to_string()));
         assert_eq!(hints[2], (Position::new(0, 58), "3+ bits".to_string()));
+    }
+
+    #[test]
+    fn a_fields_hint_sits_after_its_type_not_its_attributes() {
+        let files = [("A.courier", "event Hit from Server { Tags: u8[..4] @sorted }")];
+        let positions: Vec<Position> = inlay_hints_unit(&files, 0).into_iter().map(|hint| hint.position).collect();
+        assert_eq!(positions[1], Position::new(0, 37), "just after the `]`");
     }
 }

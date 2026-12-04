@@ -6,6 +6,14 @@ use courier_compiler::codegen::{Mode, Options, Runtime};
 
 use crate::error::Error;
 
+/// What `courier` can be asked to do, printed when its arguments are wrong.
+pub(crate) const USAGE: &str = "\
+courier                  compile every folder of schemas here into itself
+courier watch            the same, again whenever a schema changes, appears or goes
+courier lsp              language server for the editor
+courier vscode           install the editor extension into VS Code, Cursor and the like
+courier [--codec] [--runtime <path>] <schema or folder> [<output>]";
+
 /// What `courier` was asked to do.
 pub(crate) enum Command {
     Compile {
@@ -76,7 +84,8 @@ fn runtime_expression(runtime: &str) -> String {
         return runtime.to_string();
     }
     let mut steps = runtime.split('.');
-    let mut expression = format!("game:GetService(\"{}\")", steps.next().unwrap_or("ReplicatedStorage"));
+    let service = steps.next().expect("a split gives at least one piece, even of an empty text");
+    let mut expression = format!("game:GetService(\"{service}\")");
     for step in steps {
         expression.push_str(&format!(":WaitForChild(\"{step}\")"));
     }

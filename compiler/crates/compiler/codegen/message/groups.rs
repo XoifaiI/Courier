@@ -1,10 +1,10 @@
-//! Groups: small values that share bits as the digits of one number. Three values of 0..5
-//! take 7 bits as `a + 6b + 36c`, not 9 as three fields of 3 bits each.
+//! Groups: small values that share bits as the digits of one number. Three values of 0..4
+//! take 7 bits as `a + 5b + 25c`, not 9 as three fields of 3 bits each.
 //!
 //! A group of more than 32 bits is kept in two leaves, its low and high words.
 
-use super::pieces::HeadSize;
 use super::read::{ReadContext, Reader};
+use super::segments::HeadSize;
 use super::write::{Writer, number};
 use super::{CARRY, WORD};
 use crate::layout::{LeafSlot, NodeId};
@@ -65,8 +65,8 @@ impl<'a> Reader<'_, '_, 'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let mut out = Vec::new();
         let mut digits = vec![None; emitter.layout.leaves(node).len()];
-        for (index, group) in emitter.layout.groups(node).iter().enumerate() {
-            if only.is_some_and(|only| only != index) {
+        for (group_index, group) in emitter.layout.groups(node).iter().enumerate() {
+            if only.is_some_and(|only| only != group_index) {
                 continue;
             }
             let packed = match group.high {
@@ -74,11 +74,11 @@ impl<'a> Reader<'_, '_, 'a> {
                 Some(high) => ast.add(part(group.low), ast.mul(part(high), ast.number(WORD))),
             };
             let mut quotient = emitter.temp('R');
-            out.push(Stmt::Local(quotient, Some("number".into()), Some(packed)));
+            out.push(Stmt::Local { name: quotient, ty: Some("number".into()), value: Some(packed) });
             out.push(when(ast.gt(ast.name(quotient), ast.number((group.product - 1) as f64)), refuse()));
-            for (index, member) in group.members.iter().enumerate() {
+            for (member_index, member) in group.members.iter().enumerate() {
                 let digit = emitter.layout.leaf(node, *member).digit.expect("a group's member is a digit");
-                if index + 1 == group.members.len() {
+                if member_index + 1 == group.members.len() {
                     digits[member.0 as usize] = Some(ast.name(quotient));
                     break;
                 }
@@ -105,10 +105,10 @@ impl<'a> Reader<'_, '_, 'a> {
         let ast = self.emitter.ast;
         let leaves = self.emitter.layout.leaves(node);
         let groups = self.emitter.layout.groups(node).len();
-        // A head read in pieces reads each group in its own block, to keep the locals few.
+        // A head read in segments reads each group in its own block, to keep the locals few.
         let passes: Vec<Option<usize>> = match size {
             HeadSize::Whole => vec![None],
-            HeadSize::Pieces => (0..groups).map(Some).collect(),
+            HeadSize::Segments => (0..groups).map(Some).collect(),
         };
         let mut out = Vec::new();
         for pass in passes {

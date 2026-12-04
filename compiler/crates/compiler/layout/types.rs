@@ -149,7 +149,7 @@ impl Leaf {
     }
 }
 
-/// How many items an array, map, string or buffer holds, and where that number is kept.
+/// How many items an array, map, string, ascii or buffer holds, and where that number is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Count {
     /// Always this many; nothing is sent.
@@ -173,9 +173,12 @@ impl Count {
 }
 
 /// The bits of a sorted list's Exp-Golomb order, sent after its first item. The order is at
-/// least 1, as `ReadCoded` refuses a code with no low bits, and at most 30, as a gap is
-/// below 2^31 (`MAX_SORTED_SPAN`).
+/// least 1, as `ReadCoded` refuses a code with no low bits, and at most `MAX_SORTED_K`.
 pub const SORTED_K_BITS: u32 = 5;
+
+/// The largest order a sorted list is sent with: a gap is below 2^31 (`MAX_SORTED_SPAN`), so
+/// the log of the mean gap is at most 30.
+pub const MAX_SORTED_K: u32 = 30;
 
 /// Bools in a list are packed eight to a byte once the list can hold this many.
 pub const BOOLS_PER_BYTE: u32 = 8;
@@ -183,7 +186,7 @@ pub const BOOLS_PER_BYTE: u32 = 8;
 /// What a `Tail::Bytes` holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BytesKind {
-    Text,
+    String,
     /// ASCII text, 7 bits a character: its count is of characters, and it takes `ascii_bytes`
     /// of them in bytes.
     Ascii,
@@ -233,7 +236,7 @@ pub enum Tail<'a> {
         key: NodeId,
         value: NodeId,
     },
-    /// A string or a buffer; the bytes go at the back of the stream.
+    /// A string, ascii or a buffer; the bytes go at the back of the stream.
     Bytes {
         path: PathId,
         count: Count,
@@ -484,6 +487,17 @@ impl<'a> Layout<'a> {
         }
     }
 
+    /// The nodes directly inside a tail: an optional's, a list's item, a map's key and value, or
+    /// a union's variants.
+    fn tail_nodes(&self, tail: &Tail) -> Vec<NodeId> {
+        match tail {
+            Tail::Optional { node, .. } | Tail::Array { element: node, .. } => vec![*node],
+            Tail::Map { key, value, .. } => vec![*key, *value],
+            Tail::Union { variants, .. } => self.variant_nodes(variants).to_vec(),
+            Tail::Bytes { .. } | Tail::Instance { .. } => Vec::new(),
+        }
+    }
+
     /// Whether any tail of the node, or of a node inside it, is `found`.
     pub fn any_tail(&self, node: NodeId, found: &impl Fn(&Tail) -> bool) -> bool {
         self.tails(node).iter().any(|tail| self.tail_holds(tail, found))
@@ -491,27 +505,21 @@ impl<'a> Layout<'a> {
 
     /// Whether the tail, or a tail inside it, is `found`.
     pub fn tail_holds(&self, tail: &Tail, found: &impl Fn(&Tail) -> bool) -> bool {
-        found(tail)
-            || match tail {
-                Tail::Optional { node, .. } | Tail::Array { element: node, .. } => self.any_tail(*node, found),
-                Tail::Map { key, value, .. } => self.any_tail(*key, found) || self.any_tail(*value, found),
-                Tail::Union { variants, .. } => {
-                    self.variant_nodes(variants).iter().any(|variant| self.any_tail(*variant, found))
-                }
-                Tail::Bytes { .. } | Tail::Instance { .. } => false,
-            }
+        found(tail) || self.tail_nodes(tail).into_iter().any(|inner| self.any_tail(inner, found))
     }
 
     /// Whether any leaf of the node, or of a node inside it, is `found`.
     pub fn any_leaf(&self, node: NodeId, found: &impl Fn(&Leaf) -> bool) -> bool {
-        self.leaves(node).iter().any(found)
-            || self.tails(node).iter().any(|tail| match tail {
-                Tail::Optional { node, .. } | Tail::Array { element: node, .. } => self.any_leaf(*node, found),
-                Tail::Map { key, value, .. } => self.any_leaf(*key, found) || self.any_leaf(*value, found),
-                Tail::Union { variants, .. } => {
-                    self.variant_nodes(variants).iter().any(|variant| self.any_leaf(*variant, found))
+        if self.leaves(node).iter().any(found) {
+            return true;
+        }
+        for tail in self.tails(node) {
+            for inner in self.tail_nodes(tail) {
+                if self.any_leaf(inner, found) {
+                    return true;
                 }
-                Tail::Bytes { .. } | Tail::Instance { .. } => false,
-            })
+            }
+        }
+        false
     }
 }

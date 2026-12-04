@@ -5,10 +5,10 @@
 //! `Implementation.luau` beside an `init.luau` that holds the public types.
 
 use super::api::{api, bindings, middleware_types};
-use super::declarations::{alias, declarations, schema_types};
+use super::declarations::{alias, declarations, handler_names, schema_types};
 use super::emitter::Emitter;
 use super::message::{ChannelNames, Reader, chunk_tables, writer, writer_name};
-use super::pieces::{Numbers, Piece, declare};
+use super::pieces::{Piece, PieceSettings, declare};
 use crate::Error;
 use crate::layout::{Layout, WIRE_FORMAT};
 use crate::luau::builtins::REQUIRE;
@@ -20,6 +20,9 @@ use crate::schema::{Schema, Side};
 /// function longer than `MAX_CHECKED_FUNCTION`, is marked `--!nocheck`.
 const MAX_CHECKED_LINES: usize = 10_000;
 const MAX_CHECKED_FUNCTION: usize = 1_000;
+
+/// The runtime functions a stream's owner calls itself.
+const STREAM_FUNCTIONS: [Piece; 4] = [Piece::NewStream, Piece::SetOnFull, Piece::IsEmpty, Piece::Finish];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -83,44 +86,21 @@ pub struct File {
     pub text: String,
 }
 
-/// The Luau files of a laid out schema.
-pub fn generate(schema: &Schema, layout: &Layout, options: &Options) -> Result<Vec<File>, Error> {
-    let (implementation, api_type) = implementation(schema, layout, options)?;
-    let Some(api_type) = api_type else {
-        return Ok(vec![File { path: "", text: implementation }]);
-    };
-    Ok(vec![
-        File { path: "init.luau", text: front(schema, layout, options, api_type) },
-        File { path: "Implementation.luau", text: implementation },
-    ])
-}
-
 /// The runtime pieces the module's code used, after all of it is made.
 fn runtime<'a>(emitter: &Emitter<'_, 'a>, mode: Mode) -> Vec<Stmt<'a>> {
     let layout = emitter.layout;
     let max_words = layout.events().map(|(_, event)| layout.node(event.node).words()).max().unwrap_or(0);
     let max_id_bits = layout.channels.iter().map(|channel| channel.ids.bits).max().unwrap_or(1);
-    let delta = emitter.schema.events.iter().any(|event| event.delta);
-    // A delta schema's `AppendTo` forgets what a stream last sent.
-    let used = if delta && emitter.used().contains(Piece::AppendTo) {
-        emitter.used().with(Piece::DeltaSent)
-    } else {
-        emitter.used()
-    };
-    let numbers = Numbers {
+    let settings = PieceSettings {
         gap: 32 + 7 + max_id_bits,
         read_pad: max_words.max(2) * 4 + 8,
         // A runtime function a writer calls is one level further from the sender.
         sender: mode.sender_level() + 1,
-        delta,
+        delta: emitter.schema.events.iter().any(|event| event.delta),
     };
-    let mut out = declare(emitter.ast, used, &numbers);
+    let mut out = declare(emitter.ast, emitter.used_pieces(), &settings);
     out.push(Stmt::Blank);
     out
-}
-
-fn entry<'a>(ast: &Ast<'a>, key: &'static str) -> Entry<'a> {
-    Entry { key: Some(key.into()), value: ast.fixed(key) }
 }
 
 /// The runtime's `piece`, under its own name.
@@ -138,17 +118,24 @@ fn schema_hash(schema: &Schema) -> u32 {
     crc32fast::hash(input.as_bytes())
 }
 
-fn schema_hash_entry<'a>(emitter: &Emitter<'_, 'a>) -> Entry<'a> {
-    Entry { key: Some("SchemaHash".into()), value: emitter.ast.hex(schema_hash(emitter.schema).into()) }
+/// What both modes export: the functions a stream's owner calls itself, each channel's frame
+/// reader, `Forget` and the schema hash. A codec returns them beside its writers and handler
+/// tables, and the API hands them to the runtime's `Bind`.
+fn runtime_exports<'a>(emitter: &Emitter<'_, 'a>) -> Vec<Entry<'a>> {
+    let ast = emitter.ast;
+    let mut entries: Vec<Entry> = STREAM_FUNCTIONS.map(|piece| piece_entry(emitter, piece)).into();
+    for channel in &emitter.layout.channels {
+        let reader = ChannelNames::of(channel).reader;
+        entries.push(Entry { key: Some(reader.into()), value: ast.fixed(reader) });
+    }
+    // `Forget`, which the runtime calls when a player leaves, where a client sends a delta
+    // event: the server keeps what each player last sent of it.
+    if emitter.schema.events.iter().any(|event| event.delta && event.from == Side::Client) {
+        entries.push(piece_entry(emitter, Piece::Forget));
+    }
+    entries.push(Entry { key: Some("SchemaHash".into()), value: ast.hex(schema_hash(emitter.schema).into()) });
+    entries
 }
-
-/// Each channel's frame reader, under its own name.
-fn frame_readers<'a>(emitter: &Emitter<'_, 'a>) -> impl Iterator<Item = Entry<'a>> {
-    emitter.layout.channels.iter().map(|channel| entry(emitter.ast, ChannelNames::of(channel).reader))
-}
-
-/// The runtime functions a stream's owner calls itself.
-const STREAM_FUNCTIONS: [Piece; 4] = [Piece::NewStream, Piece::SetOnFull, Piece::IsEmpty, Piece::Finish];
 
 fn codec_exports<'a>(emitter: &Emitter<'_, 'a>, storage: Storage) -> Stmt<'a> {
     let ast = emitter.ast;
@@ -166,36 +153,21 @@ fn codec_exports<'a>(emitter: &Emitter<'_, 'a>, storage: Storage) -> Stmt<'a> {
             ast.table(entries, TableStyle::EntryPerLine)
         }
     };
-    let mut entries: Vec<Entry> = STREAM_FUNCTIONS.map(|piece| piece_entry(emitter, piece)).into();
+    let mut entries = runtime_exports(emitter);
+    let [from_client, from_server] = [Side::Client, Side::Server].map(handler_names);
     entries.extend([
         // AppendTo stands in the sender's place, as a writer does, so it is exported itself.
         Entry { key: Some("Append".into()), value: emitter.piece(Piece::AppendTo) },
         Entry { key: Some("Write".into()), value: writers },
-    ]);
-    entries.extend(frame_readers(emitter));
-    entries.extend(forget_entry(emitter));
-    entries.extend([
-        Entry { key: Some("ServerHandlers".into()), value: ast.fixed("SERVER_HANDLERS") },
-        Entry { key: Some("ClientHandlers".into()), value: ast.fixed("CLIENT_HANDLERS") },
-        schema_hash_entry(emitter),
+        Entry { key: Some(from_client.type_name.into()), value: ast.fixed(from_client.table) },
+        Entry { key: Some(from_server.type_name.into()), value: ast.fixed(from_server.table) },
     ]);
     Stmt::Return(vec![ast.table(entries, TableStyle::EntryPerLine)])
 }
 
-/// `Forget`, which the runtime calls when a player leaves, where a client sends a delta event:
-/// the server keeps what each player last sent of it.
-fn forget_entry<'a>(emitter: &Emitter<'_, 'a>) -> Option<Entry<'a>> {
-    let kept = emitter.schema.events.iter().any(|event| event.delta && event.from == Side::Client);
-    kept.then(|| piece_entry(emitter, Piece::Forget))
-}
-
 fn bind<'a>(emitter: &Emitter<'_, 'a>) -> Stmt<'a> {
-    let ast = emitter.ast;
-    let mut codec: Vec<Entry> = STREAM_FUNCTIONS.map(|piece| piece_entry(emitter, piece)).into();
-    codec.extend(frame_readers(emitter));
-    codec.extend(forget_entry(emitter));
-    codec.push(schema_hash_entry(emitter));
-    Stmt::Call(ast.invoke("Courier.Bind", [ast.table(codec, TableStyle::EntryPerLine)]))
+    let codec = emitter.ast.table(runtime_exports(emitter), TableStyle::EntryPerLine);
+    Stmt::Call(emitter.ast.invoke("Courier.Bind", [codec]))
 }
 
 /// `function Name(...)` as `target = function(...)`, for a module that keeps its functions in
@@ -222,7 +194,8 @@ fn runtime_types<'a>(emitter: &Emitter<'_, 'a>, file: ApiFile) -> Vec<Stmt<'a>> 
     out
 }
 
-fn front<'a>(schema: &'a Schema<'a>, layout: &Layout<'a>, options: &'a Options, api_type: Stmt<'a>) -> String {
+/// `init.luau`: the public types, and `Implementation` returned as the `Api` type.
+fn init_file<'a>(schema: &'a Schema<'a>, layout: &Layout<'a>, options: &'a Options, api_type: Stmt<'a>) -> String {
     let ast = Ast::default();
     let emitter = Emitter::new(schema, layout, &ast);
     let mut out =
@@ -238,30 +211,6 @@ fn front<'a>(schema: &'a Schema<'a>, layout: &Layout<'a>, options: &'a Options, 
     print(&ast.finish(), &out)
 }
 
-fn implementation<'a>(
-    schema: &'a Schema<'a>,
-    layout: &Layout<'a>,
-    options: &'a Options,
-) -> Result<(String, Option<Stmt<'a>>), Error> {
-    let mut ast = Ast::default();
-    let (mut out, mut api_type) = assemble(&Emitter::new(schema, layout, &ast), options, Storage::Locals);
-    // Functions kept in locals need room at the top level for all of them; failing that, they
-    // go into tables, built again in the same tree.
-    if !Usage::of(&ast, &[], &out).fits() {
-        ast.clear();
-        (out, api_type) = assemble(&Emitter::new(schema, layout, &ast), options, Storage::Tables);
-    }
-    if let Some(oversized) = limits::check(&ast, &out).into_iter().next() {
-        return Err(too_large(oversized));
-    }
-    let text = print(&ast.finish(), &out);
-    let lines = text.bytes().filter(|&byte| byte == b'\n').count();
-    if lines > MAX_CHECKED_LINES || longest_function(&text) > MAX_CHECKED_FUNCTION {
-        return Ok((text.replacen("--!strict", "--!nocheck", 1), api_type));
-    }
-    Ok((text, api_type))
-}
-
 /// The error for a function over Luau's limits. The module's own top level is over them only
 /// when it has too many locals even with its functions in tables.
 fn too_large(oversized: Oversized) -> Error {
@@ -273,45 +222,22 @@ fn too_large(oversized: Oversized) -> Error {
     }
 }
 
-/// The module's statements, and in `Api` mode the `Api` type for `init.luau`.
-fn assemble<'a>(
-    emitter: &Emitter<'_, 'a>,
-    options: &'a Options,
-    storage: Storage,
-) -> (Vec<Stmt<'a>>, Option<Stmt<'a>>) {
-    let (mode, ast) = (options.mode, emitter.ast);
-    let mut out = vec![Stmt::Verbatim("--!strict\n--!optimize 2\n".into()), Stmt::Blank];
-    if mode == Mode::Api {
-        out.push(require_runtime(ast, options, ApiFile::Implementation));
-        out.push(Stmt::Blank);
-        out.extend(runtime_types(emitter, ApiFile::Implementation));
-    }
-    out.extend(declarations(emitter, mode));
-    let tables = chunk_tables(emitter);
-    let (code, api_type) = code(emitter, mode, storage);
-    // The runtime comes before the code that uses it, but is known only once the code is made.
-    out.extend(runtime(emitter, mode));
-    out.extend(tables);
-    out.extend(code);
-    (out, api_type)
-}
-
 /// The writers, the readers and the exports.
 fn code<'a>(emitter: &Emitter<'_, 'a>, mode: Mode, storage: Storage) -> (Vec<Stmt<'a>>, Option<Stmt<'a>>) {
     let ast = emitter.ast;
     let mut out = Vec::new();
     if storage == Storage::Tables {
-        out.push(Stmt::Local(
-            Name::Fixed("READERS"),
-            Some("{ [string]: any }".into()),
-            Some(ast.table([], TableStyle::OneLine)),
-        ));
+        out.push(Stmt::Local {
+            name: Name::Fixed("READERS"),
+            ty: Some("{ [string]: any }".into()),
+            value: Some(ast.table([], TableStyle::OneLine)),
+        });
         if mode == Mode::Codec {
-            out.push(Stmt::Local(
-                Name::Fixed("WRITERS"),
-                Some("{ [string]: any }".into()),
-                Some(ast.table([], TableStyle::OneLine)),
-            ));
+            out.push(Stmt::Local {
+                name: Name::Fixed("WRITERS"),
+                ty: Some("{ [string]: any }".into()),
+                value: Some(ast.table([], TableStyle::OneLine)),
+            });
         }
         out.push(Stmt::Blank);
     }
@@ -366,6 +292,65 @@ fn longest_function(text: &str) -> usize {
         }
     }
     longest
+}
+
+/// The module's statements, and in `Api` mode the `Api` type for `init.luau`.
+fn assemble<'a>(
+    emitter: &Emitter<'_, 'a>,
+    options: &'a Options,
+    storage: Storage,
+) -> (Vec<Stmt<'a>>, Option<Stmt<'a>>) {
+    let (mode, ast) = (options.mode, emitter.ast);
+    let mut out = vec![Stmt::Verbatim("--!strict\n--!optimize 2\n".into()), Stmt::Blank];
+    if mode == Mode::Api {
+        out.push(require_runtime(ast, options, ApiFile::Implementation));
+        out.push(Stmt::Blank);
+        out.extend(runtime_types(emitter, ApiFile::Implementation));
+    }
+    out.extend(declarations(emitter, mode));
+    let tables = chunk_tables(emitter);
+    let (code, api_type) = code(emitter, mode, storage);
+    // The runtime comes before the code that uses it, but is known only once the code is made.
+    out.extend(runtime(emitter, mode));
+    out.extend(tables);
+    out.extend(code);
+    (out, api_type)
+}
+
+fn implementation<'a>(
+    schema: &'a Schema<'a>,
+    layout: &Layout<'a>,
+    options: &'a Options,
+) -> Result<(String, Option<Stmt<'a>>), Error> {
+    let mut ast = Ast::default();
+    let (mut out, mut api_type) = assemble(&Emitter::new(schema, layout, &ast), options, Storage::Locals);
+    // Functions kept in locals need room at the top level for all of them; failing that, they
+    // go into tables, built again in the same tree.
+    if !Usage::of(&ast, &[], &out).fits() {
+        ast.clear();
+        (out, api_type) = assemble(&Emitter::new(schema, layout, &ast), options, Storage::Tables);
+    }
+    if let Some(oversized) = limits::check(&ast, &out).into_iter().next() {
+        return Err(too_large(oversized));
+    }
+    let text = print(&ast.finish(), &out);
+    let lines = text.bytes().filter(|&byte| byte == b'\n').count();
+    if lines > MAX_CHECKED_LINES || longest_function(&text) > MAX_CHECKED_FUNCTION {
+        return Ok((text.replacen("--!strict", "--!nocheck", 1), api_type));
+    }
+    Ok((text, api_type))
+}
+
+/// The Luau files of a laid out schema.
+pub fn generate(schema: &Schema, layout: &Layout, options: &Options) -> Result<Vec<File>, Error> {
+    let (implementation, api_type) = implementation(schema, layout, options)?;
+    let Some(api_type) = api_type else {
+        return Ok(vec![File { path: "", text: implementation }]);
+    };
+    Ok(vec![
+        File { path: "init.luau", text: init_file(schema, layout, options, api_type) },
+        File { path: "Implementation.luau", text: implementation },
+    ])
 }
 
 #[cfg(test)]

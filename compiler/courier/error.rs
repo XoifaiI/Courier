@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
-    #[error("usage: courier [watch | vscode] | courier [--codec] [--runtime <path>] <schema or folder> [<output>]")]
+    #[error("usage:\n{}", crate::command::USAGE)]
     Usage,
     #[error(
         "this courier was built without the editor extension; run `npm run package` in editors/vscode, then build again"
@@ -30,4 +30,6 @@ pub(crate) enum Error {
     NoSchemas(PathBuf),
     #[error("no .courier file here, so there is nothing to compile")]
     NothingToCompile,
+    #[error("courier lsp: {0}")]
+    Lsp(crate::lsp::ServerError),
 }

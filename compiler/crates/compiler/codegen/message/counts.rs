@@ -1,8 +1,9 @@
 //! Counts: how many items a list, map, string or buffer has.
 //!
-//! A count with a known maximum is a leaf in the head. One without is coded before the items
-//! as an Exp-Golomb code of order `k`: `n + 2^k` has its top bit at `top`; the code is
-//! `top - k` zero bits, a one, then the `top` bits below the top one. Small counts are short.
+//! A fixed count is not sent. Any other count with a known maximum is a leaf in the head. One
+//! without is coded before the items as an Exp-Golomb code of order `k`: `n + 2^k` has its top
+//! bit at `top`; the code is `top - k` zero bits, a one, then the `top` bits below the top one.
+//! Small counts are short.
 
 use super::BITS_PAST_CURSOR;
 use super::columns::Columns;
@@ -11,7 +12,7 @@ use super::write::{Context, WriteLocals, Writer};
 use crate::codegen::pieces::Piece;
 use crate::layout::{BytesKind, Count, NodeId, PathId, Tail};
 use crate::luau::builtins::{
-    BAND, COUNTLZ, COUNTRZ, EXTRACT, LEN, LSHIFT, MIN, READU8, READU32, RSHIFT, STRING_LEN, WRITEU32,
+    BAND, BUFFER_LEN, COUNTLZ, COUNTRZ, EXTRACT, LSHIFT, MIN, READU8, READU32, RSHIFT, STRING_LEN, WRITEU32,
 };
 use crate::luau::{BinOp, Block, ExprId, Name, Stmt, assign, increase, local, when};
 
@@ -28,11 +29,11 @@ impl<'a> Writer<'_, '_, 'a> {
                     let list = if form.columns { ast.field(list, Columns::first(emitter, element)) } else { list };
                     (path, count, "items", ast.length(list))
                 }
-                Tail::Bytes { path, count, kind: BytesKind::Text | BytesKind::Ascii } => {
+                Tail::Bytes { path, count, kind: BytesKind::String | BytesKind::Ascii } => {
                     (path, count, "bytes", ast.invoke(STRING_LEN, [emitter.read(path)]))
                 }
                 Tail::Bytes { path, count, kind: BytesKind::Buffer } => {
-                    (path, count, "bytes", ast.invoke(LEN, [emitter.read(path)]))
+                    (path, count, "bytes", ast.invoke(BUFFER_LEN, [emitter.read(path)]))
                 }
                 Tail::Map { path, count, .. } => {
                     out.extend(self.map_count(path, count, locals.counts[index], context));
@@ -129,7 +130,7 @@ impl<'a> Reader<'_, '_, 'a> {
         };
         assert!(k > 0, "a coded count has low bits for bit32.extract to take");
         let (value, window, zeros, top) = (emitter.temp('C'), emitter.temp('H'), emitter.temp('Z'), emitter.temp('N'));
-        out.push(Stmt::Local(value, Some("number".into()), None));
+        out.push(Stmt::Local { name: value, ty: Some("number".into()), value: None });
         let read = ast.invoke(READU32, [self.source(), self.cursor_byte()]);
         let low = ast.invoke(EXTRACT, [ast.name(window), ast.add(ast.name(zeros), ast.number(1)), ast.name(top)]);
         let decoded = ast.sub(ast.add(low, ast.invoke(LSHIFT, [ast.number(1), ast.name(top)])), ast.number(1u32 << k));
