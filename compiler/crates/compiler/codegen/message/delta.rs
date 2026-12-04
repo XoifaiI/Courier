@@ -334,6 +334,7 @@ impl<'a> Writer<'_, '_, 'a> {
 
     /// Writes the delta list at `path`, of `total` items, by item: each word of flags
     /// `flag_changes` kept, after the event's lists' `words_before`, then the items it flags.
+    /// Room for every flag is checked first, and each item's as it is written.
     pub(super) fn write_changed_items(
         &self,
         path: PathId,
@@ -354,11 +355,10 @@ impl<'a> Writer<'_, '_, 'a> {
         let body = vec![
             local(count, word_items(ast, first, total)),
             local(flags, ast.index(emitter.piece(Piece::DeltaWords), stored)),
-            self.room(Some(ast.name(count))),
             assign(self.cursor(), append),
             each_flagged(ast, flags, place, write_item),
         ];
-        vec![each_word(ast, word, first, total, body)]
+        vec![self.room(Some(total)), each_word(ast, word, first, total, body)]
     }
 
     /// What a delta field is compared by: a float as the step it is sent as, so a change too
@@ -476,7 +476,7 @@ impl<'a> Reader<'_, '_, 'a> {
         let body = vec![
             local(count, word_items(ast, first, total)),
             when(ast.gt(ast.add(self.cursor(), ast.name(count)), self.bit_limit()), vec![self.refuse()]),
-            local(flags, ast.invoke(BAND, [peeked, ast.hex(0xFFFF_FFFF)])),
+            local(flags, ast.invoke(BAND, [peeked, mask])),
             increase(self.cursor(), ast.name(count)),
             each_flagged(ast, flags, place, read_item),
         ];
