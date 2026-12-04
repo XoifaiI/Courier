@@ -264,7 +264,7 @@ fn attribute_detail(attribute: AttributeName) -> &'static str {
         AttributeName::Distinct => "no two items are equal",
         AttributeName::Soa => "held as a list per field, read with no table per item",
         AttributeName::View => "read an item at a time with Read(Index)",
-        AttributeName::Delta => "sends only the fields that changed",
+        AttributeName::Delta => "sends only the fields that changed, and of a list only its changed items",
         AttributeName::Hot => "sent often: a short id",
         AttributeName::Cold => "sent rarely: a long id",
         AttributeName::Weight => "how often it is sent against an event with none",

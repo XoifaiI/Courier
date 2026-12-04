@@ -63,7 +63,7 @@ frame is yeeted and your handler never sees it.
 - **Instances** | wait on parts that haven't streamed in yet
 - **Middleware** | typed per event, or on every event at once
 - **Smaller types** | `unit(0.5)` sends a direction in 2 numbers, `ascii` packs 8 characters into 7 bytes
-- **Attributes** | `@sorted` sends a list as the gaps between its items, `@delta` only the fields that changed, `@hot` gives an event a shorter id; `@soa` and `@view` skip the table per item when reading
+- **Attributes** | `@sorted` sends a list as the gaps between its items, `@delta` only the fields that changed (and of a list, only its changed items), `@hot` gives an event a shorter id; `@soa` and `@view` skip the table per item when reading
 - **Editor support** | hover an event to see its size, errors as you type; `courier vscode` installs it
 - **Watch mode** | recompiles when you save
 

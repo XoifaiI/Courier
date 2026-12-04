@@ -15,7 +15,7 @@ use crate::schema::{EnumId, Event, ListForm, Role, Side, UnionId};
 /// The version of the frame format (see the `layout` module's doc). Raise it with every change
 /// to what a frame holds or where; the schema hash covers it, so a server and a client built
 /// with two formats refuse each other when the schema binds.
-pub const WIRE_FORMAT: u32 = 5;
+pub const WIRE_FORMAT: u32 = 6;
 
 id! {
     /// A node in `Layout::nodes`.

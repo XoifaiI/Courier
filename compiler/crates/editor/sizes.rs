@@ -3,7 +3,7 @@
 //! type's size from `layout::measure`, which lays out one value of it alone, and what a field's
 //! event adds around it, such as a delta event's changed flag, from the event's own layout.
 
-use courier_compiler::layout::{self, EventLayout, Layout, Measure, Shape, Tail};
+use courier_compiler::layout::{self, EventLayout, Layout, LeafKind, Measure, Shape, Tail};
 use courier_compiler::schema::{
     Bounds, EnumId, Field, ListForm, Role, Schema, Struct, StructId, Type, TypeId, UnionId,
 };
@@ -244,41 +244,59 @@ pub(crate) fn message_layouts<'l>(schema: &Schema, layout: &'l Layout, name: &st
     matched
 }
 
-/// The bits of the `Changed` flag the layout of `message` sends its field `field` behind, when
-/// the field is one a delta event leaves out while it is unchanged; `None` for a field that is
-/// always sent.
-fn changed_flag_bits(layout: &Layout, message: &EventLayout, field: &str) -> Option<u32> {
+/// How a delta event sends a field it leaves out while it is unchanged: behind a `Changed` flag
+/// of `flag_bits`, and, for a list that may go by item, a `ByItem` flag of `by_item_bits`.
+#[derive(Clone, Copy)]
+struct DeltaSend {
+    flag_bits: u32,
+    by_item_bits: Option<u32>,
+}
+
+/// How the layout of `message` sends its field `field`, when the field is one a delta event
+/// leaves out while it is unchanged; `None` for a field that is always sent.
+fn delta_send(layout: &Layout, message: &EventLayout, field: &str) -> Option<DeltaSend> {
     let node = message.node;
     let Shape::Struct(fields) = layout.shape(layout.node(node).shape) else { return None };
     let shaped = layout.fields(fields).iter().find(|shaped| shaped.name == field)?;
     let Shape::Tail(slot) = layout.shape(shaped.shape) else { return None };
-    let Tail::Optional { present, delta: true, .. } = layout.tail(node, *slot) else { return None };
-    Some(layout.leaf(node, *present).bits)
+    let Tail::Optional { present, node: inner, delta: true, .. } = *layout.tail(node, *slot) else { return None };
+    let by_item = layout.leaves(inner).iter().find(|leaf| leaf.kind == LeafKind::ByItem);
+    Some(DeltaSend { flag_bits: layout.leaf(node, present).bits, by_item_bits: by_item.map(|leaf| leaf.bits) })
 }
 
-/// The bits of the `Changed` flag the field `field` of `owner` is sent behind, as
-/// `changed_flag_bits` says. Only an event's field can have one: the parser refuses `@delta`
-/// anywhere else.
-pub(crate) fn field_changed_flag_bits(schema: &Schema, layout: &Layout, owner: FieldOwner, field: &str) -> Option<u32> {
+/// How the field `field` of `owner` is sent, as `delta_send` says. Only an event's field can be
+/// left out: the parser refuses `@delta` anywhere else.
+fn field_delta_send(schema: &Schema, layout: &Layout, owner: FieldOwner, field: &str) -> Option<DeltaSend> {
     let FieldOwner::Event(event) = owner else { return None };
     let message = message_layouts(schema, layout, event).into_iter().next()?;
-    changed_flag_bits(layout, message, field)
+    delta_send(layout, message, field)
 }
 
-/// How a field of type `ty` is sent in its message, in words: as its type is, or after the
-/// changed flag of `flag_bits` when a delta event sends it only when it changed.
-fn sent_field_text(schema: &Schema, ty: TypeId, flag_bits: Option<u32>) -> String {
-    match flag_bits {
-        Some(flag_bits) => {
-            format!("{}; when changed, {}", sized_text(flag_bits, "changed flag"), type_text(schema, ty))
-        }
-        None => type_text(schema, ty),
+/// The bits of the `Changed` flag the field `field` of `owner` is sent behind, if a delta event
+/// leaves it out while it is unchanged.
+pub(crate) fn field_changed_flag_bits(schema: &Schema, layout: &Layout, owner: FieldOwner, field: &str) -> Option<u32> {
+    field_delta_send(schema, layout, owner, field).map(|send| send.flag_bits)
+}
+
+/// How a field of type `ty` is sent in its message, in words: as its type is, or after its
+/// changed flag when a delta event sends it only when it changed, a list that may go by item
+/// saying so.
+fn sent_field_text(schema: &Schema, ty: TypeId, delta: Option<DeltaSend>) -> String {
+    let Some(DeltaSend { flag_bits, by_item_bits }) = delta else { return type_text(schema, ty) };
+    let flag = sized_text(flag_bits, "changed flag");
+    match by_item_bits {
+        Some(by_item_bits) => format!(
+            "{flag}; when changed, {}, then {}; or, at the count last sent, a flag per item and the items that changed",
+            sized_text(by_item_bits, "by-item flag"),
+            type_text(schema, ty)
+        ),
+        None => format!("{flag}; when changed, {}", type_text(schema, ty)),
     }
 }
 
 /// How the field `field` of `owner`, of type `ty`, is sent in its message, in words.
 pub(crate) fn field_text(schema: &Schema, layout: &Layout, owner: FieldOwner, field: &str, ty: TypeId) -> String {
-    sent_field_text(schema, ty, field_changed_flag_bits(schema, layout, owner, field))
+    sent_field_text(schema, ty, field_delta_send(schema, layout, owner, field))
 }
 
 /// The fewest bits a message takes, its id included.
@@ -292,12 +310,12 @@ pub(crate) fn message_text(schema: &Schema, layout: &Layout, message: &EventLayo
     let mut field_descriptions = Vec::with_capacity(declared.fields.len());
     let mut variable_fields = Vec::new();
     for field in &declared.fields {
-        let flag_bits = changed_flag_bits(layout, message, &field.name);
+        let delta = delta_send(layout, message, &field.name);
         // A field sent only when it changed varies with it, whatever its type.
-        if flag_bits.is_some() || is_variable(schema, field.ty) {
+        if delta.is_some() || is_variable(schema, field.ty) {
             variable_fields.push(field.name.as_ref());
         }
-        field_descriptions.push(format!("- `{}`: {}", field.name, sent_field_text(schema, field.ty, flag_bits)));
+        field_descriptions.push(format!("- `{}`: {}", field.name, sent_field_text(schema, field.ty, delta)));
     }
 
     let total = message_min_bits(layout, message);
@@ -508,6 +526,26 @@ event Types from Client {
         let text = message_text(&schema, &layout, say);
         assert!(text.ends_with("; more with `Text`\n- `Text`: a length of at least 4 bits, then its bytes in the byte section\n- `Loud`: 1 bit"), "{text}");
         assert!(text.starts_with("**Say**: at least "), "{text}");
+    }
+
+    #[test]
+    fn a_delta_list_says_it_may_send_only_its_changed_items() {
+        let schema = parse("event Board from Server @delta { Scores: u16[..8], Flags: bool[..8] }").expect("parses");
+        let layout = layout::layout(&schema).expect("the schema lays out");
+        let text = |field: &str| {
+            let ty = schema.events[0].fields.iter().find(|shaped| shaped.name == field).expect("the field").ty;
+            super::field_text(&schema, &layout, FieldOwner::Event("Board"), field, ty)
+        };
+        assert_eq!(
+            text("Scores"),
+            "a 1 bit changed flag; when changed, a 1 bit by-item flag, then a list of up to 8: a 4 bit count, then \
+             16 bits per item; or, at the count last sent, a flag per item and the items that changed"
+        );
+        // A flag per bool costs what the bools do, so a list of them is sent whole.
+        assert_eq!(
+            text("Flags"),
+            "a 1 bit changed flag; when changed, a list of up to 8: a 4 bit count, then 1 bit per item"
+        );
     }
 
     #[test]
