@@ -7,14 +7,55 @@
 //! `DELTA_KEPT`, by sender. A stream goes to one receiver and frames arrive in order, over the
 //! reliable remote only, so the two agree. A writer with nothing kept sends every field, and a
 //! reader refuses a message that leaves out a field it holds nothing for.
+//!
+//! A list of values (`Schema::delta_lists`) is compared item by item. One of the count it last
+//! had may be sent by item, if its items take more than a bit (`LeafKind::ByItem`): a word of
+//! flags for each `FLAG_WORD` items, a flag set for each item that changed, then those items.
+//! The receiver starts from a copy of the list it kept and reads only the items flagged. The
+//! writer sends a list so when that takes fewer bits than every item, by the items' fewest
+//! bits; it makes the words as it compares, into `DELTA_WORDS`. Both sides keep a copy of a
+//! list, since the game may change the one it sent and a handler the one it was given.
 
-use super::read::Reader;
-use super::write::Writer;
-use crate::codegen::emitter::Emitter;
+use super::HeadCheck;
+use super::read::{ReadContext, Reader, Start};
+use super::write::{Context, Writer};
+use crate::codegen::emitter::{Binding, Emitter};
 use crate::codegen::pieces::Piece;
-use crate::layout::{Layout, NodeId, PathId, Tail};
-use crate::luau::{BinOp, Block, ExprId, Name, Stmt, TableStyle, assign, local, when};
+use crate::layout::{Codec, Layout, LeafKind, NodeId, PathId, Tail};
+use crate::luau::builtins::{BAND, COUNTRZ, LSHIFT, MIN, TABLE_CLONE};
+use crate::luau::{Ast, BinOp, Block, ExprId, Name, Stmt, TableStyle, assign, increase, local, when};
 use crate::schema::Side;
+
+/// The items a word of a by-item list's flags covers: `AppendBits` shifts a word up to 7 bits
+/// into the 32 it writes, and `Peek` holds 25 bits past the cursor. Read and written this way,
+/// a 32-item `u16` list with 2 changed wrote in 0.95 us and read in 0.50 interpreted (0.31 and
+/// 0.19 native), against 2.2 and 1.4 (0.62 and 0.33) with a flag before each item.
+const FLAG_WORD: u32 = 24;
+
+/// The words of flags of a by-item list of `total` items, one loop turn each: `word` counts
+/// from 0, and `first` is the place before the word's first item.
+fn each_word<'a>(ast: &Ast<'a>, word: Name<'a>, first: Name<'a>, total: ExprId, body: Block<'a>) -> Stmt<'a> {
+    let last_word = ast.floor_div(ast.sub(total, ast.number(1)), ast.number(FLAG_WORD));
+    let mut turn = vec![local(first, ast.mul(ast.name(word), ast.number(FLAG_WORD)))];
+    turn.extend(body);
+    Stmt::For { variable: word, from: ast.number(0), to: last_word, body: turn }
+}
+
+/// The items word `first` covers: `math.min(FLAG_WORD, total - first)`.
+fn word_items<'a>(ast: &Ast<'a>, first: Name<'a>, total: ExprId) -> ExprId {
+    ast.invoke(MIN, [ast.number(FLAG_WORD), ast.sub(total, ast.name(first))])
+}
+
+/// Each item a word of flags `flags` sets, lowest first: `place` is the item's offset in the
+/// word, and the word is cleared as it goes.
+fn each_flagged<'a>(ast: &Ast<'a>, flags: Name<'a>, place: Name<'a>, body: Block<'a>) -> Stmt<'a> {
+    let mut turn = vec![
+        local(place, ast.invoke(COUNTRZ, [ast.name(flags)])),
+        assign(ast.name(flags), ast.invoke(BAND, [ast.name(flags), ast.sub(ast.name(flags), ast.number(1))])),
+    ];
+    turn.extend(body);
+    Stmt::While { condition: ast.ne(ast.name(flags), ast.number(0)), body: turn }
+}
 
 /// A field a delta event may leave out: one of the optional tails of its event's node.
 #[derive(Clone, Copy)]
@@ -22,7 +63,15 @@ pub(super) struct DeltaField<'a> {
     /// The field's place among the tails of its event's node.
     tail: usize,
     path: PathId,
+    /// The node of the field's value.
+    node: NodeId,
     name: &'a str,
+}
+
+/// The element node of the delta list whose field's node is `node`.
+fn list_element(layout: &Layout, node: NodeId) -> NodeId {
+    let [Tail::Array { element, .. }] = *layout.tails(node) else { panic!("a delta list's node holds the list") };
+    element
 }
 
 /// The name of the delta field at `path`.
@@ -35,39 +84,90 @@ fn field_name<'a>(layout: &Layout<'a>, path: PathId) -> &'a str {
 pub(super) fn delta_fields<'a>(layout: &Layout<'a>, node: NodeId) -> Vec<DeltaField<'a>> {
     let mut fields = Vec::new();
     for (index, tail) in layout.tails(node).iter().enumerate() {
-        if let Tail::Optional { path, delta: true, .. } = *tail {
-            fields.push(DeltaField { tail: index, path, name: field_name(layout, path) });
+        if let Tail::Optional { path, node, delta: true, .. } = *tail {
+            fields.push(DeltaField { tail: index, path, node, name: field_name(layout, path) });
         }
     }
     fields
 }
 
+impl DeltaField<'_> {
+    /// Whether the field is a list, compared item by item: its node holds only the list.
+    fn is_list(&self, layout: &Layout) -> bool {
+        matches!(layout.tails(self.node), [Tail::Array { .. }])
+    }
+
+    /// Whether the field is a list that may be sent by item: its node holds a `ByItem` flag.
+    fn goes_by_item(&self, layout: &Layout) -> bool {
+        layout.leaves(self.node).iter().any(|leaf| leaf.kind == LeafKind::ByItem)
+    }
+}
+
 /// A delta field as its writer holds it, with the local that says whether it changed since the
-/// stream's last message of the event.
+/// stream's last message of the event, and the local holding what is compared and kept.
 struct ChangedField<'a> {
     field: DeltaField<'a>,
     changed: Name<'a>,
+    compared: Name<'a>,
+    list: Option<ListDelta<'a>>,
+}
+
+/// The locals of a delta list's writer: the list the stream last sent, nil when there is none,
+/// and those of sending it by item, if it may be.
+#[derive(Clone, Copy)]
+pub(super) struct ListDelta<'a> {
+    pub(super) by_item: Option<ByItem<'a>>,
+    pub(super) previous: Name<'a>,
+}
+
+/// The locals of a delta list that may be sent by item: whether it is, and how many words of
+/// `DELTA_WORDS` the event's lists before it took.
+#[derive(Clone, Copy)]
+pub(super) struct ByItem<'a> {
+    pub(super) flag: Name<'a>,
+    pub(super) words_before: Name<'a>,
 }
 
 /// The fields a delta event's writer may leave out: none when it is not a delta event.
 pub(super) struct DeltaFields<'a> {
     fields: Vec<ChangedField<'a>>,
+    /// The words of `DELTA_WORDS` the event's lists have taken so far, if one may go by item.
+    words: Option<Name<'a>>,
 }
 
 impl<'a> DeltaFields<'a> {
     /// The fields of the event whose node is `node`, each with a new local.
     pub(super) fn of(emitter: &Emitter<'_, 'a>, node: NodeId) -> DeltaFields<'a> {
-        let mut fields = Vec::new();
-        for field in delta_fields(emitter.layout, node) {
-            fields.push(ChangedField { field, changed: emitter.temp('D') });
-        }
-        DeltaFields { fields }
+        let layout = emitter.layout;
+        let fields = delta_fields(layout, node);
+        let words = fields.iter().any(|field| field.goes_by_item(layout)).then(|| emitter.temp('W'));
+        let fields = fields.into_iter().map(|field| {
+            let list = field.is_list(layout).then(|| ListDelta {
+                by_item: field
+                    .goes_by_item(layout)
+                    .then(|| ByItem { flag: emitter.temp('Y'), words_before: emitter.temp('O') }),
+                previous: emitter.temp('P'),
+            });
+            ChangedField { field, changed: emitter.temp('D'), compared: emitter.temp('K'), list }
+        });
+        DeltaFields { fields: fields.collect(), words }
     }
 
     /// The local that says whether the delta field at `path` changed.
     pub(super) fn changed(&self, path: PathId) -> Name<'a> {
         let found = self.fields.iter().find(|delta| delta.field.path == path);
         found.expect("only a delta field's tail and its Changed flag ask, and `of` gave each a local").changed
+    }
+
+    /// The locals of the delta list at `path`, if it is one.
+    pub(super) fn list(&self, path: PathId) -> Option<ListDelta<'a>> {
+        self.fields.iter().find(|delta| delta.field.path == path).and_then(|delta| delta.list)
+    }
+
+    /// The local that says whether the delta list at `path` is sent by item.
+    pub(super) fn by_item(&self, path: PathId) -> Name<'a> {
+        let list = self.list(path).and_then(|list| list.by_item);
+        list.expect("only a delta list's ByItem flag asks, and `of` gave each such list a local").flag
     }
 
     fn is_empty(&self) -> bool {
@@ -126,12 +226,153 @@ impl<'a> Writer<'_, '_, 'a> {
         }
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let mut out = previous(emitter, Piece::DeltaSent, self.stream(), self.event_name);
+        out.extend(self.delta.words.map(|words| local(words, ast.number(0))));
         let previous = ast.fixed("Previous");
-        for &ChangedField { field, changed } in &self.delta.fields {
-            let differs = ast.ne(ast.field(previous, field.name), emitter.read(field.path));
+        for &ChangedField { field, changed, compared, list } in &self.delta.fields {
+            out.push(local(compared, self.compared(field)));
+            if let Some(list) = list {
+                out.extend(self.list_changes(field, changed, compared, list));
+                continue;
+            }
+            let differs = ast.ne(ast.field(previous, field.name), ast.name(compared));
             out.push(local(changed, ast.binary(BinOp::Or, ast.eq(previous, ast.nil()), differs)));
         }
         out
+    }
+
+    /// Whether the delta list `compared` changed since the stream last sent it, and, if it may
+    /// go by item, whether it does: it has the same count, and the flags and the changed items
+    /// take fewer bits than every item, `count < unchanged * item bits`.
+    fn list_changes(
+        &self,
+        field: DeltaField<'a>,
+        changed: Name<'a>,
+        compared: Name<'a>,
+        list: ListDelta<'a>,
+    ) -> Block<'a> {
+        let ast = self.emitter.ast;
+        let previous = ast.fixed("Previous");
+        let last = ast.binary(BinOp::And, previous, ast.field(previous, field.name));
+        let count = ast.length(ast.name(compared));
+        let kept = ast.name(list.previous);
+        let boolean = |name, value| Stmt::Local { name, ty: Some("boolean".into()), value: Some(value) };
+        let mut out = vec![
+            Stmt::Local { name: list.previous, ty: Some("{ any }?".into()), value: Some(last) },
+            boolean(changed, ast.boolean(true)),
+        ];
+        let found = match list.by_item {
+            Some(by_item) => {
+                let words = self.delta.words.expect("`of` gave an event with a by-item list a word count");
+                out.push(boolean(by_item.flag, ast.boolean(false)));
+                out.push(local(by_item.words_before, ast.name(words)));
+                self.flag_changes(field, changed, compared, list.previous, by_item.flag, words)
+            }
+            None => self.count_changes(changed, compared, list.previous),
+        };
+        out.push(when(ast.binary(BinOp::And, ast.ne(kept, ast.nil()), ast.eq(ast.length(kept), count)), found));
+        out
+    }
+
+    /// Whether the list `compared` differs from `previous`, of the same count, at any place.
+    fn count_changes(&self, changed: Name<'a>, compared: Name<'a>, previous: Name<'a>) -> Block<'a> {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let (same, position) = (emitter.temp('S'), emitter.temp('I'));
+        let count = ast.length(ast.name(compared));
+        let at = |list: Name<'a>| ast.index(ast.name(list), ast.name(position));
+        let compare = Stmt::For {
+            variable: position,
+            from: ast.number(1),
+            to: count,
+            body: vec![when(ast.eq(at(compared), at(previous)), vec![increase(ast.name(same), ast.number(1))])],
+        };
+        vec![local(same, ast.number(0)), compare, assign(ast.name(changed), ast.lt(ast.name(same), count))]
+    }
+
+    /// Compares the list `compared` with `previous`, of the same count, a word of flags at a
+    /// time, each kept in `DELTA_WORDS` after the `words` before it; then whether it changed,
+    /// and whether it goes by item.
+    fn flag_changes(
+        &self,
+        field: DeltaField<'a>,
+        changed: Name<'a>,
+        compared: Name<'a>,
+        previous: Name<'a>,
+        by_item: Name<'a>,
+        words: Name<'a>,
+    ) -> Block<'a> {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let (total, differing) = (emitter.temp('C'), emitter.temp('H'));
+        let (word, first, flags, place) = (emitter.temp('Q'), emitter.temp('B'), emitter.temp('W'), emitter.temp('J'));
+        let at = |list: Name<'a>| ast.index(ast.name(list), ast.add(ast.name(first), ast.name(place)));
+        let mark = vec![
+            increase(ast.name(flags), ast.invoke(LSHIFT, [ast.number(1), ast.sub(ast.name(place), ast.number(1))])),
+            increase(ast.name(differing), ast.number(1)),
+        ];
+        let compare = Stmt::For {
+            variable: place,
+            from: ast.number(1),
+            to: word_items(ast, first, ast.name(total)),
+            body: vec![when(ast.ne(at(compared), at(previous)), mark)],
+        };
+        let keep = vec![
+            local(flags, ast.number(0)),
+            compare,
+            increase(ast.name(words), ast.number(1)),
+            assign(ast.index(emitter.piece(Piece::DeltaWords), ast.name(words)), ast.name(flags)),
+        ];
+        let item_bits = emitter.layout.node(list_element(emitter.layout, field.node)).min_bits;
+        let unchanged = ast.sub(ast.name(total), ast.name(differing));
+        let worth = ast.gt(ast.mul(unchanged, ast.number(item_bits)), ast.name(total));
+        vec![
+            local(total, ast.length(ast.name(compared))),
+            local(differing, ast.number(0)),
+            each_word(ast, word, first, ast.name(total), keep),
+            assign(ast.name(changed), ast.gt(ast.name(differing), ast.number(0))),
+            assign(ast.name(by_item), ast.binary(BinOp::And, ast.name(changed), worth)),
+        ]
+    }
+
+    /// Writes the delta list at `path`, of `total` items, by item: each word of flags
+    /// `flag_changes` kept, after the event's lists' `words_before`, then the items it flags.
+    pub(super) fn write_changed_items(
+        &self,
+        path: PathId,
+        element: NodeId,
+        total: ExprId,
+        words_before: Name<'a>,
+        context: Context,
+    ) -> Block<'a> {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let (word, first, count, flags) = (emitter.temp('Q'), emitter.temp('B'), emitter.temp('N'), emitter.temp('W'));
+        let (place, item) = (emitter.temp('J'), emitter.temp('X'));
+        emitter.bind(emitter.layout.node(element).base, Binding::Local(item));
+        let stored = ast.add(ast.add(ast.name(words_before), ast.name(word)), ast.number(1));
+        let position = ast.add(ast.add(ast.name(first), ast.name(place)), ast.number(1));
+        let mut write_item = vec![local(item, ast.index(emitter.read(path), position))];
+        write_item.extend(self.write_node(element, Context { aligned: false, ..context }, HeadCheck::Needed));
+        let append = emitter.call(Piece::AppendBits, [self.stream(), self.cursor(), ast.name(flags), ast.name(count)]);
+        let body = vec![
+            local(count, word_items(ast, first, total)),
+            local(flags, ast.index(emitter.piece(Piece::DeltaWords), stored)),
+            self.room(Some(ast.name(count))),
+            assign(self.cursor(), append),
+            each_flagged(ast, flags, place, write_item),
+        ];
+        vec![each_word(ast, word, first, total, body)]
+    }
+
+    /// What a delta field is compared by: a float as the step it is sent as, so a change too
+    /// small to reach the receiver sends nothing; anything else as it is.
+    fn compared(&self, field: DeltaField<'a>) -> ExprId {
+        let layout = self.emitter.layout;
+        let value = self.emitter.read(field.path);
+        match (layout.leaves(field.node), layout.tails(field.node)) {
+            ([leaf], []) => match leaf.kind {
+                LeafKind::Value(Codec::Float { min, step, steps }) => self.stored_float(min, step, steps, value),
+                _ => value,
+            },
+            _ => value,
+        }
     }
 
     /// Keeps what the message sent, once it is written.
@@ -139,9 +380,20 @@ impl<'a> Writer<'_, '_, 'a> {
         if self.delta.is_empty() {
             return Vec::new();
         }
-        let emitter = self.emitter;
-        let values = self.delta.fields.iter().map(|delta| (delta.field.name, emitter.read(delta.field.path)));
-        keep(emitter, Piece::DeltaSent, self.stream(), self.event_name, values)
+        let ast = self.emitter.ast;
+        // A list is kept as a copy when it changed, and as the copy kept before when not.
+        let values = self.delta.fields.iter().map(|delta| {
+            let value = match delta.list {
+                Some(list) => ast.if_else(
+                    ast.name(delta.changed),
+                    ast.invoke(TABLE_CLONE, [ast.name(delta.compared)]),
+                    ast.name(list.previous),
+                ),
+                None => ast.name(delta.compared),
+            };
+            (delta.field.name, value)
+        });
+        keep(self.emitter, Piece::DeltaSent, self.stream(), self.event_name, values)
     }
 }
 
@@ -175,16 +427,59 @@ impl<'a> Reader<'_, '_, 'a> {
     }
 
     /// Keeps the message's values of `fields`, read into the event's tail locals `tails`,
-    /// before its handler runs; nothing when `fields` is empty.
+    /// before its handler runs, a list as a copy; nothing when `fields` is empty.
     pub(super) fn delta_end(&self, event_name: &'a str, fields: &[DeltaField<'a>], tails: &[Name<'a>]) -> Block<'a> {
         if fields.is_empty() {
             return Vec::new();
         }
-        let ast = self.emitter.ast;
+        let (layout, ast) = (self.emitter.layout, self.emitter.ast);
         let mut values = Vec::new();
         for field in fields {
-            values.push((field.name, ast.name(tails[field.tail])));
+            let value = ast.name(tails[field.tail]);
+            let kept = if field.is_list(layout) { ast.invoke(TABLE_CLONE, [value]) } else { value };
+            values.push((field.name, kept));
         }
         keep(self.emitter, Piece::DeltaKept, self.delta_key(), event_name, values)
+    }
+
+    /// Reads the delta list at `path`, of `total` items, by item into the local `list`: refuses
+    /// the frame unless the sender's last message left a list of `total` items, then starts
+    /// from a copy of it and reads each word of flags and the items it flags.
+    pub(super) fn read_changed_items(
+        &self,
+        context: ReadContext<'a>,
+        path: PathId,
+        element: NodeId,
+        total: ExprId,
+        list: Name<'a>,
+        out: &mut Block<'a>,
+    ) {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let previous = ast.fixed("Previous");
+        let last = emitter.temp('P');
+        let field = ast.field(previous, field_name(emitter.layout, path));
+        let value = Some(ast.binary(BinOp::And, previous, field));
+        out.push(Stmt::Local { name: last, ty: Some("{ any }?".into()), value });
+        let kept = ast.cast(ast.name(last), "{ any }");
+        let missing = ast.binary(BinOp::Or, ast.eq(ast.name(last), ast.nil()), ast.ne(ast.length(kept), total));
+        out.push(when(missing, vec![self.refuse()]));
+        out.push(assign(ast.name(list), ast.invoke(TABLE_CLONE, [kept])));
+        let (word, first, count, flags) = (emitter.temp('Q'), emitter.temp('B'), emitter.temp('N'), emitter.temp('W'));
+        let place = emitter.temp('J');
+        let mut read_item = Vec::new();
+        let item = ReadContext { start: Start::Bit, ..context };
+        let read = self.node_read(item, element, HeadCheck::Needed, None, &mut read_item);
+        let position = ast.add(ast.add(ast.name(first), ast.name(place)), ast.number(1));
+        read_item.push(assign(ast.index(ast.name(list), position), read));
+        let peeked = emitter.call(Piece::Peek, [self.source(), self.cursor()]);
+        let mask = ast.sub(ast.invoke(LSHIFT, [ast.number(1), ast.name(count)]), ast.number(1));
+        let body = vec![
+            local(count, word_items(ast, first, total)),
+            when(ast.gt(ast.add(self.cursor(), ast.name(count)), self.bit_limit()), vec![self.refuse()]),
+            local(flags, ast.invoke(BAND, [peeked, ast.hex(0xFFFF_FFFF)])),
+            increase(self.cursor(), ast.name(count)),
+            each_flagged(ast, flags, place, read_item),
+        ];
+        out.push(each_word(ast, word, first, total, body));
     }
 }

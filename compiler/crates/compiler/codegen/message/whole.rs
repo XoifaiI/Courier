@@ -86,7 +86,10 @@ fn whole_vectors(layout: &Layout, node: NodeId) -> Vec<[LeafSlot; 3]> {
     if BUFFER_VECTORS { layout.byte_vectors(node) } else { Vec::new() }
 }
 
-/// A vector written whole: its axes, and the local that sums `vector * 0` over the list.
+/// A vector of a padded list's items, and the local that sums it over the list to check it
+/// once: `vector * 0` for one written whole, which stays zero while every component is
+/// finite; its axes' sum for one written axis by axis, which stays finite while they are, as
+/// f32s cannot add up past an f64's range.
 #[derive(Debug, Clone, Copy)]
 struct WholeVector<'a> {
     axes: [LeafSlot; 3],
@@ -130,14 +133,14 @@ impl<'a> Writer<'_, '_, 'a> {
     }
 
     /// Writes one item at `byte` and moves `byte` past it. Each vector in `vectors` is
-    /// written whole and adds `vector * 0` to its sum, which stays zero only while every
-    /// component is finite.
+    /// written whole and each in `summed` axis by axis, both adding to their sums.
     fn write_whole_item(
         &self,
         element: NodeId,
         writes: &[Direct],
         byte: Name<'a>,
         vectors: &[WholeVector<'a>],
+        summed: &[WholeVector<'a>],
         context: Context,
     ) -> Block<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
@@ -148,13 +151,22 @@ impl<'a> Writer<'_, '_, 'a> {
             let other_axis =
                 |slot: usize| vectors.iter().any(|vector| vector.axes[1..].iter().any(|axis| axis.0 as usize == slot));
             let mut out = self.early_values(element, &locals, context);
-            let scalar = |slot: usize| !first_axis(slot) && !other_axis(slot);
+            let leaves = emitter.layout.leaves(element);
+            let summed_axis =
+                |slot: usize| summed.iter().any(|vector| vector.axes.iter().any(|axis| axis.0 as usize == slot));
+            let read_in_write =
+                |slot: usize| is_raw_int(&leaves[slot]) && !first_axis(slot) && !other_axis(slot) && !summed_axis(slot);
+            let stored = |slot: usize| !first_axis(slot) && !other_axis(slot) && !read_in_write(slot);
             out.extend(self.store_leaves(
                 element,
                 &locals,
                 context,
-                Stores { include: &scalar, predeclared: &[], raw: true },
+                Stores { include: &stored, predeclared: &[], raw: true, summed: &summed_axis },
             ));
+            for vector in summed {
+                let [x, y, z] = vector.axes.map(|axis| ast.name(locals.leaves[axis.0 as usize]));
+                out.push(increase(ast.name(vector.sum), ast.add(ast.add(x, y), z)));
+            }
             for whole in vectors {
                 let vector = locals.leaves[whole.axes[0].0 as usize];
                 out.push(Stmt::Local {
@@ -164,7 +176,6 @@ impl<'a> Writer<'_, '_, 'a> {
                 });
                 out.push(increase(ast.name(whole.sum), ast.mul(ast.name(vector), ast.number(0))));
             }
-            let leaves = emitter.layout.leaves(element);
             let mut order: Vec<usize> =
                 (0..leaves.len()).filter(|slot| !other_axis(*slot) && writes[*slot] != Direct::F64High).collect();
             // Highest first: an item written from its first byte up had 64 bytes less native
@@ -174,7 +185,13 @@ impl<'a> Writer<'_, '_, 'a> {
                 let offset = leaves[slot].position / 8;
                 let at = if offset == 0 { ast.name(byte) } else { ast.add(ast.name(byte), ast.number(offset)) };
                 let write = if first_axis(slot) { WRITEVEC } else { writes[slot].write() };
-                out.push(Stmt::Call(ast.invoke(write, [self.stream(), at, ast.name(locals.leaves[slot])])));
+                let value = match leaves[slot].kind {
+                    LeafKind::Value(Codec::Int { min, .. }) if read_in_write(slot) => {
+                        ast.minus(emitter.read(leaves[slot].path), min as f64)
+                    }
+                    _ => ast.name(locals.leaves[slot]),
+                };
+                out.push(Stmt::Call(ast.invoke(write, [self.stream(), at, value])));
             }
             out.push(increase(ast.name(byte), ast.number(bytes)));
             out
@@ -191,12 +208,17 @@ impl<'a> Writer<'_, '_, 'a> {
     ) -> Block<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let byte = emitter.temp('B');
-        let vectors: Vec<WholeVector<'a>> = whole_vectors(emitter.layout, element)
-            .into_iter()
-            .map(|axes| WholeVector { axes, sum: emitter.temp('A') })
-            .collect();
+        let with_sums = |axes| WholeVector { axes, sum: emitter.temp('A') };
+        let vectors: Vec<WholeVector<'a>> = whole_vectors(emitter.layout, element).into_iter().map(with_sums).collect();
+        // Three branches an item for each vector written axis by axis took WriteVectors' 500
+        // vectors 30.2 µs interpreted and 4.6 natively; see `write_whole`'s measurement.
+        let summed: Vec<WholeVector<'a>> = if BUFFER_VECTORS {
+            Vec::new()
+        } else {
+            emitter.layout.byte_vectors(element).into_iter().map(with_sums).collect()
+        };
         let mut body = vec![items.fetch(self)];
-        body.extend(self.write_whole_item(element, writes, byte, &vectors, context));
+        body.extend(self.write_whole_item(element, writes, byte, &vectors, &summed, context));
         let mut block = vec![local(byte, ast.floor_div(self.cursor(), ast.number(8)))];
         for vector in &vectors {
             block.push(Stmt::Local {
@@ -205,11 +227,21 @@ impl<'a> Writer<'_, '_, 'a> {
                 value: Some(ast.fixed(VECTOR3_ZERO)),
             });
         }
+        for vector in &summed {
+            block.push(local(vector.sum, ast.number(0)));
+        }
         block.push(Stmt::For { variable: items.position, from: ast.number(1), to: items.total, body });
-        for vector in &vectors {
+        let message = |vector: &WholeVector<'a>| {
             let place = self.place(context, self.vector_path(element, &vector.axes));
-            let message = format!("Courier: {place} must have finite components, not NaN or infinity");
-            block.push(when(ast.ne(ast.name(vector.sum), ast.fixed(VECTOR3_ZERO)), vec![self.fail(message)]));
+            format!("Courier: {place} must have finite components, not NaN or infinity")
+        };
+        for vector in &vectors {
+            let nonfinite = ast.ne(ast.name(vector.sum), ast.fixed(VECTOR3_ZERO));
+            block.push(when(nonfinite, vec![self.fail(message(vector))]));
+        }
+        for vector in &summed {
+            let nonfinite = ast.ne(ast.sub(ast.name(vector.sum), ast.name(vector.sum)), ast.number(0));
+            block.push(when(nonfinite, vec![self.fail(message(vector))]));
         }
         let bits = emitter.layout.node(element).bits;
         vec![Stmt::Do(block), increase(self.cursor(), ast.mul(items.total, ast.number(bits)))]
@@ -240,15 +272,29 @@ impl<'a> Writer<'_, '_, 'a> {
             let back = f64::from(factor - 1 - at);
             let index = if back == 0.0 { ast.name(end) } else { ast.minus(ast.name(end), back) };
             each_word.push(local(item, ast.index(list, index)));
-            let mut stored = None;
-            each_word.extend(emitter.scope(base, || {
-                let locals = WriteLocals::new(emitter, element);
-                let mut out = self.early_values(element, &locals, context);
-                out.extend(self.store_leaves(element, &locals, context, Stores::ALL));
-                stored = Some(locals.leaves[0]);
-                out
-            }));
-            let value = ast.name(stored.expect("an item of one leaf"));
+            let leaf = emitter.layout.leaves(element)[0];
+            let value = match leaf.kind {
+                // The top item's shift drops its high bits, so it needs no mask.
+                LeafKind::Value(Codec::Int { min, .. }) if at == factor - 1 && is_raw_int(&leaf) => {
+                    let mut read = None;
+                    each_word.extend(emitter.scope(base, || {
+                        read = Some(ast.minus(emitter.read(leaf.path), min as f64));
+                        Vec::new()
+                    }));
+                    read.expect("the item's field is read in its scope")
+                }
+                _ => {
+                    let mut stored = None;
+                    each_word.extend(emitter.scope(base, || {
+                        let locals = WriteLocals::new(emitter, element);
+                        let mut out = self.early_values(element, &locals, context);
+                        out.extend(self.store_leaves(element, &locals, context, Stores::ALL));
+                        stored = Some(locals.leaves[0]);
+                        out
+                    }));
+                    ast.name(stored.expect("an item of one leaf"))
+                }
+            };
             let shift = at * bits;
             terms.push(if shift == 0 { value } else { ast.invoke(LSHIFT, [value, ast.number(shift)]) });
         }
@@ -256,7 +302,7 @@ impl<'a> Writer<'_, '_, 'a> {
         each_word.push(increase(ast.name(byte), ast.number(4)));
         emitter.bind(base, Binding::Local(items.item));
         let mut single = vec![items.fetch(self)];
-        single.extend(self.write_whole_item(element, &[write], byte, &[], context));
+        single.extend(self.write_whole_item(element, &[write], byte, &[], &[], context));
         let words = ast.floor_div(items.total, ast.number(factor));
         let done = ast.mul(words, ast.number(factor));
         vec![
@@ -284,16 +330,19 @@ impl<'a> Reader<'_, '_, 'a> {
         whole_vectors(self.emitter.layout, node)
     }
 
-    /// Reads a whole vector into `name`, refusing NaN or infinity in any component.
+    /// Reads a whole vector into `name`, refusing NaN or infinity in any component where the
+    /// reader checks values.
     pub(super) fn vector_assign(&self, context: ReadContext<'a>, leaf: &Leaf, name: Name<'a>) -> Block<'a> {
         let ast = self.emitter.ast;
         let offset = at_byte(ast, leaf.position / 8);
+        let read = assign(ast.name(name), ast.invoke(READVEC, [self.source(), offset]));
         let nonfinite = ast.mul(ast.name(name), ast.number(0));
         let check = match context.sums.vectors {
             Some(sum) => increase(ast.name(sum), nonfinite),
-            None => when(ast.ne(nonfinite, ast.fixed(VECTOR3_ZERO)), vec![self.refuse()]),
+            None if self.checks_values() => when(ast.ne(nonfinite, ast.fixed(VECTOR3_ZERO)), vec![self.refuse()]),
+            None => return vec![read],
         };
-        vec![assign(ast.name(name), ast.invoke(READVEC, [self.source(), offset])), check]
+        vec![read, check]
     }
 
     /// Reads a padded list of one-leaf items of one or two bytes four bytes at a time: one
@@ -341,7 +390,7 @@ impl<'a> Reader<'_, '_, 'a> {
             let index = if ahead == 0.0 { ast.name(end) } else { ast.minus(ast.name(end), ahead) };
             each_word.push(assign(ast.index(ast.name(list), index), value));
         }
-        if let Some(max) = leaf.check_max {
+        if let Some(max) = leaf.check_max.filter(|_| self.checks_values()) {
             let pairs: Vec<ExprId> = raws.chunks(2).map(|pair| ast.invoke(MAX, [pair[0], pair[1]])).collect();
             let highest = if let [one, two] = pairs[..] { ast.invoke(MAX, [one, two]) } else { pairs[0] };
             each_word.push(when(ast.gt(highest, ast.number(max as f64)), vec![self.refuse()]));

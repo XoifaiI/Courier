@@ -15,7 +15,7 @@ use crate::schema::{EnumId, Event, ListForm, Role, Side, UnionId};
 /// The version of the frame format (see the `layout` module's doc). Raise it with every change
 /// to what a frame holds or where; the schema hash covers it, so a server and a client built
 /// with two formats refuse each other when the schema binds.
-pub const WIRE_FORMAT: u32 = 3;
+pub const WIRE_FORMAT: u32 = 5;
 
 id! {
     /// A node in `Layout::nodes`.
@@ -74,6 +74,9 @@ pub enum LeafKind {
     /// Whether a delta event's field changed since its last message on the stream, and so is
     /// sent.
     Changed,
+    /// Whether a delta event's list, of the count it last had, sends only its changed items,
+    /// each after a flag, rather than every item.
+    ByItem,
     /// A list's count, less `min`.
     Count {
         min: u32,
@@ -140,7 +143,7 @@ pub struct Leaf {
 impl Leaf {
     /// Whether the leaf is a single bit that is true or false.
     pub fn is_flag(&self) -> bool {
-        matches!(self.kind, LeafKind::Presence | LeafKind::Changed | LeafKind::Value(Codec::Bool))
+        matches!(self.kind, LeafKind::Presence | LeafKind::Changed | LeafKind::ByItem | LeafKind::Value(Codec::Bool))
     }
 
     /// Whether the leaf has bits of its own, rather than being a digit of a group.
@@ -247,6 +250,15 @@ pub enum Tail<'a> {
         path: PathId,
         kind: InstanceKind<'a>,
     },
+    /// A float, double or full-precision vector of an event whose floats take at least
+    /// `MIN_ALIGNED_BITS`, in a node of its own that starts on a byte: the writer pads the
+    /// cursor with zero bits up to the next byte, and the value is written and read with one
+    /// buffer call per axis rather than shifted into the head's words. Such fields follow one
+    /// another, each a whole number of bytes, so only the first pads.
+    Aligned {
+        path: PathId,
+        node: NodeId,
+    },
     /// The variant's node, out of `variants`, that the `tag` leaf names.
     Union {
         path: PathId,
@@ -265,6 +277,7 @@ impl Tail<'_> {
             | Tail::Map { path, .. }
             | Tail::Bytes { path, .. }
             | Tail::Instance { path, .. }
+            | Tail::Aligned { path, .. }
             | Tail::Union { path, .. } => *path,
         }
     }
@@ -332,7 +345,7 @@ pub struct EventLayout {
     pub event: usize,
     /// Its number among its channel's events, from 1; 0 ends a frame.
     pub id: u32,
-    /// The id as sent, `code_bits` wide (see `IdCodes`).
+    /// The id as sent, `code_bits` wide (see `IdCodes`): none in a channel that sends no ids.
     pub code: u32,
     pub code_bits: u32,
     pub role: Role,
@@ -487,11 +500,11 @@ impl<'a> Layout<'a> {
         }
     }
 
-    /// The nodes directly inside a tail: an optional's, a list's item, a map's key and value, or
-    /// a union's variants.
+    /// The nodes directly inside a tail: an optional's, a list's item, a map's key and value, a
+    /// union's variants, or an aligned value's.
     fn tail_nodes(&self, tail: &Tail) -> Vec<NodeId> {
         match tail {
-            Tail::Optional { node, .. } | Tail::Array { element: node, .. } => vec![*node],
+            Tail::Optional { node, .. } | Tail::Array { element: node, .. } | Tail::Aligned { node, .. } => vec![*node],
             Tail::Map { key, value, .. } => vec![*key, *value],
             Tail::Union { variants, .. } => self.variant_nodes(variants).to_vec(),
             Tail::Bytes { .. } | Tail::Instance { .. } => Vec::new(),

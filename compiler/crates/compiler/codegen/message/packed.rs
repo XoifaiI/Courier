@@ -7,7 +7,7 @@ use super::values::Stores;
 use super::write::{Context, WriteLocals, Writer, number};
 use crate::codegen::emitter::Binding;
 use crate::codegen::pieces::Piece;
-use crate::layout::{Count, MAX_ADDED_BITS, NodeId, Tail};
+use crate::layout::{BytesKind, Count, MAX_ADDED_BITS, NodeId, Tail};
 use crate::luau::{Block, ExprId, Name, Stmt, assign, decrease, increase, local, when};
 
 /// One of the nodes side by side in a packed item, such as a map entry's key, and where it is
@@ -18,10 +18,20 @@ pub(super) struct ItemPart<'c> {
     pub(super) context: Context<'c>,
 }
 
-/// One packed item's statements, and the terms whose sum is its packed value.
+/// One packed item's statements, the terms whose sum is its packed value, and the strings and
+/// buffers it left for its loop step to copy.
 struct PackedItem<'a> {
     statements: Block<'a>,
     terms: Vec<ExprId>,
+    bytes: Vec<ItemBytes>,
+}
+
+/// A string or buffer of a packed item, `length` bytes of it to copy. `value` is read when
+/// the item is, as the item's local is bound to the next item's by the time it is copied.
+struct ItemBytes {
+    value: ExprId,
+    kind: BytesKind,
+    length: ExprId,
 }
 
 /// The items of a packed list being written.
@@ -81,30 +91,50 @@ impl<'a> Writer<'_, '_, 'a> {
         vec![Stmt::Do(block), increase(self.cursor(), ast.mul(items.total, ast.number(bits)))]
     }
 
-    /// A node's strings and buffers in a packed item, each copied below `Top` as it comes.
-    /// Gathering strings for one `table.concat` instead made a new string of them all for
-    /// every message: Bench's Strings ran 17% slower in Studio and allocated 15 KB a message.
-    fn item_strings(&self, packing: &Packing<'_, 'a>, node: NodeId, locals: &WriteLocals<'a>) -> Block<'a> {
-        let (emitter, ast) = (self.emitter, self.emitter.ast);
+    /// A node's strings and buffers in a packed item.
+    fn item_bytes(&self, node: NodeId, locals: &WriteLocals<'a>) -> Vec<ItemBytes> {
+        let emitter = self.emitter;
         let mut out = Vec::new();
         for (index, tail) in emitter.layout.tails(node).iter().enumerate() {
             let Tail::Bytes { path, count, kind } = *tail else { continue };
-            if matches!(count, Count::Fixed(0)) {
-                continue;
+            if !matches!(count, Count::Fixed(0)) {
+                out.push(ItemBytes { value: emitter.read(path), kind, length: locals.count(emitter, index, count) });
             }
-            let length = locals.count(emitter, index, count);
-            out.push(decrease(ast.fixed("Top"), length));
-            out.push(when(ast.lt(ast.fixed("Top"), ast.name(packing.lowest_top)), self.overflow()));
-            out.push(self.copy_bytes(path, kind, length));
         }
         out
     }
 
-    /// One item's statements, and the terms whose sum is its packed value.
-    fn packed_item(&self, packing: &Packing<'_, 'a>) -> PackedItem<'a> {
+    /// Copies `bytes` below `Top`, the first highest, checking once that they all fit.
+    /// Copying each as it came, one more check per string, wrote Bench's 500 strings in 26.8 µs
+    /// against 25.7 interpreted, the same natively. Gathering strings for one `table.concat`
+    /// made a new string of them all for every message: Bench's Strings ran 17% slower in
+    /// Studio and allocated 15 KB a message.
+    fn copy_strings(&self, packing: &Packing<'_, 'a>, bytes: &[ItemBytes]) -> Block<'a> {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let Some((last, earlier)) = bytes.split_last() else { return Vec::new() };
+        let top = ast.fixed("Top");
+        let fits = when(ast.lt(top, ast.name(packing.lowest_top)), self.overflow());
+        let copy_last = self.copy_bytes_at(last.value, last.kind, last.length, top);
+        if earlier.is_empty() {
+            return vec![decrease(top, last.length), fits, copy_last];
+        }
+        let at = emitter.temp('E');
+        let mut out = vec![local(at, top), decrease(top, ast.sum(bytes.iter().map(|each| each.length))), fits];
+        for each in earlier {
+            out.push(decrease(ast.name(at), each.length));
+            out.push(self.copy_bytes_at(each.value, each.kind, each.length, ast.name(at)));
+        }
+        out.push(copy_last);
+        out
+    }
+
+    /// One item's statements, and the terms whose sum is its packed value. Its strings are
+    /// copied in its statements unless `left` asks for them to be left to the caller.
+    fn packed_item(&self, packing: &Packing<'_, 'a>, left: bool) -> PackedItem<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let mut item = Vec::new();
         let mut terms = Vec::new();
+        let mut bytes = Vec::new();
         let mut shift = 0;
         for &ItemPart { node, context } in packing.parts {
             let node_bits = emitter.layout.node(node).bits;
@@ -119,12 +149,16 @@ impl<'a> Writer<'_, '_, 'a> {
                     let weight = (1u64 << shift) as f64;
                     terms.push(if shift == 0 { ast.name(value) } else { ast.mul(ast.name(value), ast.number(weight)) });
                 }
-                out.extend(self.item_strings(packing, node, &locals));
+                bytes.extend(self.item_bytes(node, &locals));
                 out
             }));
             shift += node_bits;
         }
-        PackedItem { statements: item, terms }
+        if !left {
+            item.extend(self.copy_strings(packing, &bytes));
+            bytes.clear();
+        }
+        PackedItem { statements: item, terms, bytes }
     }
 
     /// A list of items of `bits` each, `items_per_step` of them per loop step, summed before they
@@ -144,6 +178,7 @@ impl<'a> Writer<'_, '_, 'a> {
         let step = emitter.temp('P');
         let mut body = Vec::new();
         let mut words = Vec::new();
+        let mut bytes = Vec::new();
         for at in 0..factor {
             let each = emitter.temp('X');
             emitter.bind(base, Binding::Local(each));
@@ -151,12 +186,14 @@ impl<'a> Writer<'_, '_, 'a> {
             let last = ast.mul(ast.name(step), ast.number(factor));
             let index = if back == 0.0 { last } else { ast.minus(last, back) };
             body.push(local(each, ast.index(emitter.read(items.path), index)));
-            let item = self.packed_item(packing);
+            let item = self.packed_item(packing, true);
             body.extend(item.statements);
+            bytes.extend(item.bytes);
             let value = ast.sum(item.terms);
             let weight = (1u64 << (at * bits)) as f64;
             words.push(if at == 0 { value } else { ast.mul(value, ast.number(weight)) });
         }
+        body.extend(self.copy_strings(packing, &bytes));
         emitter.bind(base, Binding::Local(items.item));
         let span = factor * bits;
         body.extend(word.add(self, ast.sum(words), ast.number((1u64 << span) as f64), ast.number(span)));
@@ -189,7 +226,7 @@ impl<'a> Writer<'_, '_, 'a> {
         let end = emitter.temp('H');
         let word = Accumulator::new(self);
         let packing = Packing { parts, lowest_top: emitter.temp('F') };
-        let PackedItem { statements: mut item, terms } = self.packed_item(&packing);
+        let PackedItem { statements: mut item, terms, .. } = self.packed_item(&packing, false);
 
         let mut out = vec![
             local(end, ast.add(self.cursor(), ast.mul(total, ast.number(bits)))),

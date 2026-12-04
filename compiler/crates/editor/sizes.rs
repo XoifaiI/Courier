@@ -1,10 +1,14 @@
 //! How each type and message is sent, in words: the size text hover, inlay hints and completion
-//! show. It is worked out by the compiler's layout, so it matches what courier builds.
+//! show. Every number in it comes from the compiler's layout, so it matches what courier builds: a
+//! type's size from `layout::measure`, which lays out one value of it alone, and what a field's
+//! event adds around it, such as a delta event's changed flag, from the event's own layout.
 
-use courier_compiler::layout::{self, EventLayout, Layout, Measure};
+use courier_compiler::layout::{self, EventLayout, Layout, Measure, Shape, Tail};
 use courier_compiler::schema::{
-    Bounds, EnumId, Field, ListForm, Role, Schema, Struct, StructId, Type, TypeId, UnionId, Variant,
+    Bounds, EnumId, Field, ListForm, Role, Schema, Struct, StructId, Type, TypeId, UnionId,
 };
+
+use crate::declarations::FieldOwner;
 
 /// Hover lists an enum's values when it has at most this many.
 const MAX_LISTED_ENUM_VALUES: usize = 8;
@@ -18,6 +22,17 @@ enum DeclaredType {
     Struct(StructId),
     Union(UnionId),
     Enum(EnumId),
+}
+
+impl DeclaredType {
+    /// The type a field of this declared type has.
+    fn ty(self) -> Type<'static> {
+        match self {
+            DeclaredType::Struct(id) => Type::Struct(id),
+            DeclaredType::Union(id) => Type::Union(id),
+            DeclaredType::Enum(id) => Type::Enum(id),
+        }
+    }
 }
 
 /// `a` or `an`, whichever goes before `number` read aloud in English: `an` before 8, 80 and the
@@ -83,22 +98,39 @@ fn quoted_list(names: &[&str]) -> String {
     }
 }
 
-/// The names of the fields whose size varies.
-fn variable_field_names<'f>(schema: &Schema, fields: &'f [Field]) -> Vec<&'f str> {
-    fields
-        .iter()
-        .filter(|field| layout::measure(schema, field.ty).is_ok_and(|measured| measured.variable))
-        .map(|field| field.name.as_ref())
-        .collect()
+/// Whether the size of a value of `ty`, laid out alone, depends on the value.
+fn is_variable(schema: &Schema, ty: TypeId) -> bool {
+    layout::measure(schema, ty).is_ok_and(|measured| measured.variable)
 }
 
-/// How a list or map with these bounds is sent, given how its items are.
-fn collection_text(noun: &str, bits: u32, bounds: Bounds, items: &str) -> String {
+/// The names of the fields whose size varies.
+fn variable_field_names<'f>(schema: &Schema, fields: &'f [Field]) -> Vec<&'f str> {
+    fields.iter().filter(|field| is_variable(schema, field.ty)).map(|field| field.name.as_ref()).collect()
+}
+
+/// How a list or map with these bounds is sent, given how its items are. `measured` is the
+/// collection's: its head holds only the count, and with no bound its fewest bits are those of the
+/// shortest coded count, for no items.
+fn collection_text(noun: &str, measured: Measure, bounds: Bounds, items: &str) -> String {
+    let count = sized_text(measured.bits, "count");
     match bounds.max {
         Some(max) if max == bounds.min => format!("a {noun} of exactly {max}: {items}"),
-        Some(max) => format!("a {noun} of up to {max}: {}, then {items}", sized_text(bits, "count")),
-        None => format!("a {noun} with no bound: a count of at least 3 bits, then {items}"),
+        Some(max) if bounds.min > 0 => format!("a {noun} of {} to {max}: {count}, then {items}", bounds.min),
+        Some(max) => format!("a {noun} of up to {max}: {count}, then {items}"),
+        None => {
+            let count_bits = bits_text(measured.min_bits);
+            format!("a {noun} with no bound: a count of at least {count_bits}, then {items}")
+        }
     }
+}
+
+/// Whether the layout pads a list of a fixed count: it starts on a byte, after up to 7 bits of
+/// padding. The measure does not say so, but it shows: a fixed list that is not sorted varies in
+/// size only when its items do or when it is padded, so one that varies while its items do not
+/// is padded. (A chunked list measures no size per item, and is never padded.)
+fn is_padded(bounds: Bounds, form: ListForm, measured: Measure) -> bool {
+    let is_fixed = bounds.fixed().is_some();
+    is_fixed && !form.sorted && measured.per_item.is_some() && measured.variable && !measured.item_varies
 }
 
 /// How a list's items are sent. The layout measures each item of a plain list; a sorted list is
@@ -119,18 +151,23 @@ pub(crate) fn type_text(schema: &Schema, ty: TypeId) -> String {
     let Measure { bits, min_bits, variable, per_item, item_varies } = measured;
     match schema.ty(ty) {
         &Type::Array { bounds, form, .. } => {
-            collection_text("list", bits, bounds, &list_items_text(form, per_item, item_varies))
+            let mut items = list_items_text(form, per_item, item_varies);
+            if is_padded(bounds, form, measured) {
+                items.push_str(", starting on a byte");
+            }
+            collection_text("list", measured, bounds, &items)
         }
         &Type::Map { bounds, .. } => {
             let entry_bits = per_item.expect("the layout measures each entry of a map");
             let items = format!("{} per entry", Size::new(entry_bits, item_varies).text());
-            collection_text("map", bits, bounds, &items)
+            collection_text("map", measured, bounds, &items)
         }
+        // With no bound, the fewest bits are those of the shortest coded length, for no bytes.
         Type::String(bounds) | Type::Buffer(bounds) => match bounds.max {
             Some(1) if bounds.min == 1 => "exactly 1 byte, in the byte section".to_string(),
             Some(max) if max == bounds.min => format!("exactly {max} bytes, in the byte section"),
             Some(_) => format!("{}, then its bytes in the byte section", sized_text(bits, "length")),
-            None => "a length of at least 4 bits, then its bytes in the byte section".to_string(),
+            None => format!("a length of at least {}, then its bytes in the byte section", bits_text(min_bits)),
         },
         Type::Ascii(bounds) => match bounds.max {
             // Seven bits fit in one byte.
@@ -139,12 +176,18 @@ pub(crate) fn type_text(schema: &Schema, ty: TypeId) -> String {
                 format!("exactly {max} characters in {} bytes, in the byte section", layout::ascii_bytes(max))
             }
             Some(_) => format!("{}, then 7 bits a character in the byte section", sized_text(bits, "length")),
-            None => "a length of at least 4 bits, then 7 bits a character in the byte section".to_string(),
+            None => {
+                format!("a length of at least {}, then 7 bits a character in the byte section", bits_text(min_bits))
+            }
         },
         Type::Instance { .. } | Type::Handle => "no bits; it is sent beside the frame as an InstanceHandle".to_string(),
         Type::Union(_) => format!("{}, then the chosen variant's fields", sized_text(bits, "variant tag")),
         Type::Optional(inner) if matches!(schema.ty(*inner), Type::Union(_)) => {
             format!("{}, 0 for nil, then the chosen variant's fields", sized_text(bits, "variant tag"))
+        }
+        // The layout keeps nil as one more value of the enum's tag, not as a presence bit.
+        Type::Optional(inner) if let Type::Enum(id) = schema.ty(*inner) => {
+            format!("{}, nil or one of {} names", bits_text(bits), schema.enumeration(*id).values.len())
         }
         Type::Optional(inner) => format!("a presence bit; when present, {}", type_text(schema, *inner)),
         Type::Enum(id) => format!("{}, one of {} names", bits_text(bits), schema.enumeration(*id).values.len()),
@@ -182,32 +225,6 @@ fn field_lines(schema: &Schema, fields: &[Field]) -> Vec<String> {
     fields.iter().map(|field| format!("- `{}`: {}", field.name, type_text(schema, field.ty))).collect()
 }
 
-/// The fewest bits a message takes, its id included.
-pub(crate) fn message_min_bits(layout: &Layout, message: &EventLayout) -> u32 {
-    layout.node(message.node).min_bits
-}
-
-/// Hover text for one message: its size, then a line per field.
-pub(crate) fn message_text(schema: &Schema, layout: &Layout, message: &EventLayout) -> String {
-    let declared = &schema.events[message.event];
-    let total = message_min_bits(layout, message);
-    let id_text = format!("the {} bit id included", message.code_bits);
-    let mut lines = if layout::varies(layout, message.node) {
-        let variable_fields = variable_field_names(schema, &declared.fields);
-        let variable_fields =
-            if variable_fields.is_empty() { "its fields".to_string() } else { quoted_list(&variable_fields) };
-        vec![format!(
-            "**{}**: at least {} per message, {id_text}; more with {variable_fields}",
-            declared.name,
-            bits_text(total)
-        )]
-    } else {
-        vec![format!("**{}**: {} per message ({}), {id_text}", declared.name, bits_text(total), bytes_text(total))]
-    };
-    lines.extend(field_lines(schema, &declared.fields));
-    lines.join("\n")
-}
-
 /// The laid out messages of the event or function called `name`; a function's request comes
 /// before its reply.
 pub(crate) fn message_layouts<'l>(schema: &Schema, layout: &'l Layout, name: &str) -> Vec<&'l EventLayout> {
@@ -227,6 +244,89 @@ pub(crate) fn message_layouts<'l>(schema: &Schema, layout: &'l Layout, name: &st
     matched
 }
 
+/// The bits of the `Changed` flag the layout of `message` sends its field `field` behind, when
+/// the field is one a delta event leaves out while it is unchanged; `None` for a field that is
+/// always sent.
+fn changed_flag_bits(layout: &Layout, message: &EventLayout, field: &str) -> Option<u32> {
+    let node = message.node;
+    let Shape::Struct(fields) = layout.shape(layout.node(node).shape) else { return None };
+    let shaped = layout.fields(fields).iter().find(|shaped| shaped.name == field)?;
+    let Shape::Tail(slot) = layout.shape(shaped.shape) else { return None };
+    let Tail::Optional { present, delta: true, .. } = layout.tail(node, *slot) else { return None };
+    Some(layout.leaf(node, *present).bits)
+}
+
+/// The bits of the `Changed` flag the field `field` of `owner` is sent behind, as
+/// `changed_flag_bits` says. Only an event's field can have one: the parser refuses `@delta`
+/// anywhere else.
+pub(crate) fn field_changed_flag_bits(schema: &Schema, layout: &Layout, owner: FieldOwner, field: &str) -> Option<u32> {
+    let FieldOwner::Event(event) = owner else { return None };
+    let message = message_layouts(schema, layout, event).into_iter().next()?;
+    changed_flag_bits(layout, message, field)
+}
+
+/// How a field of type `ty` is sent in its message, in words: as its type is, or after the
+/// changed flag of `flag_bits` when a delta event sends it only when it changed.
+fn sent_field_text(schema: &Schema, ty: TypeId, flag_bits: Option<u32>) -> String {
+    match flag_bits {
+        Some(flag_bits) => {
+            format!("{}; when changed, {}", sized_text(flag_bits, "changed flag"), type_text(schema, ty))
+        }
+        None => type_text(schema, ty),
+    }
+}
+
+/// How the field `field` of `owner`, of type `ty`, is sent in its message, in words.
+pub(crate) fn field_text(schema: &Schema, layout: &Layout, owner: FieldOwner, field: &str, ty: TypeId) -> String {
+    sent_field_text(schema, ty, field_changed_flag_bits(schema, layout, owner, field))
+}
+
+/// The fewest bits a message takes, its id included.
+pub(crate) fn message_min_bits(layout: &Layout, message: &EventLayout) -> u32 {
+    layout.node(message.node).min_bits
+}
+
+/// Hover text for one message: its size, then a line per field.
+pub(crate) fn message_text(schema: &Schema, layout: &Layout, message: &EventLayout) -> String {
+    let declared = &schema.events[message.event];
+    let mut field_descriptions = Vec::with_capacity(declared.fields.len());
+    let mut variable_fields = Vec::new();
+    for field in &declared.fields {
+        let flag_bits = changed_flag_bits(layout, message, &field.name);
+        // A field sent only when it changed varies with it, whatever its type.
+        if flag_bits.is_some() || is_variable(schema, field.ty) {
+            variable_fields.push(field.name.as_ref());
+        }
+        field_descriptions.push(format!("- `{}`: {}", field.name, sent_field_text(schema, field.ty, flag_bits)));
+    }
+
+    let total = message_min_bits(layout, message);
+    let id_text = match message.code_bits {
+        0 => "with no id, as no other event shares its remote".to_string(),
+        bits => format!("the {bits} bit id included"),
+    };
+    // An event's floats on bytes after its head take up to 7 bits of padding before them.
+    let aligned = layout.tails(message.node).iter().any(|tail| matches!(tail, Tail::Aligned { .. }));
+    let mut lines = if aligned && variable_fields.is_empty() {
+        vec![format!(
+            "**{}**: {total} to {} per message, {id_text}; up to 7 bits before its floats put them on a byte",
+            declared.name,
+            bits_text(total + 7)
+        )]
+    } else if layout::varies(layout, message.node) {
+        let mut more =
+            if variable_fields.is_empty() { "its fields".to_string() } else { quoted_list(&variable_fields) };
+        if aligned {
+            more.push_str(" and the up to 7 bits before its floats");
+        }
+        vec![format!("**{}**: at least {} per message, {id_text}; more with {more}", declared.name, bits_text(total))]
+    } else {
+        vec![format!("**{}**: {} per message ({}), {id_text}", declared.name, bits_text(total), bytes_text(total))]
+    };
+    lines.extend(field_descriptions);
+    lines.join("\n")
+}
+
 /// The struct, union or enum called `name`.
 fn find_declared_type(schema: &Schema, name: &str) -> Option<DeclaredType> {
     if let Some(index) = schema.structs.iter().position(|declared| declared.name == name) {
@@ -239,43 +339,61 @@ fn find_declared_type(schema: &Schema, name: &str) -> Option<DeclaredType> {
     Some(DeclaredType::Enum(EnumId(index as u32)))
 }
 
-/// How a value of `ty` is sent, for a type the schema may not have interned yet. Describing a
-/// type needs its id, which interning gives, so it is interned in `copy`, a copy of the schema.
-fn interned_type_text<'s>(mut copy: Schema<'s>, ty: Type<'s>) -> String {
-    let id = copy.intern(ty);
-    type_text(&copy, id)
+/// Gives every declared struct, union and enum a type id, so the layout can measure it by one
+/// even when no field uses it. Interning only adds to `Schema::types`, so the events lay out as
+/// before. Call it once, after parsing, before `declaration_size` or `declaration_text`.
+pub(crate) fn intern_declared_types(schema: &mut Schema) {
+    for index in 0..schema.structs.len() {
+        schema.intern(Type::Struct(StructId(index as u32)));
+    }
+    for index in 0..schema.unions.len() {
+        schema.intern(Type::Union(UnionId(index as u32)));
+    }
+    for index in 0..schema.enums.len() {
+        schema.intern(Type::Enum(EnumId(index as u32)));
+    }
 }
 
 /// How a value of the declared type is sent.
+///
+/// # Panics
+///
+/// When the type has no id: `intern_declared_types` gives every declared type one.
 fn declared_size(schema: &Schema, declared: DeclaredType) -> String {
-    let ty = match declared {
-        DeclaredType::Struct(id) => Type::Struct(id),
-        DeclaredType::Union(id) => Type::Union(id),
-        DeclaredType::Enum(id) => Type::Enum(id),
-    };
-    interned_type_text(schema.clone(), ty)
+    let ty = declared.ty();
+    let index = schema.types.iter().position(|existing| *existing == ty);
+    let index = index.expect("call intern_declared_types on the schema before asking for a declared type's size");
+    type_text(schema, TypeId(index as u32))
 }
 
 /// How the struct, union or enum called `name` is sent, as its hover text starts: `24 bits`.
+/// The schema has been through `intern_declared_types`.
 pub(crate) fn declaration_size(schema: &Schema, name: &str) -> Option<String> {
     let declared = find_declared_type(schema, name)?;
     Some(declared_size(schema, declared))
 }
 
-/// A markdown list item for a union's variant, saying how its fields are sent. They are described
-/// as a struct of them, added to a copy of the schema.
-fn variant_line(schema: &Schema, variant: &Variant) -> String {
-    if variant.fields.is_empty() {
-        return format!("- `{}`: no fields", variant.name);
-    }
+/// A markdown list item per variant of the union, saying how its fields are sent. A variant's
+/// fields are measured as a struct of them, and a variant is no struct of the schema, so each is
+/// added to one copy of it.
+fn variant_lines(schema: &Schema, union: UnionId) -> Vec<String> {
     let mut copy = schema.clone();
-    let variant_struct = StructId(copy.structs.len() as u32);
-    copy.structs.push(Struct { name: variant.name.clone(), fields: variant.fields.clone() });
-    format!("- `{}`: {}", variant.name, interned_type_text(copy, Type::Struct(variant_struct)))
+    let mut lines = Vec::new();
+    for variant in &schema.union(union).variants {
+        if variant.fields.is_empty() {
+            lines.push(format!("- `{}`: no fields", variant.name));
+            continue;
+        }
+        let variant_struct = StructId(copy.structs.len() as u32);
+        copy.structs.push(Struct { name: variant.name.clone(), fields: variant.fields.clone() });
+        let ty = copy.intern(Type::Struct(variant_struct));
+        lines.push(format!("- `{}`: {}", variant.name, type_text(&copy, ty)));
+    }
+    lines
 }
 
 /// Hover text for the struct, union or enum called `name`: its size, then its fields, its
-/// variants or its values.
+/// variants or its values. The schema has been through `intern_declared_types`.
 pub(crate) fn declaration_text(schema: &Schema, name: &str) -> Option<String> {
     let declared = find_declared_type(schema, name)?;
     let heading = format!("**{name}**: {}", declared_size(schema, declared));
@@ -287,9 +405,7 @@ pub(crate) fn declaration_text(schema: &Schema, name: &str) -> Option<String> {
         }
         DeclaredType::Union(id) => {
             let mut lines = vec![heading];
-            for variant in &schema.union(id).variants {
-                lines.push(variant_line(schema, variant));
-            }
+            lines.extend(variant_lines(schema, id));
             lines.join("\n")
         }
         DeclaredType::Enum(id) => {
@@ -316,6 +432,7 @@ struct Point { X: u8, Y: u8 }
 union Shape { Dot { Size: u8 }, Line }
 event Hit from Server { Damage: u8 }
 event Say from Client { Text: string, Loud: bool }
+event Aim from Client unreliable { At: vector, Turn: f32 }
 event Types from Client {
     Byte: u8, Flag: bool, Maybe: u8?, Upto: u8[..10], Four: u8[4], Any: u8[],
     Fixed: string(4), One: string(1), Short: string(..30), Long: string, Kind: Weapon,
@@ -365,7 +482,8 @@ event Types from Client {
 
     #[test]
     fn a_declaration_says_its_size_then_each_part() {
-        let schema = parse(SCHEMA).expect("the schema parses");
+        let mut schema = parse(SCHEMA).expect("the schema parses");
+        intern_declared_types(&mut schema);
         let text = |name| declaration_text(&schema, name).expect("a declaration");
         assert_eq!(text("Point"), "**Point**: 16 bits\n- `X`: 8 bits\n- `Y`: 8 bits");
         assert_eq!(
@@ -378,17 +496,30 @@ event Types from Client {
     }
 
     #[test]
-    fn a_message_says_its_size_with_its_id_then_each_field() {
+    fn a_message_says_its_size_and_id_then_each_field() {
         let schema = parse(SCHEMA).expect("the schema parses");
         let layout = layout::layout(&schema).expect("the schema lays out");
         let [hit] = message_layouts(&schema, &layout, "Hit")[..] else { panic!("one message") };
         assert_eq!(
             message_text(&schema, &layout, hit),
-            "**Hit**: 9 bits per message (1.1 bytes), the 1 bit id included\n- `Damage`: 8 bits"
+            "**Hit**: 8 bits per message (1 byte), with no id, as no other event shares its remote\n- `Damage`: 8 bits"
         );
         let [say] = message_layouts(&schema, &layout, "Say")[..] else { panic!("one message") };
         let text = message_text(&schema, &layout, say);
         assert!(text.ends_with("; more with `Text`\n- `Text`: a length of at least 4 bits, then its bytes in the byte section\n- `Loud`: 1 bit"), "{text}");
         assert!(text.starts_with("**Say**: at least "), "{text}");
+    }
+
+    #[test]
+    fn a_message_of_aligned_floats_says_the_padding_before_them() {
+        let schema = parse(SCHEMA).expect("the schema parses");
+        let layout = layout::layout(&schema).expect("the schema lays out");
+        let [aim] = message_layouts(&schema, &layout, "Aim")[..] else { panic!("one message") };
+        assert_eq!(
+            message_text(&schema, &layout, aim),
+            "**Aim**: 128 to 135 bits per message, with no id, as no other event shares its remote; up to 7 bits before its floats put them on a byte
+- `At`: 96 bits
+- `Turn`: 32 bits"
+        );
     }
 }

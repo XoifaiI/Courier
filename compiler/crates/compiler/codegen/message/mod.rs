@@ -17,6 +17,7 @@
 //! one kind of value or list, with its write beside its read.
 
 mod accumulator;
+mod aligned;
 mod arrays;
 mod bools;
 mod bytes;
@@ -40,7 +41,7 @@ mod whole;
 mod write;
 
 pub use chunks::chunk_tables;
-pub use frame::ChannelNames;
+pub use frame::{ChannelNames, deliver_function};
 pub use read::Reader;
 pub use write::{writer, writer_name};
 

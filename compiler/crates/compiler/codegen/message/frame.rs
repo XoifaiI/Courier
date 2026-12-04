@@ -8,6 +8,7 @@
 
 use std::ops::Range;
 
+use super::aligned::{aligned_cursor, aligned_run, is_sized, past_aligned, run_bits};
 use super::groups::GroupReads;
 use super::head::FirstWord;
 use super::read::{ReadContext, Reader, reader_name};
@@ -16,9 +17,11 @@ use super::values::{Limit, LimitRun, any_non_finite};
 use crate::codegen::declarations::handler_names;
 use crate::codegen::luau_types::sender_type;
 use crate::codegen::options::{Mode, Storage};
-use crate::codegen::pieces::Piece;
+use crate::codegen::pieces::{Piece, read_pad};
 use crate::layout::{Channel, Codec, EventLayout, IdCode, LeafKind, LeafSlot, Remote, mask};
-use crate::luau::builtins::{BAND, BUFFER_COPY, BUFFER_CREATE, BUFFER_FILL, BUFFER_LEN, MAX, READU32, RSHIFT};
+use crate::luau::builtins::{
+    BAND, BUFFER_COPY, BUFFER_CREATE, BUFFER_FILL, BUFFER_LEN, MAX, READU32, RSHIFT, WRITEF64, WRITEU32,
+};
 use crate::luau::{
     BinOp, Block, Branch, Compile, Entry, ExprId, Name, Stmt, TableStyle, TypedName, assign, increase, local, when,
     when_else,
@@ -30,6 +33,11 @@ use crate::schema::{DEFAULT_WEIGHT, Role, Side};
 /// alive otherwise. The buffer doubles as it grows, so a kept one is at most twice this. The
 /// frame's length is tested, not the buffer's: `buffer.len` added 12 ns to every frame.
 const KEPT_SCRATCH_FRAME: u32 = 65536;
+
+/// The largest `READ_PAD` a server writes as zero words rather than with `buffer.fill`. A
+/// server runs native, where five stores read a frame of one 25-byte message in 108 ns against
+/// 130; interpreted, as a Windows client runs, they took 4% longer, so clients keep the fill.
+const MAX_STRAIGHT_PAD: u32 = 64;
 
 /// What a channel's generated function and table are called.
 pub struct ChannelNames {
@@ -50,6 +58,18 @@ impl ChannelNames {
             (Side::Server, Remote::Unreliable) => ("ReadUnreliableOnClient", "UNRELIABLE_ON_CLIENT_IDS"),
         };
         ChannelNames { reader, ids }
+    }
+}
+
+/// The runtime function that delivers a message of `values` values: its local in the module and
+/// its name in the runtime. Up to three values each count has its own, which takes them as named
+/// parameters rather than `Deliver`'s varargs: 13 ns a message less natively, 16 interpreted.
+pub fn deliver_function(values: usize) -> (&'static str, &'static str) {
+    match values {
+        1 => ("DELIVER1", "Deliver1"),
+        2 => ("DELIVER2", "Deliver2"),
+        3 => ("DELIVER3", "Deliver3"),
+        _ => ("DELIVER", "Deliver"),
     }
 }
 
@@ -96,9 +116,12 @@ impl<'a> Reader<'_, '_, 'a> {
             // The runtime's Deliver runs the handler, through the record if the message has
             // middleware: a record is made by the first middleware, so most messages have none.
             (Mode::Api, Role::Message) => {
+                let fields = emitter.schema.events[event.event].fields.len();
+                assert_eq!(values.len(), fields, "a message delivers one value per field, as the API binds");
+                let (function, _) = deliver_function(values.len());
                 let mut arguments = vec![record(), ast.fixed("Handler"), peer()];
                 arguments.extend(values);
-                call_handler(ast.invoke("DELIVER", arguments))
+                call_handler(ast.invoke(function, arguments))
             }
             (Mode::Api, Role::Request(_)) => {
                 let mut arguments = vec![handler(), peer()];
@@ -118,19 +141,33 @@ impl<'a> Reader<'_, '_, 'a> {
     /// Whether an event is read inline in the frame loop: it has no tails, and its head is not
     /// split into segments (`is_wide`). A head of many words short of that stays inline: reading
     /// Bench's 7-word Input with a reader of its own took 156 to 168 ns a message, and
-    /// KitchenSink's 35-field WideEvent was no faster out of line.
+    /// KitchenSink's 35-field WideEvent was no faster out of line. Every such event is inline,
+    /// however many: a frame of 20 small events in turn read 23 to 31% slower with only the 8
+    /// heaviest inline.
     fn is_inline(&self, event: &EventLayout) -> bool {
-        self.emitter.layout.tails(event.node).is_empty() && !is_wide(self.emitter.layout, event.node)
+        let layout = self.emitter.layout;
+        (layout.tails(event.node).is_empty() || is_sized(layout, event.node)) && !is_wide(layout, event.node)
     }
 
-    /// Reads a small event in the loop, its id and head in the words the loop already read.
-    fn read_inline(&self, event: &EventLayout) -> Block<'a> {
+    /// Reads a small event in the loop, its id and head in the words the loop already read,
+    /// then its aligned floats if it has them. `room_checked`: the loop's condition already
+    /// checked the head fits, as it does for a channel's lone event when no ids are sent.
+    fn read_inline(&self, event: &EventLayout, room_checked: bool) -> Block<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let context = ReadContext::default();
         let node = event.node;
         let bits = emitter.layout.node(node).bits;
-        let mut out =
-            vec![when(ast.gt(ast.add(self.cursor(), ast.number(bits)), self.bit_limit()), self.refuse_in_loop())];
+        let mut out = Vec::new();
+        // The aligned floats' room check covers the head before them.
+        let aligned = aligned_run(emitter.layout, node, 0);
+        let start = emitter.temp('A');
+        if !aligned.is_empty() {
+            out.push(local(start, aligned_cursor(ast, bits)));
+            let end = ast.add(ast.name(start), ast.number(run_bits(emitter.layout, &aligned)));
+            out.push(when(ast.gt(end, self.bit_limit()), self.refuse_in_loop()));
+        } else if !room_checked {
+            out.push(when(ast.gt(ast.add(self.cursor(), ast.number(bits)), self.bit_limit()), self.refuse_in_loop()));
+        }
         out.extend(self.load_head(context, node, FirstWord::Loaded));
         let leaves = emitter.layout.leaves(node);
         let extract = |slot: LeafSlot| self.extract(context, &leaves[slot.0 as usize]);
@@ -171,9 +208,15 @@ impl<'a> Reader<'_, '_, 'a> {
                 let low = *values.last().expect("a double's low word comes first");
                 let high = emitter.temp('V');
                 checks.push(local(high, self.extract(context, leaf)));
-                let refused = self.non_finite_double(ast.name(high));
-                checks.push(when(refused, self.refuse_in_loop()));
+                if self.checks_values() {
+                    let refused = self.non_finite_double(ast.name(high));
+                    checks.push(when(refused, self.refuse_in_loop()));
+                }
                 values.push(self.emitter.call(Piece::BitsF64, [low, ast.name(high)]));
+                continue;
+            }
+            if !self.checks_values() {
+                values.push(self.leaf_value(context, leaf, self.extract(context, leaf)));
                 continue;
             }
             let stored = emitter.temp('V');
@@ -209,9 +252,19 @@ impl<'a> Reader<'_, '_, 'a> {
         }
         out.extend(checks);
         out.extend(reads);
-        let arguments = self.field_values(node, &values, &[], &[]);
+        let mut tails = Vec::new();
+        if !aligned.is_empty() {
+            let reads = self.read_aligned(&aligned, start, &|| self.refuse_in_loop());
+            out.extend(reads.statements);
+            tails = reads.values;
+        }
+        let arguments = self.field_values(node, &values, &tails, &[]);
         out.extend(self.deliver(event, arguments, Stmt::CallLines));
-        out.push(increase(self.cursor(), ast.number(bits)));
+        out.push(if aligned.is_empty() {
+            increase(self.cursor(), ast.number(bits))
+        } else {
+            past_aligned(ast, start, run_bits(emitter.layout, &aligned))
+        });
         out
     }
 
@@ -219,10 +272,13 @@ impl<'a> Reader<'_, '_, 'a> {
     fn read_event(&self, event: &EventLayout) -> Block<'a> {
         let ast = self.emitter.ast;
         if self.is_inline(event) {
-            return self.read_inline(event);
+            return self.read_inline(event, false);
         }
         let mut out = Vec::new();
         let mut arguments = vec![self.source(), self.cursor(), ast.fixed("ByteCursor")];
+        if self.takes_first_word(event) {
+            arguments.push(ast.name(Name::Temp('W', 0)));
+        }
         let mut targets = vec![self.cursor(), ast.fixed("ByteCursor")];
         if self.has_instances(event.node) {
             arguments.extend([ast.fixed("Instances"), ast.fixed("InstanceCursor")]);
@@ -278,57 +334,94 @@ impl<'a> Reader<'_, '_, 'a> {
     }
 
     /// The loop over a frame's messages: each reads the event id, stops at id 0 or when too few
-    /// bits are left for an id, and reads the message.
+    /// bits are left for an id, and reads the message. Where the channel sends no ids, each
+    /// reads its lone event's message, and stops when too few bits are left for one.
     fn frame_loop(&self, channel: &Channel) -> Stmt<'a> {
         let count = channel.events.len();
         assert!(count > 0, "a channel with no events is read by `empty_channel_reader`, which has no loop");
         let ast = self.emitter.ast;
         let ids = &channel.ids;
-        let first = ids.first_bits();
-        let window = || ast.invoke(RSHIFT, [ast.name(Name::Temp('A', 0)), ast.fixed("Shift")]);
-        let tag = if !ids.is_even() {
-            let at = ast.add(ast.invoke(BAND, [window(), ast.hex(mask(ids.bits))]), ast.number(1));
-            Stmt::Local {
-                name: Name::Fixed("Tag"),
-                ty: Some("number".into()),
-                value: Some(ast.index(ast.fixed("Ids"), at)),
-            }
-        } else {
-            local(Name::Fixed("Tag"), ast.invoke(BAND, [window(), ast.hex(mask(first))]))
-        };
-        // `A0`, `Byte` and `Shift` are left for an inline event's head to use.
-        let mut body = vec![
+        // `A0`, `W0`, `Byte` and `Shift` are left for an inline event's head to use, and `W0`
+        // for a reader whose head it holds; a lone event that uses neither reads none.
+        let shifted = ast.invoke(RSHIFT, [ast.name(Name::Temp('A', 0)), ast.fixed("Shift")]);
+        let window = vec![
             local(Name::Fixed("Byte"), self.cursor_byte()),
             local(Name::Fixed("Shift"), ast.invoke(BAND, [self.cursor(), ast.number(7)])),
             local(Name::Temp('A', 0), ast.invoke(READU32, [self.source(), ast.fixed("Byte")])),
-            tag,
-            when(ast.eq(ast.fixed("Tag"), ast.number(0)), vec![Stmt::Break]),
+            local(Name::Temp('W', 0), shifted),
         ];
-        body.extend(self.dispatch_heavy(count, channel));
+        let mut body = Vec::new();
+        let first = if ids.are_sent() {
+            body.extend(window);
+            body.extend([self.tag(channel), when(ast.eq(ast.fixed("Tag"), ast.number(0)), vec![Stmt::Break])]);
+            body.extend(self.dispatch_heavy(count, channel));
+            ids.first_bits()
+        } else {
+            let lone = &channel.events[0];
+            if self.is_inline(lone) {
+                body.extend(window);
+                body.extend(self.read_inline(lone, true));
+            } else {
+                if self.takes_first_word(lone) {
+                    body.extend(window);
+                }
+                body.extend(self.read_event(lone));
+            }
+            // An inline event has no tails, so this is its head's size too.
+            self.emitter.layout.node(lone.node).min_bits
+        };
         let more = ast.binary(BinOp::Le, ast.add(self.cursor(), ast.number(first)), self.bit_limit());
         Stmt::While { condition: more, body }
+    }
+
+    /// `Tag`: the id the window `W0` starts with, from the channel's table unless its codes
+    /// are even.
+    fn tag(&self, channel: &Channel) -> Stmt<'a> {
+        let ast = self.emitter.ast;
+        let ids = &channel.ids;
+        let window = ast.name(Name::Temp('W', 0));
+        if ids.is_even() {
+            return local(Name::Fixed("Tag"), ast.invoke(BAND, [window, ast.hex(mask(ids.first_bits()))]));
+        }
+        let at = ast.add(ast.invoke(BAND, [window, ast.hex(mask(ids.bits))]), ast.number(1));
+        Stmt::Local {
+            name: Name::Fixed("Tag"),
+            ty: Some("number".into()),
+            value: Some(ast.index(ast.fixed("Ids"), at)),
+        }
     }
 
     /// Copies the frame into the scratch buffer `Source`. The scratch buffer is padded past
     /// the frame so a read of a whole word at its end stays inside, and reads zeros.
     fn copy_frame(&self) -> Block<'a> {
         let ast = self.emitter.ast;
+        let pad = read_pad(self.emitter.layout);
         let padded = ast.add(ast.fixed("Length"), self.emitter.piece(Piece::ReadPad));
         let scratch_size = ast.invoke(BUFFER_LEN, [self.source()]);
         let grown = ast.invoke(BUFFER_CREATE, [ast.invoke(MAX, [padded, ast.mul(scratch_size, ast.number(2))])]);
         let whole_frame = [self.source(), ast.number(0), ast.fixed("Frame"), ast.number(0), ast.fixed("Length")];
-        vec![
+        let mut out = vec![
             local(Name::Fixed("Length"), ast.invoke(BUFFER_LEN, [ast.fixed("Frame")])),
             local(Name::Fixed("Source"), self.emitter.piece(Piece::ReadScratch)),
             // Taken while in use, so a handler that reads another frame gets its own.
             assign(self.emitter.piece(Piece::ReadScratch), self.emitter.piece(Piece::Empty)),
             when(ast.gt(padded, scratch_size), vec![assign(self.source(), grown)]),
             Stmt::Call(ast.invoke(BUFFER_COPY, whole_frame)),
-            Stmt::Call(ast.invoke(
-                BUFFER_FILL,
-                [self.source(), ast.fixed("Length"), ast.number(0), self.emitter.piece(Piece::ReadPad)],
-            )),
-        ]
+        ];
+        if self.from == Side::Server || pad > MAX_STRAIGHT_PAD {
+            let fill = [self.source(), ast.fixed("Length"), ast.number(0), self.emitter.piece(Piece::ReadPad)];
+            out.push(Stmt::Call(ast.invoke(BUFFER_FILL, fill)));
+            return out;
+        }
+        let at = |offset: u32| ast.add(ast.fixed("Length"), ast.number(offset));
+        for offset in (0..pad / 8).map(|word| word * 8) {
+            let start = if offset == 0 { ast.fixed("Length") } else { at(offset) };
+            out.push(Stmt::Call(ast.invoke(WRITEF64, [self.source(), start, ast.number(0)])));
+        }
+        if !pad.is_multiple_of(8) {
+            out.push(Stmt::Call(ast.invoke(WRITEU32, [self.source(), at(pad / 8 * 8), ast.number(0)])));
+        }
+        out
     }
 
     /// Ids are a prefix code: the frequent events have short ids. The table maps every

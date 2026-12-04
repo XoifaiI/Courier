@@ -295,6 +295,11 @@ impl<'a> Ast<'a> {
 
     /// The name `text`, for what `kind` says it names, such as `"writer"`: kept once however
     /// often it is asked for. Two kinds spelled alike are two names, printed apart.
+    /// Whether code asked for the symbol of `kind` spelled `text`: whether anything uses it.
+    pub fn has_symbol(&self, kind: &'static str, text: String) -> bool {
+        self.symbol_ids.borrow().contains_key(&(kind, text))
+    }
+
     pub fn symbol(&self, kind: &'static str, text: String) -> Name<'a> {
         let key = (kind, text);
         if let Some(id) = self.symbol_ids.borrow().get(&key) {

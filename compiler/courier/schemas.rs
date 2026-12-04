@@ -35,6 +35,12 @@ pub(crate) fn is_schema(path: &Path) -> bool {
     path.extension().is_some_and(|extension| extension == "courier")
 }
 
+/// Whether `path` is a schema on disk: a `.courier` file, or a link to one, and not a folder that
+/// happens to be named like one.
+fn is_schema_file(path: &Path) -> bool {
+    is_schema(path) && path.is_file()
+}
+
 /// The file name of `path`, or nothing for a path that has none.
 pub(crate) fn file_name(path: &Path) -> String {
     path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned())
@@ -79,24 +85,30 @@ pub(crate) fn sort_schemas(schemas: &mut Vec<PathBuf>) {
 pub(crate) fn schemas_in(folder: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
     let mut schemas: Vec<PathBuf> =
-        entries.flatten().map(|entry| entry.path()).filter(|path| is_schema(path)).collect();
+        entries.flatten().map(|entry| entry.path()).filter(|path| is_schema_file(path)).collect();
     sort_schemas(&mut schemas);
     schemas
 }
 
 /// Adds `folder` and every folder below it that holds a schema to `found`, skipping hidden folders
-/// and `SKIPPED_FOLDERS`.
+/// and `SKIPPED_FOLDERS`. A link to a folder (a symbolic link, or a junction on Windows) is not
+/// followed: one that points back up would send the search round the loop until the path grew
+/// too long to open, finding the same folders again under a longer name each time, and one that
+/// points elsewhere would compile that folder under a second name.
 fn find_schema_folders(folder: &Path, found: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(folder) else { return };
     let mut has_schema = false;
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        if path.is_dir() {
+        // An entry's own type, unlike `Path::is_dir`, does not follow a link: a link to a folder
+        // is neither a folder nor a file here.
+        let Ok(file_type) = entry.file_type() else { continue };
+        if file_type.is_dir() {
             if !name.starts_with('.') && !SKIPPED_FOLDERS.contains(&name.as_str()) {
                 find_schema_folders(&path, found);
             }
-        } else if is_schema(&path) {
+        } else if is_schema_file(&path) {
             has_schema = true;
         }
     }
@@ -136,5 +148,43 @@ pub(crate) fn units(target: &Target) -> Result<Vec<Unit>, Error> {
             let output = output.clone().unwrap_or_else(|| tidy_path(&folder));
             Ok(vec![Unit { schemas, output }])
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Makes `link` a link to the folder `target`: a symbolic link, or on Windows a junction,
+    /// which needs no administrator rights where a symbolic link does.
+    fn link_folder(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).expect("a symbolic link can be made in the temp folder");
+        #[cfg(windows)]
+        {
+            let made =
+                std::process::Command::new("cmd").arg("/C").arg("mklink").arg("/J").arg(link).arg(target).output();
+            assert!(made.is_ok_and(|output| output.status.success()), "a junction can be made in the temp folder");
+        }
+    }
+
+    #[test]
+    fn the_search_skips_linked_folders_and_folders_named_like_schemas() {
+        let root = std::env::temp_dir().join(format!("courier-schemas-test-{}", std::process::id()));
+        let schemas = root.join("schemas");
+        // What a run that failed before cleaning up left behind; there is usually nothing.
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(schemas.join("folder.courier")).expect("the temp folder can be written");
+        std::fs::write(schemas.join("a.courier"), "").expect("the temp folder can be written");
+        // A link back up to the root: followed, it would find the schemas again at every turn.
+        link_folder(&root, &schemas.join("loop"));
+
+        let mut found = Vec::new();
+        find_schema_folders(&root, &mut found);
+        let in_folder = schemas_in(&schemas);
+        std::fs::remove_dir_all(&root).expect("the temp folder can be removed");
+
+        assert_eq!(found, std::slice::from_ref(&schemas), "the linked folder is not searched");
+        assert_eq!(in_folder, [schemas.join("a.courier")], "a folder named like a schema is no schema");
     }
 }

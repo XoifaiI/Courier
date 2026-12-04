@@ -1,7 +1,9 @@
 //! The reader of one event: a Luau function that reads a message from a frame and calls the
-//! event's handler. It checks every value on the way, so a bad frame never reaches a handler;
-//! it refuses by returning a cursor of -1. The exception is a view (`view.rs`): a client does
-//! not check a view's items before the handler, and its `Read` raises an error on a bad one.
+//! event's handler. A codec's readers and the server's check every value on the way, so a bad
+//! frame never reaches a handler; they refuse by returning a cursor of -1. The API's client
+//! checks only that each message stays inside the frame, as it reads what the server's writers
+//! already checked (`checks_values`). A view (`view.rs`) is read apart: a client does not check
+//! a view's items before the handler, and its `Read` raises an error on a bad one.
 //!
 //! Bits are read from the front of the frame at `Cursor`, and string bytes from the back at
 //! `ByteCursor`. Each kind of tail is read by the module named for it; `frame.rs` holds the
@@ -10,13 +12,14 @@
 use std::cell::Cell;
 use std::ops::Range;
 
+use super::aligned::{aligned_cursor, aligned_run, continues_run, is_sized, run_bits};
 use super::delta::delta_fields;
-use super::head::FirstWord;
+use super::head::{FirstWord, GIVEN_FIRST_WORD};
 use super::maps::MapEntry;
 use super::segments::{HeadSize, reach, read_segments};
 use super::values::{Check, LeafRead, LimitRun, any_non_finite};
 use super::whole::Direct;
-use super::{HeadCheck, align_cursor};
+use super::{BITS_PAST_CURSOR, HeadCheck, align_cursor};
 use crate::codegen::emitter::Emitter;
 use crate::codegen::luau_types::sender_type;
 use crate::codegen::options::{Mode, Storage};
@@ -38,6 +41,8 @@ pub struct Reader<'f, 'e, 'a> {
     pub(super) storage: Storage,
     /// How many leaves the current reader function has read without a loop.
     pub(super) unrolled: Cell<u32>,
+    /// The event whose reader is being made, when it is given its head's first word `W0`.
+    pub(super) given_first_word: Cell<Option<NodeId>>,
     /// Whether the code being made reads an item of a view, where a frame cannot be refused.
     viewing: Cell<bool>,
 }
@@ -65,8 +70,9 @@ impl Start {
     }
 }
 
-/// The locals that sum `x * 0` over a list's values, checked once after the list: 0 for a
-/// finite `x` and NaN otherwise, so a sum stays 0 only if every value is finite.
+/// The locals that sum a list's values to check them once after the list: an f32 itself, a
+/// double as `x * 0` and a vector as `v * 0`, so a sum stays finite, or zero for vectors, only
+/// if every value is finite.
 #[derive(Clone, Copy, Default)]
 pub(super) struct NonFiniteSums<'a> {
     /// Over the list's floats.
@@ -83,8 +89,6 @@ pub(super) struct ReadContext<'a> {
     pub(super) head_end: Option<Name<'a>>,
     /// The leaves' largest values and the strings' lengths were checked for every item at once.
     pub(super) checked: bool,
-    /// The local a leaf's stored number goes in, for the caller to check.
-    pub(super) raw: Option<Name<'a>>,
     pub(super) sums: NonFiniteSums<'a>,
 }
 
@@ -124,7 +128,15 @@ pub(super) fn reader_name<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout) ->
 
 impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
     pub fn new(emitter: &'f Emitter<'e, 'a>, from: Side, mode: Mode, storage: Storage) -> Reader<'f, 'e, 'a> {
-        Reader { emitter, from, mode, storage, unrolled: Cell::new(0), viewing: Cell::new(false) }
+        Reader {
+            emitter,
+            from,
+            mode,
+            storage,
+            unrolled: Cell::new(0),
+            given_first_word: Cell::new(None),
+            viewing: Cell::new(false),
+        }
     }
 
     pub(super) fn cursor(&self) -> ExprId {
@@ -151,6 +163,18 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
     /// The bits left between the cursor and the strings.
     pub(super) fn room(&self) -> ExprId {
         self.emitter.ast.sub(self.bit_limit(), self.cursor())
+    }
+
+    /// Whether the reader checks each value against the schema: its ranges, that floats are
+    /// finite, the lengths of a list's strings before the list is made, the order of a sorted
+    /// list. Always, except in the API's client module, which reads only frames the server
+    /// sent: the server's writers clamp every count, length and number into its range and raise
+    /// on a float that is not finite, and no one else can send to a client. Bench's 500 strings
+    /// read 20% faster interpreted without the checks, and its State 9%. A codec checks
+    /// everything, since its frames may come from anywhere. Where the frame ends is checked
+    /// either way.
+    pub(super) fn checks_values(&self) -> bool {
+        !(self.mode == Mode::Api && self.from == Side::Server)
     }
 
     /// Refuses the frame; inside a view's `Read`, raises an error instead.
@@ -261,19 +285,45 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         check: HeadCheck,
         out: &mut Block<'a>,
     ) -> Vec<[LeafSlot; 3]> {
-        let vectors = self.read_head_of(context, node, locals, check, out);
-        self.read_tails(context, node, locals, out);
+        let layout = self.emitter.layout;
+        let first = aligned_run(layout, node, 0);
+        if first.is_empty() {
+            let vectors = self.read_head_of(context, node, locals, check, true, out);
+            self.read_tails(context, node, locals, 0, out);
+            return vectors;
+        }
+        // The cursor moves past the head and the padding after it at once. A message of only
+        // aligned floats has its room checked once, before its head is read.
+        let ast = self.emitter.ast;
+        let start = self.emitter.temp('A');
+        let bits = ast.add(ast.name(start), ast.number(run_bits(layout, &first)));
+        let fits = [
+            local(start, aligned_cursor(ast, layout.node(node).bits)),
+            when(ast.gt(bits, self.bit_limit()), vec![self.refuse()]),
+        ];
+        let sized = is_sized(layout, node);
+        if sized {
+            out.extend(fits.clone());
+        }
+        let check = if sized { HeadCheck::Done } else { check };
+        let vectors = self.read_head_of(context, node, locals, check, false, out);
+        if !sized {
+            out.extend(fits);
+        }
+        self.read_aligned_into(&first, start, &locals.tails[..first.len()], out);
+        self.read_tails(context, node, locals, first.len(), out);
         vectors
     }
 
-    /// Reads a node's leaves into its locals and moves the cursor past its head. Returns the
-    /// vectors read whole.
+    /// Reads a node's leaves into its locals and, if `advance`, moves the cursor past its
+    /// head. Returns the vectors read whole.
     fn read_head_of(
         &self,
         context: ReadContext<'a>,
         node: NodeId,
         locals: &ReadLocals<'a>,
         check: HeadCheck,
+        advance: bool,
         out: &mut Block<'a>,
     ) -> Vec<[LeafSlot; 3]> {
         let ast = self.emitter.ast;
@@ -285,7 +335,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         if !self.emitter.layout.leaves(node).is_empty() {
             self.read_head(context, node, locals, &vectors, out);
         }
-        if bits > 0 && !matches!(context.start, Start::ItemByte(_)) {
+        if advance && bits > 0 && !matches!(context.start, Start::ItemByte(_)) {
             out.push(increase(self.cursor(), ast.number(bits)));
         }
         vectors
@@ -425,8 +475,10 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
                     let low = ast.name(locals.leaves[slot - 1]);
                     let high = emitter.temp('S');
                     body.push(local(high, self.extract(context, leaf)));
-                    let refused = self.non_finite_double(ast.name(high));
-                    body.push(when(refused, vec![self.refuse()]));
+                    if self.checks_values() {
+                        let refused = self.non_finite_double(ast.name(high));
+                        body.push(when(refused, vec![self.refuse()]));
+                    }
                     body.push(assign(ast.name(*name), self.emitter.call(Piece::BitsF64, [low, ast.name(high)])));
                 }
                 None => {}
@@ -439,18 +491,45 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         body
     }
 
-    /// Reads each tail into its local.
+    /// Reads each tail from tail `from` on into its local.
     pub(super) fn read_tails(
         &self,
         context: ReadContext<'a>,
         node: NodeId,
         locals: &ReadLocals<'a>,
+        from: usize,
         out: &mut Block<'a>,
     ) {
-        let ast = self.emitter.ast;
-        for (tail, value) in self.emitter.layout.tails(node).iter().zip(&locals.tails) {
+        let (layout, ast) = (self.emitter.layout, self.emitter.ast);
+        let tails = layout.tails(node);
+        let by_item = layout.leaves(node).iter().position(|leaf| leaf.kind == LeafKind::ByItem);
+        for (index, (tail, value)) in tails.iter().zip(&locals.tails).enumerate().skip(from) {
             let value = *value;
+            // A delta list is read whole or by item, as its flag says.
+            if let (Some(slot), &Tail::Array { path, count, element, .. }) = (by_item, tail) {
+                let total = self.count_read(count, locals, out);
+                out.push(Stmt::Declare(vec![TypedName::new(value, "{ any }")]));
+                let whole = self.emitter.temp('T');
+                let mut read_whole = Vec::new();
+                self.read_items(context, tail, total, whole, &mut read_whole);
+                read_whole.push(assign(ast.name(value), ast.name(whole)));
+                let mut read_by_item = Vec::new();
+                self.read_changed_items(context, path, element, total, value, &mut read_by_item);
+                out.push(when_else(ast.name(locals.leaves[slot]), read_by_item, read_whole));
+                continue;
+            }
             match tail {
+                // A run of aligned floats is read at its first.
+                Tail::Aligned { .. } if continues_run(layout, node, index) => {}
+                Tail::Aligned { .. } => {
+                    let run = aligned_run(layout, node, index);
+                    let start = self.emitter.temp('A');
+                    out.push(local(start, aligned_cursor(ast, 0)));
+                    let bits = ast.add(ast.name(start), ast.number(run_bits(layout, &run)));
+                    out.push(when(ast.gt(bits, self.bit_limit()), vec![self.refuse()]));
+                    let values = &locals.tails[index..index + run.len()];
+                    self.read_aligned_into(&run, start, values, out);
+                }
                 Tail::Optional { path, present, node: inner, delta } => {
                     out.push(local(value, ast.nil()));
                     let mut body = Vec::new();
@@ -475,21 +554,9 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
                     let total = self.count_read(*count, locals, out);
                     self.read_sorted(*element, form.distinct, total, value, out);
                 }
-                Tail::Array { count, element, chunk: Some(chunk), form, .. } => {
+                Tail::Array { count, form, .. } => {
                     let total = self.count_read(*count, locals, out);
-                    out.extend(self.read_chunked(context, *element, *chunk, *count, total, value));
-                    if form.distinct && self.from == Side::Client {
-                        out.push(self.refuse_repeats(value, total));
-                    }
-                }
-                Tail::Array { count, chunk: None, padded, form, .. } => {
-                    let total = self.count_read(*count, locals, out);
-                    if *padded {
-                        out.push(align_cursor(ast));
-                    }
-                    let start = if *padded { Start::Byte } else { Start::Bit };
-                    let list = ReadContext { start, ..context };
-                    self.read_array(list, tail, total, value, out);
+                    self.read_items(context, tail, total, value, out);
                     if form.distinct && self.from == Side::Client {
                         out.push(self.refuse_repeats(value, total));
                     }
@@ -507,11 +574,34 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         }
     }
 
+    /// Reads the `total` items of a list that is neither a view nor sorted into the local
+    /// `list`, chunked or one by one, from the next byte if it is padded.
+    fn read_items(&self, context: ReadContext<'a>, tail: &Tail, total: ExprId, list: Name<'a>, out: &mut Block<'a>) {
+        let &Tail::Array { count, element, chunk, padded, .. } = tail else { panic!("a list's items") };
+        if let Some(chunk) = chunk {
+            out.extend(self.read_chunked(context, element, chunk, count, total, list));
+            return;
+        }
+        if padded {
+            out.push(align_cursor(self.emitter.ast));
+        }
+        let start = if padded { Start::Byte } else { Start::Bit };
+        self.read_array(ReadContext { start, ..context }, tail, total, list, out);
+    }
+
+    /// Whether the frame loop hands an event's reader the first word of its head, shifted down
+    /// (`GIVEN_FIRST_WORD`): when the whole head is in the bits that word holds.
+    pub(super) fn takes_first_word(&self, event: &EventLayout) -> bool {
+        self.emitter.layout.node(event.node).bits <= BITS_PAST_CURSOR
+    }
+
     /// The reader function of an event too large to read inline in the frame loop.
     pub(super) fn event_reader(&self, event: &EventLayout) -> Stmt<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         emitter.begin_function();
         self.unrolled.set(0);
+        let takes_first_word = self.takes_first_word(event);
+        self.given_first_word.set(takes_first_word.then_some(event.node));
         let instances = self.has_instances(event.node);
         let mut body = Vec::new();
         let locals = ReadLocals::new(emitter, event.node);
@@ -532,11 +622,16 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         let instance_cursor = if instances { ast.fixed("InstanceCursor") } else { ast.number(0) };
         body.push(Stmt::Return(vec![self.cursor(), ast.fixed("ByteCursor"), instance_cursor]));
 
+        self.given_first_word.set(None);
+
         let mut parameters = vec![
             TypedName::new(Name::Fixed("Source"), "buffer"),
             TypedName::new(Name::Fixed("Cursor"), "number"),
             TypedName::new(Name::Fixed("ByteCursor"), "number"),
         ];
+        if takes_first_word {
+            parameters.push(TypedName::new(Name::Fixed(GIVEN_FIRST_WORD), "number"));
+        }
         if instances {
             parameters.push(TypedName::new(Name::Fixed("Instances"), "{ any }"));
             parameters.push(TypedName::new(Name::Fixed("InstanceCursor"), "number"));
@@ -559,7 +654,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
     fn read_reply(&self, event: &EventLayout, locals: &ReadLocals<'a>, out: &mut Block<'a>) {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let context = ReadContext::default();
-        let vectors = self.read_head_of(context, event.node, locals, HeadCheck::Needed, out);
+        let vectors = self.read_head_of(context, event.node, locals, HeadCheck::Needed, true, out);
         let fields = self.field_values(event.node, &self.names(&locals.leaves), &self.names(&locals.tails), &vectors);
         let call_id = fields[0];
         let [Tail::Union { union, tag, ref variants, optional: false, .. }] = *emitter.layout.tails(event.node) else {

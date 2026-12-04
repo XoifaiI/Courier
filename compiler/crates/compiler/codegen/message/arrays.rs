@@ -26,7 +26,7 @@ use super::write::{Context, Writer};
 use crate::codegen::emitter::Binding;
 use crate::layout::{BytesKind, Chunk, Codec, Count, Layout, Leaf, LeafKind, NodeId, PathId, Tail};
 use crate::luau::builtins::{MAX, RSHIFT, TABLE_CREATE, VECTOR3_ZERO};
-use crate::luau::{Block, Entry, ExprId, Name, Stmt, TableStyle, assign, increase, local, when};
+use crate::luau::{BinOp, Block, Entry, ExprId, Name, Stmt, TableStyle, assign, increase, local, when};
 use crate::schema::Side;
 
 /// A client's list whose items take no bits and hold no instances could claim any count and
@@ -67,6 +67,9 @@ pub(super) struct ItemReading<'a> {
     /// The byte the items are indexed from, when a padded list's items are read by their
     /// position rather than at the cursor.
     pub(super) base: Option<Name<'a>>,
+    /// Where the items' heads end, when their strings were read with no first pass to check
+    /// they fit, so the caller checks after the items that the strings stopped there.
+    pub(super) unchecked_bytes: Option<Name<'a>>,
 }
 
 /// Whether a node's every tail is a string or buffer with an uncoded length, so its head has
@@ -78,9 +81,12 @@ pub(super) struct ItemReading<'a> {
 pub(super) fn has_fixed_head(layout: &Layout, node: NodeId) -> bool {
     layout.tails(node).iter().all(|tail| match tail {
         Tail::Bytes { count, kind, .. } => *kind != BytesKind::Ascii && !matches!(count, Count::Coded { .. }),
-        Tail::Optional { .. } | Tail::Array { .. } | Tail::Map { .. } | Tail::Instance { .. } | Tail::Union { .. } => {
-            false
-        }
+        Tail::Optional { .. }
+        | Tail::Array { .. }
+        | Tail::Map { .. }
+        | Tail::Instance { .. }
+        | Tail::Aligned { .. }
+        | Tail::Union { .. } => false,
     })
 }
 
@@ -172,7 +178,10 @@ impl<'a> Reader<'_, '_, 'a> {
             let needed = if instances == 1 { total } else { ast.mul(total, ast.number(instances as u32)) };
             ast.gt(needed, left)
         };
-        Some(when(refused, vec![self.refuse()]))
+        // With items of no bits, the room check above is not made, so a count read past the
+        // bits, from the frame's strings, is refused here.
+        let overran = ast.lt(self.room(), ast.number(0));
+        Some(when(ast.binary(BinOp::Or, refused, overran), vec![self.refuse()]))
     }
 
     /// Reads a small fixed list item by item, with no loop.
@@ -195,6 +204,9 @@ impl<'a> Reader<'_, '_, 'a> {
     /// has any.
     fn nonfinite_sums(&self, context: ReadContext<'a>, element: NodeId, out: &mut Block<'a>) -> NonFiniteSums<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
+        if !self.checks_values() {
+            return NonFiniteSums::default();
+        }
         let vectors = self.byte_vectors(context, element);
         let in_vector = |slot: usize| vectors.iter().any(|axes| axes.iter().any(|axis| axis.0 as usize == slot));
         let has_floats = emitter.layout.leaves(element).iter().enumerate().any(|(slot, leaf)| {
@@ -231,7 +243,12 @@ impl<'a> Reader<'_, '_, 'a> {
         out.push(local(base, ast.sub(self.cursor_byte(), ast.number(bytes))));
         let step = if bytes == 1 { ast.name(position) } else { ast.mul(ast.name(position), ast.number(bytes)) };
         let start = Start::ItemByte(ast.add(ast.name(base), step));
-        ItemReading { context: ReadContext { sums, start, ..context }, head_end: None, base: Some(base) }
+        ItemReading {
+            context: ReadContext { sums, start, ..context },
+            head_end: None,
+            base: Some(base),
+            unchecked_bytes: None,
+        }
     }
 
     /// Refuses the frame unless every value the sums cover was finite.
@@ -239,7 +256,8 @@ impl<'a> Reader<'_, '_, 'a> {
         let ast = self.emitter.ast;
         let mut out = Vec::new();
         if let Some(sum) = sums.floats {
-            out.push(when(ast.ne(ast.name(sum), ast.number(0)), vec![self.refuse()]));
+            let nonfinite = ast.ne(ast.sub(ast.name(sum), ast.name(sum)), ast.number(0));
+            out.push(when(nonfinite, vec![self.refuse()]));
         }
         if let Some(sum) = sums.vectors {
             out.push(when(ast.ne(ast.name(sum), ast.fixed(VECTOR3_ZERO)), vec![self.refuse()]));
@@ -302,6 +320,12 @@ impl<'a> Reader<'_, '_, 'a> {
         })
     }
 
+    /// Whether any of the items' nodes has a string or buffer of its own.
+    fn hold_bytes(&self, nodes: &[NodeId]) -> bool {
+        let layout = self.emitter.layout;
+        nodes.iter().any(|node| layout.tails(*node).iter().any(|tail| matches!(tail, Tail::Bytes { .. })))
+    }
+
     /// For items with fixed heads, finds the byte where the heads end, which bounds the
     /// strings' bytes, and returns its local; else None. The local is declared only for items
     /// with strings or buffers, the only reads of it.
@@ -311,9 +335,7 @@ impl<'a> Reader<'_, '_, 'a> {
             return None;
         }
         let end = emitter.temp('H');
-        let has_bytes =
-            |node: &NodeId| emitter.layout.tails(*node).iter().any(|tail| matches!(tail, Tail::Bytes { .. }));
-        if !nodes.iter().any(has_bytes) {
+        if !self.hold_bytes(nodes) {
             return Some(end);
         }
         let bits: u32 = nodes.iter().map(|node| emitter.layout.node(*node).bits).sum();
@@ -322,11 +344,57 @@ impl<'a> Reader<'_, '_, 'a> {
         Some(end)
     }
 
+    /// How many items the first pass checks from one word: several when an item's head is a
+    /// single leaf and that many fit the 25 bits a word read at any bit offset holds. Four at
+    /// most, so the running maximum takes them in one `math.max`, which is inline up to five
+    /// arguments.
+    fn items_per_word(&self, nodes: &[NodeId]) -> u32 {
+        let layout = self.emitter.layout;
+        let [node] = nodes else { return 1 };
+        let [leaf] = layout.leaves(*node) else { return 1 };
+        if leaf.bits == 0 || layout.node(*node).bits != leaf.bits {
+            return 1;
+        }
+        (25 / leaf.bits).clamp(1, 4)
+    }
+
+    /// The first pass's step over `count` items whose head is the one leaf of `node`: one word
+    /// read, each item's leaf taken from it, the lengths summed and the largest kept at once.
+    fn check_word(
+        &self,
+        context: ReadContext<'a>,
+        node: NodeId,
+        count: u32,
+        lengths: Option<Name<'a>>,
+        largest: Option<Name<'a>>,
+    ) -> Block<'a> {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let leaf = emitter.layout.leaves(node)[0];
+        let mut item = self.load_head(context, node, FirstWord::Load);
+        let mut stored = Vec::new();
+        for index in 0..count {
+            let moved = Leaf { position: leaf.position + index * leaf.bits, ..leaf };
+            let name = emitter.temp('S');
+            item.push(local(name, self.extract(context, &moved)));
+            stored.push(ast.name(name));
+        }
+        if let Some(lengths) = lengths {
+            let values = stored.iter().map(|value| self.leaf_value(context, &leaf, *value));
+            item.push(increase(ast.name(lengths), ast.sum(values)));
+        }
+        if let Some(largest) = largest {
+            let arguments = std::iter::once(ast.name(largest)).chain(stored.iter().copied());
+            item.push(assign(ast.name(largest), ast.invoke(MAX, arguments)));
+        }
+        vec![Stmt::Do(item), increase(self.cursor(), ast.number(count * leaf.bits))]
+    }
+
     /// The first pass over items with fixed heads: checks every leaf against its largest
     /// value and the strings' total length against the bytes left, then rewinds the cursor.
     /// Only the heads that hold a check are loaded, a leaf both checked and a length is extracted
     /// once, and items with nothing to check get no pass: reading a map of 500 u16 to u8 took
-    /// 11.3 to 9.8 us, and of 500 strings to bytes 66 to 57 us when interpreted.
+    /// 11.3 to 9.8 us, and of 500 strings to bytes 66 to 57 us when interpreted. Items of one
+    /// small leaf are checked several from each word read, the rest one by one after.
     fn validate(
         &self,
         context: ReadContext<'a>,
@@ -402,7 +470,17 @@ impl<'a> Reader<'_, '_, 'a> {
             for (_, name) in &largest {
                 out.push(local(*name, ast.number(0)));
             }
-            out.push(Stmt::For { variable: emitter.temp('I'), from: ast.number(1), to: total, body });
+            let per_word = self.items_per_word(nodes);
+            let mut from = ast.number(1);
+            if per_word > 1 {
+                let lengths = measured.then_some(lengths);
+                let largest = largest.first().map(|(_, name)| *name);
+                let words = ast.floor_div(total, ast.number(per_word));
+                let word_body = self.check_word(context, nodes[0], per_word, lengths, largest);
+                out.push(Stmt::For { variable: emitter.temp('I'), from, to: words, body: word_body });
+                from = ast.add(ast.mul(words, ast.number(per_word)), ast.number(1));
+            }
+            out.push(Stmt::For { variable: emitter.temp('I'), from, to: total, body });
             out.push(assign(self.cursor(), ast.name(start)));
             for (max, name) in &largest {
                 out.push(when(ast.gt(ast.name(*name), ast.number(*max as f64)), vec![self.refuse()]));
@@ -423,7 +501,8 @@ impl<'a> Reader<'_, '_, 'a> {
 
     /// Makes the table that a list's or a map's `total` items, each of `nodes` side by side,
     /// are read into, with `create`. Where every item's head can be checked in a first pass,
-    /// the pass runs first, so a bad message cannot make the server allocate the table.
+    /// the pass runs first, so a bad message cannot make the server allocate the table. A
+    /// reader that does not check values has no first pass and reads the items as if it had.
     pub(super) fn check_and_create(
         &self,
         context: ReadContext<'a>,
@@ -433,17 +512,70 @@ impl<'a> Reader<'_, '_, 'a> {
         out: &mut Block<'a>,
     ) -> ItemReading<'a> {
         let validated = self.validatable(nodes);
-        if !validated {
+        let first_pass = validated && self.checks_values();
+        if !first_pass {
             out.extend(create());
         }
         let head_end = self.hoist_heads(nodes, total, out);
-        if validated {
+        if first_pass {
             let end = head_end.expect("validatable items have fixed heads, so their heads are hoisted");
             self.validate(context, nodes, total, end, out);
             out.extend(create());
         }
+        let unchecked_bytes = if validated && !first_pass && self.hold_bytes(nodes) { head_end } else { None };
         let items = ReadContext { head_end: head_end.or(context.head_end), checked: validated, ..context };
-        ItemReading { context: items, head_end, base: None }
+        ItemReading { context: items, head_end, base: None, unchecked_bytes }
+    }
+
+    /// Refuses the frame if the strings of items read with no first pass ran past where their
+    /// heads end, into the bits.
+    pub(super) fn check_unchecked_bytes(&self, reading: &ItemReading<'a>) -> Option<Stmt<'a>> {
+        let ast = self.emitter.ast;
+        let end = reading.unchecked_bytes?;
+        Some(when(ast.lt(ast.fixed("ByteCursor"), ast.name(end)), vec![self.refuse()]))
+    }
+
+    /// The loop that reads the strings or buffers of a list's first `total // per_word * per_word`
+    /// items, when each item is only that and its length, the one leaf of its head, and the
+    /// first pass checked the lengths: `per_word` lengths from each word read, then their bytes.
+    /// Returns the loop and how many items it reads, or None for any other item.
+    fn read_bytes_by_word(
+        &self,
+        items: ReadContext<'a>,
+        element: NodeId,
+        total: ExprId,
+        list: Name<'a>,
+    ) -> Option<(Stmt<'a>, ExprId)> {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let per_word = self.items_per_word(&[element]);
+        let [Tail::Bytes { count: Count::Head { leaf: slot, .. }, kind, .. }] = emitter.layout.tails(element) else {
+            return None;
+        };
+        if !items.checked || per_word == 1 || slot.0 != 0 {
+            return None;
+        }
+        let leaf = emitter.layout.leaves(element)[0];
+        let word = emitter.temp('I');
+        let mut body = self.load_head(items, element, FirstWord::Load);
+        let mut lengths = Vec::new();
+        for index in 0..per_word {
+            let moved = Leaf { position: leaf.position + index * leaf.bits, ..leaf };
+            let length = emitter.temp('S');
+            body.push(local(length, self.extract(items, &moved)));
+            lengths.push(self.leaf_value(items, &leaf, ast.name(length)));
+        }
+        body.push(increase(self.cursor(), ast.number(per_word * leaf.bits)));
+        for (index, length) in (0..per_word).zip(lengths) {
+            let value = emitter.temp('V');
+            self.read_bytes(items, *kind, length, value, &mut body);
+            let last = ast.mul(ast.name(word), ast.number(per_word));
+            let before_last = per_word - 1 - index;
+            let position = if before_last == 0 { last } else { ast.sub(last, ast.number(before_last)) };
+            body.push(assign(ast.index(ast.name(list), position), ast.name(value)));
+        }
+        let words = ast.floor_div(total, ast.number(per_word));
+        let read = ast.mul(words, ast.number(per_word));
+        Some((Stmt::For { variable: word, from: ast.number(1), to: words, body }, read))
     }
 
     /// Reads the list `array`, a `Tail::Array` of `total` items, into the local `list`. A
@@ -490,7 +622,7 @@ impl<'a> Reader<'_, '_, 'a> {
             if context.start.is_aligned() {
                 self.index_items(items, element, position, out)
             } else {
-                ItemReading { context: items, head_end: None, base: None }
+                ItemReading { context: items, head_end: None, base: None, unchecked_bytes: None }
             }
         };
         let items = reading.context;
@@ -504,6 +636,14 @@ impl<'a> Reader<'_, '_, 'a> {
         }
 
         let small = |leaf: &Leaf| matches!(self.direct(context, leaf), Some(Direct::U8 | Direct::U16));
+        let by_word = if columns.is_none() { self.read_bytes_by_word(items, element, total, list) } else { None };
+        if let Some((words, read)) = by_word {
+            out.push(words);
+            out.push(Stmt::For { variable: position, from: ast.add(read, ast.number(1)), to: total, body });
+            out.extend(self.check_sums(items.sums));
+            out.extend(self.check_unchecked_bytes(&reading));
+            return;
+        }
         match reading.base {
             Some(base) if columns.is_none() && matches!(layout.leaves(element), [leaf] if small(leaf)) => {
                 let words = self.read_by_word(items, element, total, base, list);
@@ -513,6 +653,7 @@ impl<'a> Reader<'_, '_, 'a> {
             Some(_) | None => out.push(Stmt::For { variable: position, from: ast.number(1), to: total, body }),
         }
         out.extend(self.check_sums(items.sums));
+        out.extend(self.check_unchecked_bytes(&reading));
         if reading.base.is_some() {
             out.push(increase(self.cursor(), ast.mul(total, ast.number(layout.node(element).bits))));
         }

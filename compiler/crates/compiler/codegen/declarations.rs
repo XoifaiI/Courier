@@ -1,6 +1,7 @@
 //! The module's declarations: the schema's types, the tables of enum and union names, and
 //! the handler tables. The names of those tables are made here too, for the code that reads
-//! them.
+//! them. A name table is declared only where code used it, so it is declared after the code
+//! is made (`lookup_tables`): readers use an enum's names, and writers the index tables.
 
 use super::emitter::Emitter;
 use super::luau_types::{Perspective, handler_type, luau_type};
@@ -34,16 +35,27 @@ pub fn handler_names(from: Side) -> HandlerNames {
     }
 }
 
+const ENUM_NAMES: &str = "enum names";
+const INDEX_TABLE: &str = "index table";
+
+fn enum_names_text(declared: &Enum) -> String {
+    format!("{}_NAMES", declared.name)
+}
+
+fn index_table_text(name: &str) -> String {
+    format!("{name}_INDEX")
+}
+
 /// The array of an enum's names, in order: `Weapon_NAMES`. Printed apart from any other name
 /// spelled alike (`luau::OwnNames`).
 pub fn enum_names<'a>(ast: &Ast<'a>, declared: &Enum) -> Name<'a> {
-    ast.symbol("enum names", format!("{}_NAMES", declared.name))
+    ast.symbol(ENUM_NAMES, enum_names_text(declared))
 }
 
 /// The table from a large enum's or union's names to their indexes from 0: `Weapon_INDEX`.
 /// Enums and unions share one namespace, so their tables share one form.
 pub fn index_table_name<'a>(ast: &Ast<'a>, name: &str) -> Name<'a> {
-    ast.symbol("index table", format!("{name}_INDEX"))
+    ast.symbol(INDEX_TABLE, index_table_text(name))
 }
 
 /// `export type name<generics> = body`.
@@ -103,35 +115,33 @@ fn index_table<'a>(ast: &Ast<'a>, table: Name<'a>, keys: impl Iterator<Item = &'
     Stmt::Local { name: table, ty: Some("{ [string]: number }".into()), value: Some(value) }
 }
 
-/// An enum's type, the array of its names that readers index, and, if it has too many names
-/// to match in turn, the table that writers look its names up in.
-fn enum_declarations<'a>(emitter: &Emitter<'_, 'a>, declared: &'a Enum<'a>) -> Vec<Stmt<'a>> {
-    let ast = emitter.ast;
-    let names = declared.values.iter().map(|value| Entry { key: None, value: ast.string(value.as_ref()) });
-    let table = ast.table(names, TableStyle::EntryPerLine);
-    let array_type = format!("{{ {} }}", declared.name);
-    let mut out = vec![
-        enum_alias(declared),
-        Stmt::Local { name: enum_names(ast, declared), ty: Some(array_type.into()), value: Some(table) },
-    ];
-    let values = declared.values.iter().map(|value| value.as_ref());
-    if !is_matched_in_turn(declared.values.len()) {
-        out.push(index_table(ast, index_table_name(ast, &declared.name), values));
+/// The tables of enum and union names the module's code used, once all of it is made: an
+/// enum's array of names that readers index, and the table that writers look a large enum's
+/// or union's names up in.
+pub fn lookup_tables<'a>(emitter: &Emitter<'_, 'a>) -> Vec<Stmt<'a>> {
+    let (schema, ast) = (emitter.schema, emitter.ast);
+    let mut out = Vec::new();
+    for declared in &schema.enums {
+        if ast.has_symbol(ENUM_NAMES, enum_names_text(declared)) {
+            let names = declared.values.iter().map(|value| Entry { key: None, value: ast.string(value.as_ref()) });
+            let table = ast.table(names, TableStyle::EntryPerLine);
+            let array_type = format!("{{ {} }}", declared.name);
+            out.push(Stmt::Local { name: enum_names(ast, declared), ty: Some(array_type.into()), value: Some(table) });
+        }
+        if ast.has_symbol(INDEX_TABLE, index_table_text(&declared.name)) {
+            let values = declared.values.iter().map(|value| value.as_ref());
+            out.push(index_table(ast, index_table_name(ast, &declared.name), values));
+        }
     }
-    out.push(Stmt::Blank);
-    out
-}
-
-/// A union's type and, if it has too many variants to match in turn, the table that writers
-/// look its variant names up in.
-fn union_declarations<'a>(emitter: &Emitter<'_, 'a>, declared: &'a Union<'a>) -> Vec<Stmt<'a>> {
-    let ast = emitter.ast;
-    let mut out = vec![union_alias(emitter.schema, declared)];
-    if !is_matched_in_turn(declared.variants.len()) {
-        let names = declared.variants.iter().map(|variant| variant.name.as_ref());
-        out.push(index_table(ast, index_table_name(ast, &declared.name), names));
+    for declared in &schema.unions {
+        if ast.has_symbol(INDEX_TABLE, index_table_text(&declared.name)) {
+            let names = declared.variants.iter().map(|variant| variant.name.as_ref());
+            out.push(index_table(ast, index_table_name(ast, &declared.name), names));
+        }
     }
-    out.push(Stmt::Blank);
+    if !out.is_empty() {
+        out.push(Stmt::Blank);
+    }
     out
 }
 
@@ -159,20 +169,21 @@ fn handler_declarations<'a>(emitter: &Emitter<'_, 'a>, from: Side, mode: Mode) -
     out
 }
 
-/// The types and tables the writers and readers use.
-pub fn declarations<'a>(emitter: &Emitter<'_, 'a>, mode: Mode) -> Vec<Stmt<'a>> {
+/// The types and tables the writers and readers use. `side` is the side an API module runs
+/// on, which holds only the handlers of what the other side sends; a codec has none.
+pub fn declarations<'a>(emitter: &Emitter<'_, 'a>, mode: Mode, side: Option<Side>) -> Vec<Stmt<'a>> {
     let schema = emitter.schema;
     let mut out = vec![alias("Stream", "", TypeBody::Inline("buffer".into())), Stmt::Blank];
     for declared in &schema.enums {
-        out.extend(enum_declarations(emitter, declared));
+        out.extend([enum_alias(declared), Stmt::Blank]);
     }
     for declared in &schema.structs {
         out.extend([struct_alias(schema, declared), Stmt::Blank]);
     }
     for declared in &schema.unions {
-        out.extend(union_declarations(emitter, declared));
+        out.extend([union_alias(schema, declared), Stmt::Blank]);
     }
-    for from in Side::BOTH {
+    for from in Side::BOTH.into_iter().filter(|&from| side != Some(from)) {
         out.extend(handler_declarations(emitter, from, mode));
     }
     out

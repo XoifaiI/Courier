@@ -57,8 +57,10 @@ pub enum SchemaError {
     KeywordField(String),
     #[error("variant field \"{UNION_TAG}\" is reserved for the variant's name")]
     VariantTag,
-    #[error("argument name \"{CALL_ID}\" is reserved for the call id")]
-    CallIdArgument,
+    #[error("a function's argument or result named \"{CALL_ID}\" would clash with its call id")]
+    CallIdField,
+    #[error("a function's result named \"{UNION_TAG}\" would clash with the name of the result's variant")]
+    ResultTag,
     #[error("unknown type \"{0}\"; declare it as an enum, struct or union in any schema of this folder")]
     UnknownType(String),
     #[error("\"{0}\" cannot hold itself")]
@@ -67,7 +69,7 @@ pub enum SchemaError {
     IntWidth(u64),
     #[error("int needs whole numbers from -2^53 to 2^53 with min below max, got {min}..{max}")]
     IntRange { min: f64, max: f64 },
-    #[error("{kind} needs min below max and a positive step, got {min}..{max}, {step}")]
+    #[error("{kind} needs finite min below max and a step from above 0 to max - min, got {min}..{max}, {step}")]
     QuantizedRange { kind: &'static str, min: f64, max: f64, step: f64 },
     #[error("an error in degrees must be 0.001 to 45, got {0}")]
     Degrees(f64),
@@ -121,7 +123,7 @@ pub enum SchemaError {
     #[error("\"@{delta}\" may only be written on an event, not a function", delta = AttributeName::Delta)]
     DeltaFunction,
     #[error(
-        "\"@{delta}\" needs a field it can leave out when unchanged: a number, enum, vector, rotation, unit, CFrame, string or ascii, or an optional of one or of a bool",
+        "\"@{delta}\" needs a field it can leave out when unchanged: a number, enum, vector, rotation, unit, CFrame, string or ascii, an optional of one or of a bool, or a plain list of one or of bools",
         delta = AttributeName::Delta
     )]
     DeltaFields,

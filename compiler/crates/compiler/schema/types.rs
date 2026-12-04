@@ -326,10 +326,13 @@ impl<'s> Schema<'s> {
     /// Whether a delta event leaves out a field of this type when it is unchanged, its
     /// receiver keeping the last value: when Luau's `==` compares two values for what they
     /// hold (not a table, whose insides may change, nor a buffer or an Instance), and a value
-    /// takes more than the one bit its flag would. A bare bool is always sent.
+    /// takes more than the one bit its flag would. A bare bool is always sent. So is a list,
+    /// unless it is a plain list of such values or bools (`delta_lists`): its items are then
+    /// compared one by one, and a list of the same count may send only those that changed.
     pub fn delta_keeps(&self, ty: TypeId) -> bool {
         match self.ty(ty) {
             Type::Optional(inner) => matches!(self.ty(*inner), Type::Bool) || self.delta_keeps(*inner),
+            Type::Array { .. } => self.delta_lists(ty),
             Type::Int { .. }
             | Type::Float { .. }
             | Type::Vector { .. }
@@ -344,12 +347,24 @@ impl<'s> Schema<'s> {
             Type::Bool
             | Type::Struct(_)
             | Type::Union(_)
-            | Type::Array { .. }
             | Type::Map { .. }
             | Type::Buffer(_)
             | Type::Instance { .. }
             | Type::Handle => false,
         }
+    }
+
+    /// Whether a delta event compares a list of this type item by item: a list that is not
+    /// sorted, distinct, of columns or a view, whose items `==` compares for what they hold.
+    pub fn delta_lists(&self, ty: TypeId) -> bool {
+        let &Type::Array { element, form, .. } = self.ty(ty) else { return false };
+        let plain = !(form.sorted || form.distinct || form.columns || form.view);
+        let by_value = match self.ty(element) {
+            Type::Bool => true,
+            Type::Optional(_) | Type::Array { .. } => false,
+            _ => self.delta_keeps(element),
+        };
+        plain && by_value
     }
 
     /// Whether a value of this type carries an `Instance` or a `Handle` anywhere inside it.

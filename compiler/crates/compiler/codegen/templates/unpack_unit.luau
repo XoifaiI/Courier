@@ -1,5 +1,4 @@
 local function UnpackUnit(A: number, B: number, Half: number): Vector3
-	-- Divided rather than scaled, so the middle step is 0 and the last 1 exactly.
 	local X, Y = (A - Half) / Half, (B - Half) / Half
 	local Z = 1 - math.abs(X) - math.abs(Y)
 	if Z < 0 then

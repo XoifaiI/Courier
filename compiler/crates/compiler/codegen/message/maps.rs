@@ -175,8 +175,8 @@ impl<'a> Reader<'_, '_, 'a> {
         }
         out.push(Stmt::Do(body));
         out.push(increase(self.cursor(), ast.number(bits)));
-        self.read_tails(context, key, &key_locals, out);
-        self.read_tails(context, value, &value_locals, out);
+        self.read_tails(context, key, &key_locals, 0, out);
+        self.read_tails(context, value, &value_locals, 0, out);
         let shape = |node: NodeId, locals: &ReadLocals<'a>| {
             let leaves = self.names(&locals.leaves);
             let tails = self.names(&locals.tails);
@@ -224,5 +224,6 @@ impl<'a> Reader<'_, '_, 'a> {
             body.push(assign(target, read_value));
         }
         out.push(Stmt::For { variable: emitter.temp('I'), from: ast.number(1), to: total, body });
+        out.extend(self.check_unchecked_bytes(&reading));
     }
 }

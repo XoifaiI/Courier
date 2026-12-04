@@ -76,6 +76,7 @@ pub fn chunk_tables<'a>(emitter: &Emitter<'_, 'a>) -> Vec<Stmt<'a>> {
             | Tail::Map { .. }
             | Tail::Bytes { .. }
             | Tail::Instance { .. }
+            | Tail::Aligned { .. }
             | Tail::Union { .. } => None,
         })
         .collect();
@@ -250,20 +251,21 @@ impl<'a> Reader<'_, '_, 'a> {
         let digit = ast.sub(ast.name(split.sum), ast.mul(ast.name(split.rest), base));
         let value = self.shape_value(shape, &[self.leaf_value(context, leaf, digit)], &[], &[], None);
         let target = ast.index(ast.name(split.list), ast.add(ast.name(split.filled), ast.name(split.digit_position)));
-        vec![
-            Stmt::For {
-                variable: split.digit_position,
-                from: ast.number(1),
-                to: count,
-                body: vec![
-                    local(split.rest, ast.floor_div(ast.name(split.sum), ast.number(chunk.base as f64))),
-                    assign(target, value),
-                    assign(ast.name(split.sum), ast.name(split.rest)),
-                ],
-            },
+        let mut out = vec![Stmt::For {
+            variable: split.digit_position,
+            from: ast.number(1),
+            to: count,
+            body: vec![
+                local(split.rest, ast.floor_div(ast.name(split.sum), ast.number(chunk.base as f64))),
+                assign(target, value),
+                assign(ast.name(split.sum), ast.name(split.rest)),
+            ],
+        }];
+        if self.checks_values() {
             // A sum too large for its digits is not one a writer made.
-            when(ast.ne(ast.name(split.sum), ast.number(0)), vec![self.refuse()]),
-        ]
+            out.push(when(ast.ne(ast.name(split.sum), ast.number(0)), vec![self.refuse()]));
+        }
+        out
     }
 
     /// Reads the chunk of the `left` items after the whole chunks, if any are left.

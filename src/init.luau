@@ -8,6 +8,16 @@
 	A middleware is a function of the event's Call; it can change Call.Args, which the handler then
 	receives, or Reject the call
 
+	Call ids are 16 bit and count up across every peer; a new call skips an id whose call is still
+	waiting for its results, and fails only when all of that peer's ids are waiting. A player's
+	streams are kept for as long as their pending calls are. Invoke takes the request's writer and
+	its values rather than a closure made for each call: 79 against 95 ns an invoke
+
+	Flush walks StreamList, the players' streams in an array, by index: 671 ns a Heartbeat for 16
+	players, against 795 walking the PlayerStreams map. PlayerList holds each one's player at the
+	same index, so Flush sends without looking a stream up; Send, which a full stream calls, does. Each remote is read with its own reader,
+	which knows only that remote's events
+
 	Set Config before requiring the schema. ReliableCapacity is how much a stream holds before it
 	sends early, and MaxFrameBytes is the biggest frame the server will read from a client
 
@@ -69,6 +79,8 @@ local ClientStreams: { Stream } = {}
 local StreamOwner: { [Stream]: Player } = {}
 local StreamReliable: { [Stream]: boolean } = {}
 
+local CALL_IDS = 65536
+
 local PendingByPlayer: { [Player]: { [number]: Done } } = {}
 local ClientPending: { [number]: Done } = {}
 local NextCallId = 0
@@ -93,11 +105,9 @@ local function PendingFor(Peer: Player?): { [number]: Done }?
 	return ClientPending
 end
 
-local function Send(Stream: Stream)
+local function SendFrame(Stream: Stream, Remote: any, Player: Player?)
 	local Frame, Instances = (Bound :: Schema).Finish(Stream)
-	local Remote: any = if StreamReliable[Stream] then Reliable else Unreliable
-	if IS_SERVER then
-		local Player = StreamOwner[Stream]
+	if Player then
 		if Instances then
 			Remote:FireClient(Player, Frame, Instances)
 		else
@@ -108,6 +118,11 @@ local function Send(Stream: Stream)
 	else
 		Remote:FireServer(Frame)
 	end
+end
+
+local function Send(Stream: Stream)
+	local Remote = if StreamReliable[Stream] then Reliable else Unreliable
+	SendFrame(Stream, Remote, StreamOwner[Stream])
 end
 
 local function NewStreams(Owner: Player?): { Stream }
@@ -125,29 +140,26 @@ local function NewStreams(Owner: Player?): { Stream }
 	return Streams
 end
 
--- Sends every stream with something in it. The server walks StreamList, the players' streams
--- in an array, by index: walking PlayerStreams took 795 ns a Heartbeat for 16 players, this 671
 local function Flush()
 	local IsEmpty = (Bound :: Schema).IsEmpty
 	if IS_SERVER then
 		for Index = 1, #StreamList do
 			local Streams = StreamList[Index]
-			local Reliable, Unreliable = Streams[1], Streams[2]
-			if not IsEmpty(Reliable) then
-				Send(Reliable)
+			local Player = PlayerList[Index]
+			if not IsEmpty(Streams[1]) then
+				SendFrame(Streams[1], Reliable, Player)
 			end
-			if not IsEmpty(Unreliable) then
-				Send(Unreliable)
+			if not IsEmpty(Streams[2]) then
+				SendFrame(Streams[2], Unreliable, Player)
 			end
 		end
 		return
 	end
-	local Reliable, Unreliable = ClientStreams[1], ClientStreams[2]
-	if not IsEmpty(Reliable) then
-		Send(Reliable)
+	if not IsEmpty(ClientStreams[1]) then
+		SendFrame(ClientStreams[1], Reliable, nil)
 	end
-	if not IsEmpty(Unreliable) then
-		Send(Unreliable)
+	if not IsEmpty(ClientStreams[2]) then
+		SendFrame(ClientStreams[2], Unreliable, nil)
 	end
 end
 
@@ -326,10 +338,6 @@ function Courier.Event(Name: string, Pack: (...any) -> Args, Unpack: (Args: Args
 	}, EventProto) :: any
 end
 
--- Writes a call into the peer's reliable stream with Write, the request's writer, and returns
--- the Future its results end. Peer is the player on the server and nil on the client. Taking
--- the writer and its values, rather than a closure the generated code made for each call, took
--- an invoke from 95 to 79 ns.
 function Courier.Invoke(
 	Peer: Player?,
 	Write: (Stream: Stream, CallId: number, ...any) -> (),
@@ -339,14 +347,16 @@ function Courier.Invoke(
 	if Pending == nil then
 		return Future.Errored("Courier: the player left before the call was sent")
 	end
-	-- A player's streams are kept for as long as their pending calls are.
 	local Stream = if Peer then PlayerStreams[Peer][1] else ClientStreams[1]
 
 	local CallId = NextCallId
-	NextCallId = bit32.band(CallId + 1, 0xFFFF)
-	if Pending[CallId] ~= nil then
-		return Future.Errored("Courier: 65536 calls are already waiting for results, so this one was not sent")
+	while Pending[CallId] ~= nil do
+		CallId = (CallId + 1) % CALL_IDS
+		if CallId == NextCallId then
+			return Future.Errored(`Courier: {CALL_IDS} calls are already waiting for results, so this one was not sent`)
+		end
 	end
+	NextCallId = (CallId + 1) % CALL_IDS
 
 	local Job: Future<...any>, Settled: Done
 	Job, Settled = Future.Pending(Courier.Config.InvokeTimeout, function()
@@ -379,7 +389,10 @@ end
 function Courier.Bind(Schema: Schema)
 	assert(Bound == nil, "Courier: a schema is already bound; a game uses one schema")
 	Bound = Schema
-	Schema.SetOnFull(Send)
+	local SetOnFull = Schema.SetOnFull
+	if SetOnFull then
+		SetOnFull(Send)
+	end
 
 	if IS_SERVER then
 		local Remotes = Instance.new("Folder")
@@ -390,12 +403,13 @@ function Courier.Bind(Schema: Schema)
 		Unreliable = Instance.new("UnreliableRemoteEvent")
 		Unreliable.Name = "Unreliable"
 		Unreliable.Parent = Remotes
-		-- Each remote's frames are read with its own reader, which knows only its own events.
+		local ReadReliable = Schema.ReadReliableOnServer :: ServerReader
+		local ReadUnreliable = Schema.ReadUnreliableOnServer :: ServerReader
 		Reliable.OnServerEvent:Connect(function(...)
-			Receive(Schema.ReadReliableOnServer, ...)
+			Receive(ReadReliable, ...)
 		end)
 		Unreliable.OnServerEvent:Connect(function(...)
-			Receive(Schema.ReadUnreliableOnServer, ...)
+			Receive(ReadUnreliable, ...)
 		end)
 		Remotes:SetAttribute("SchemaHash", Schema.SchemaHash)
 		Remotes.Parent = script
@@ -430,6 +444,9 @@ end
 
 Courier.IsServer = IS_SERVER
 Courier.Deliver = Future.Deliver
+Courier.Deliver1 = Future.Deliver1
+Courier.Deliver2 = Future.Deliver2
+Courier.Deliver3 = Future.Deliver3
 Courier.PlayerStreams = PlayerStreams
 Courier.PlayerList = PlayerList
 Courier.StreamList = StreamList

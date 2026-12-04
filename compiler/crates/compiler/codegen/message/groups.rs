@@ -59,7 +59,8 @@ pub(super) struct GroupReads<'a> {
 }
 
 impl<'a> Reader<'_, '_, 'a> {
-    /// Splits each group back into its digits, refusing a sum past the group's largest.
+    /// Splits each group back into its digits, refusing a sum past the group's largest where
+    /// the reader checks values.
     /// `part` reads a low or high leaf; `only` picks one group, for a wide head.
     pub(super) fn group_reads(
         &self,
@@ -81,7 +82,9 @@ impl<'a> Reader<'_, '_, 'a> {
             };
             let mut quotient = emitter.temp('R');
             out.push(Stmt::Local { name: quotient, ty: Some("number".into()), value: Some(packed) });
-            out.push(when(ast.gt(ast.name(quotient), ast.number((group.product - 1) as f64)), refuse()));
+            if self.checks_values() {
+                out.push(when(ast.gt(ast.name(quotient), ast.number((group.product - 1) as f64)), refuse()));
+            }
             for (member_index, member) in group.members.iter().enumerate() {
                 let digit = emitter.layout.leaf(node, *member).digit.expect("a group's member is a digit");
                 if member_index + 1 == group.members.len() {

@@ -33,12 +33,15 @@ impl<'a> Writer<'_, '_, 'a> {
 
     /// Copies the string or buffer at `path` to `Top`.
     pub(super) fn copy_bytes(&self, path: PathId, kind: BytesKind, length: ExprId) -> Stmt<'a> {
-        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        self.copy_bytes_at(self.emitter.read(path), kind, length, self.emitter.ast.fixed("Top"))
+    }
+
+    /// Copies `length` bytes of the string or buffer `value` to `at`.
+    pub(super) fn copy_bytes_at(&self, value: ExprId, kind: BytesKind, length: ExprId, at: ExprId) -> Stmt<'a> {
+        let ast = self.emitter.ast;
         let copy = match kind {
-            BytesKind::String => ast.invoke(WRITESTRING, [self.stream(), ast.fixed("Top"), emitter.read(path), length]),
-            BytesKind::Buffer => {
-                ast.invoke(BUFFER_COPY, [self.stream(), ast.fixed("Top"), emitter.read(path), ast.number(0), length])
-            }
+            BytesKind::String => ast.invoke(WRITESTRING, [self.stream(), at, value, length]),
+            BytesKind::Buffer => ast.invoke(BUFFER_COPY, [self.stream(), at, value, ast.number(0), length]),
             BytesKind::Ascii => panic!("ASCII is packed by `write_bytes`"),
         };
         Stmt::Call(copy)

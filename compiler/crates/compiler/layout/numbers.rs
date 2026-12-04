@@ -46,6 +46,9 @@ pub const MAX_ID_GROWTH: u32 = 2;
 /// The end of a frame has one of the shortest codes, all zeros: a reader stops on it once
 /// fewer bits are left than any code takes, and the zero bits at the end of the frame's last
 /// byte, as few as the shortest code, must read as it.
+///
+/// A channel of one event whose message takes at least `MIN_UNNAMED_BITS` sends no ids (see
+/// `IdCodes::unsent`): its frame is its messages back to back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdCodes {
     /// Each symbol's code.
@@ -61,7 +64,23 @@ pub struct IdCode {
     pub width: u32,
 }
 
+/// The fewest bits a channel's lone event must take to be sent with no id: more than the zero
+/// bits at the end of a frame's last byte, so a reader stops once fewer than a message's are
+/// left, without an end to read.
+pub const MIN_UNNAMED_BITS: u32 = 8;
+
 impl IdCodes {
+    /// The codes of a channel of one event that sends no ids: the event's and the end's are
+    /// empty, and nothing in a frame ends it.
+    pub fn unsent() -> IdCodes {
+        IdCodes { codes: vec![IdCode { code: 0, width: 0 }; 2], bits: 0 }
+    }
+
+    /// Whether messages start with their event's id.
+    pub fn are_sent(&self) -> bool {
+        self.bits > 0
+    }
+
     /// The codes of a channel whose events have these weights, in order.
     pub fn new(weights: &[f64]) -> IdCodes {
         if weights.is_empty() {

@@ -4,7 +4,10 @@
 	Types: the shapes the runtime and generated schema modules share
 
 	A schema module types each event's Call exactly; Middleware takes (Call: never) so the runtime
-	accepts any of them
+	accepts any of them. A Schema is one side's module, so it has the readers of that side only: the
+	server's reads frames OnServer and a client's OnClient. It has Forget only on the server, where a
+	client sends a delta event; it drops what a player that left last sent of those events. It has
+	SetOnFull only where it writes messages, as a side that sends nothing never fills a stream
 
 	Return type: nothing; require it for its exported types
 --]=]
@@ -70,15 +73,13 @@ export type Stream = buffer
 
 export type Schema = {
 	NewStream: (Capacity: number) -> Stream,
-	SetOnFull: (Handler: (Stream: Stream) -> ()) -> (),
+	SetOnFull: ((Handler: (Stream: Stream) -> ()) -> ())?,
 	IsEmpty: (Stream: Stream) -> boolean,
 	Finish: (Stream: Stream) -> (buffer, { any }?),
-	ReadReliableOnServer: (Frame: buffer, Sender: Player, Received: { any }?) -> boolean,
-	ReadUnreliableOnServer: (Frame: buffer, Sender: Player, Received: { any }?) -> boolean,
-	ReadReliableOnClient: (Frame: buffer, Received: { any }?) -> boolean,
-	ReadUnreliableOnClient: (Frame: buffer, Received: { any }?) -> boolean,
-	-- Drops what a player that left last sent of the delta events; there only where a client
-	-- sends one.
+	ReadReliableOnServer: ((Frame: buffer, Sender: Player, Received: { any }?) -> boolean)?,
+	ReadUnreliableOnServer: ((Frame: buffer, Sender: Player, Received: { any }?) -> boolean)?,
+	ReadReliableOnClient: ((Frame: buffer, Received: { any }?) -> boolean)?,
+	ReadUnreliableOnClient: ((Frame: buffer, Received: { any }?) -> boolean)?,
 	Forget: ((Player: Player) -> ())?,
 	SchemaHash: number,
 }

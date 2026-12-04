@@ -39,7 +39,7 @@ impl<'a> Writer<'_, '_, 'a> {
                     out.extend(self.map_count(path, count, locals.counts[index], context));
                     continue;
                 }
-                Tail::Optional { .. } | Tail::Union { .. } | Tail::Instance { .. } => continue,
+                Tail::Optional { .. } | Tail::Union { .. } | Tail::Instance { .. } | Tail::Aligned { .. } => continue,
             };
             match count {
                 Count::Fixed(0) => {}
@@ -76,7 +76,9 @@ impl<'a> Writer<'_, '_, 'a> {
             .position(|tail| {
                 let count = match tail {
                     Tail::Array { count, .. } | Tail::Map { count, .. } | Tail::Bytes { count, .. } => count,
-                    Tail::Optional { .. } | Tail::Instance { .. } | Tail::Union { .. } => return false,
+                    Tail::Optional { .. } | Tail::Instance { .. } | Tail::Aligned { .. } | Tail::Union { .. } => {
+                        return false;
+                    }
                 };
                 matches!(count, Count::Head { leaf, .. } if leaf.0 as usize == slot)
             })

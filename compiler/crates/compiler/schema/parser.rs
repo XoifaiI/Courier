@@ -461,12 +461,17 @@ impl<'s> Parser<'s> {
         if let Some(delta) = delta {
             return Err((delta, SchemaError::DeltaFunction));
         }
+        // The API passes the call id beside the arguments and the results, and the results
+        // become the fields of the result union's `Ok` variant.
         let arguments = self.fields(FieldsOf::Function)?;
-        if arguments.iter().any(|field| field.name == CALL_ID) {
-            return Err((span, SchemaError::CallIdArgument));
-        }
         self.expect_symbol("->")?;
         let results = self.fields(FieldsOf::Function)?;
+        if arguments.iter().chain(&results).any(|field| field.name == CALL_ID) {
+            return Err((span, SchemaError::CallIdField));
+        }
+        if results.iter().any(|field| field.name == UNION_TAG) {
+            return Err((span, SchemaError::ResultTag));
+        }
         self.schema.functions.push(Function { name: Cow::Borrowed(name), from, weight, arguments, results });
         Ok(())
     }
@@ -702,7 +707,8 @@ impl<'s> Parser<'s> {
         let max = self.expect_number()?;
         self.expect_symbol(",")?;
         let step = self.expect_number()?;
-        if min >= max || step <= 0.0 {
+        // Past `max - min` a step's one value above `min` would be past `max`.
+        if !(min.is_finite() && max.is_finite() && min < max && step > 0.0 && step <= max - min) {
             return Err((span, SchemaError::QuantizedRange { kind: kind.text(), min, max, step }));
         }
         Ok(QuantizedRange { min, max, step })
@@ -867,7 +873,7 @@ struct S { X: u8? }",
             ("event E from Client unreliable @delta { A: u8 }", "delta unreliable"),
             ("function F from Client @delta { A: u8 } -> { B: u8 }", "delta function"),
             (
-                "event E from Client @delta { A: bool, B: S, C: u8[] }
+                "event E from Client @delta { A: bool, B: S, C: u8[] @sorted, D: S[] }
 struct S { X: u8 }",
                 "delta fields",
             ),
@@ -983,5 +989,11 @@ struct T { Z: u8? }",
         assert!(matches!(error("event A from Elsewhere {}"), SchemaError::Expected { .. }));
         assert!(matches!(error("event A from Server unreliable { P: Instance }"), SchemaError::UnreliableInstances(_)));
         assert!(matches!(error("event A from Server unreliable { P: Handle[] }"), SchemaError::UnreliableInstances(_)));
+        assert!(matches!(error("function F from Client { CallId: u8 } -> {}"), SchemaError::CallIdField));
+        assert!(matches!(error("function F from Client {} -> { CallId: u8 }"), SchemaError::CallIdField));
+        assert!(matches!(error("function F from Client {} -> { Kind: u8 }"), SchemaError::ResultTag));
+        assert!(matches!(error("event A from Server { X: float(0..1, 2) }"), SchemaError::QuantizedRange { .. }));
+        let endless = format!("event A from Server {{ X: float(0..1{}, 1) }}", "0".repeat(310));
+        assert!(matches!(error(&endless), SchemaError::QuantizedRange { .. }));
     }
 }

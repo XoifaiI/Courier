@@ -13,7 +13,7 @@ use courier_compiler::schema::{
 use lsp_types::{CompletionItem, CompletionItemKind, InsertTextFormat, Position};
 
 use crate::declarations::{Declaration, declarations};
-use crate::sizes::declaration_size;
+use crate::sizes::{declaration_size, intern_declared_types};
 use crate::source::{span_at, token_width, tokenize_unit};
 
 /// The characters after which the editor asks for completion unprompted: those `expected_at`
@@ -234,7 +234,10 @@ fn declaration_detail(schema: &Schema, declaration: Declaration) -> Option<Strin
 /// when the unit parses.
 fn type_items(files: &[SourceFile]) -> Vec<CompletionItem> {
     let mut items = built_in_type_items();
-    let schema = parse_unit(files).ok();
+    let mut schema = parse_unit(files).ok();
+    if let Some(schema) = &mut schema {
+        intern_declared_types(schema);
+    }
     for tokens in tokenize_unit(files) {
         for declaration in declarations(&tokens) {
             let kind = match declaration.kind {

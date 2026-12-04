@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use super::numbers::{IdCode, IdCodes, bits_for, float_steps, mask, rotation_steps, unit_steps};
+use super::numbers::{IdCode, IdCodes, MIN_UNNAMED_BITS, bits_for, float_steps, mask, rotation_steps, unit_steps};
 use super::order::{MAX_ARRANGED_BITS, arrange};
 use super::packing::{Chunk, group_bits, groups};
 use super::types::{
@@ -29,6 +29,13 @@ const ARRAY_K: u32 = 2;
 /// against 1043 packed, in the same bytes. Bench's State, 64 units with a vector each, writes 42%
 /// faster padded.
 const MIN_PADDED_BITS: u64 = 512;
+
+/// An event whose floats, doubles and full-precision vectors take at least this many bits
+/// sends them after its head, on bytes, each written and read with one buffer call per axis.
+/// Bench's Input, a vector and two floats, wrote 36% faster interpreted and 12% native, and
+/// read 49% and 9% faster, for up to 7 bits of padding a message. One float stays in the head,
+/// where the padding would cost more than shifting it saves.
+const MIN_ALIGNED_BITS: u32 = 64;
 
 /// The most bits a node may take at least, 128 MiB: far past what a remote carries, and low
 /// enough that adding two nodes' sizes stays inside a `u32`.
@@ -77,7 +84,13 @@ pub fn measure(schema: &Schema, ty: TypeId) -> Result<Measure, Error> {
             varies(layout, *key) || varies(layout, *value),
         ),
         Some(Tail::Array { .. })
-        | Some(Tail::Optional { .. } | Tail::Bytes { .. } | Tail::Instance { .. } | Tail::Union { .. })
+        | Some(
+            Tail::Optional { .. }
+            | Tail::Bytes { .. }
+            | Tail::Instance { .. }
+            | Tail::Aligned { .. }
+            | Tail::Union { .. },
+        )
         | None => (None, false),
     };
     Ok(Measure {
@@ -89,15 +102,30 @@ pub fn measure(schema: &Schema, ty: TypeId) -> Result<Measure, Error> {
     })
 }
 
-/// Whether a node's size in bits depends on its values. An instance takes no bits, and a
-/// fixed list that is neither padded nor sorted varies only if its items do.
+/// The fewest bits a message of `event` takes with no id, or None if it does not lay out,
+/// which the channel's own layout then reports.
+fn fewest_bits(schema: &Schema, event: &Event) -> Option<u32> {
+    let mut builder = Builder::new(schema);
+    let base = builder.path(None, None);
+    let node = builder.node(0, base, |builder, base| builder.event_fields(event, base)).ok()?;
+    Some(builder.layout.node(node).min_bits)
+}
+
+/// Whether a node's size in bits depends on its values. An instance takes no bits, a fixed
+/// list that is neither padded nor sorted varies only if its items do, and an aligned value
+/// varies with the padding before it.
 pub fn varies(layout: &Layout, node: NodeId) -> bool {
     layout.tails(node).iter().any(|tail| match tail {
         Tail::Instance { .. } => false,
         Tail::Array {
             count: Count::Fixed(_), element, padded: false, form: ListForm { sorted: false, .. }, ..
         } => varies(layout, *element),
-        Tail::Array { .. } | Tail::Optional { .. } | Tail::Map { .. } | Tail::Bytes { .. } | Tail::Union { .. } => true,
+        Tail::Array { .. }
+        | Tail::Optional { .. }
+        | Tail::Map { .. }
+        | Tail::Bytes { .. }
+        | Tail::Aligned { .. }
+        | Tail::Union { .. } => true,
     })
 }
 
@@ -123,6 +151,9 @@ struct Builder<'a> {
     trail: Vec<&'a str>,
     /// Lists may be padded here: not inside a map.
     may_pad: bool,
+    /// The open node's floats go on bytes after its head: it is an event's, and they take at
+    /// least `MIN_ALIGNED_BITS`.
+    align_floats: bool,
     /// The groups found for the maximums of a node's leaves. Finding them tries every split of
     /// up to 14 leaves, about 3 ms, and a struct sent in many events has the same leaves.
     groups_by_maxes: HashMap<Vec<u64>, Vec<Vec<usize>>>,
@@ -137,19 +168,26 @@ impl<'a> Builder<'a> {
             spare: Vec::new(),
             trail: Vec::new(),
             may_pad: true,
+            align_floats: false,
             groups_by_maxes: HashMap::new(),
         }
     }
 
     /// Lays out the events `from` sends over `remote`, numbered among themselves: the
-    /// heaviest first, so a reader tests them first, then in the order declared.
+    /// heaviest first, so a reader tests them first, then in the order declared. A lone event
+    /// of at least `MIN_UNNAMED_BITS` is sent with no id.
     fn channel(&mut self, from: Side, remote: Remote) -> Result<Channel, Error> {
         let schema = self.schema;
         let sent = |event: &Event| event.from == from && Remote::of(event) == remote;
         let mut events: Vec<usize> = (0..schema.events.len()).filter(|index| sent(&schema.events[*index])).collect();
         events.sort_by(|a, b| schema.events[*b].weight.total_cmp(&schema.events[*a].weight));
         let weights: Vec<f64> = events.iter().map(|index| schema.events[*index].weight).collect();
-        let ids = IdCodes::new(&weights);
+        let ids = match events[..] {
+            [lone] if fewest_bits(schema, &schema.events[lone]).is_some_and(|bits| bits >= MIN_UNNAMED_BITS) => {
+                IdCodes::unsent()
+            }
+            _ => IdCodes::new(&weights),
+        };
         let mut laid = Vec::with_capacity(events.len());
         for (position, &index) in events.iter().enumerate() {
             let event = &schema.events[index];
@@ -203,7 +241,10 @@ impl<'a> Builder<'a> {
         open.min_bits = 0;
         open.vectors.clear();
         self.open.push(open);
-        let shape = fill(self, base)?;
+        let align_floats = std::mem::replace(&mut self.align_floats, false);
+        let shape = fill(self, base);
+        self.align_floats = align_floats;
+        let shape = shape?;
         let mut open = self.open.pop().expect("the node opened above");
         let groups = self.pack(&mut open, offset);
         let leaves = self.layout.leaves.len() as u32..(self.layout.leaves.len() + open.leaves.len()) as u32;
@@ -311,10 +352,51 @@ impl<'a> Builder<'a> {
     }
 
     /// An event's fields. A delta event's field it may leave out is sent as a tail when its
-    /// `Changed` flag is set, as an optional's value is when present.
+    /// `Changed` flag is set, as an optional's value is when present. The floats of the rest
+    /// go on bytes after the head if they take at least `MIN_ALIGNED_BITS`.
     fn event_fields(&mut self, event: &'a Event, base: PathId) -> Result<ShapeId, Error> {
         let schema = self.schema;
-        self.fields_where(&event.fields, base, |field| event.delta && schema.delta_keeps(field.ty))
+        let kept = |field: &Field| event.delta && schema.delta_keeps(field.ty);
+        let floats: u32 = event.fields.iter().filter(|field| !kept(field)).map(|field| self.float_bits(field.ty)).sum();
+        self.align_floats = floats >= MIN_ALIGNED_BITS;
+        self.fields_where(&event.fields, base, kept)
+    }
+
+    /// The bits of the floats, doubles and full-precision vectors a value of `ty` holds in
+    /// its own node.
+    fn float_bits(&self, ty: TypeId) -> u32 {
+        let schema = self.schema;
+        match *schema.ty(ty) {
+            Type::Real { wide: false } => 32,
+            Type::Real { wide: true } => 64,
+            Type::RealVector => 96,
+            Type::Struct(id) => schema.structure(id).fields.iter().map(|field| self.float_bits(field.ty)).sum(),
+            Type::Bool
+            | Type::Int { .. }
+            | Type::Float { .. }
+            | Type::Vector { .. }
+            | Type::Rotation { .. }
+            | Type::Unit { .. }
+            | Type::CFrame { .. }
+            | Type::Enum(_)
+            | Type::Union(_)
+            | Type::Optional(_)
+            | Type::Array { .. }
+            | Type::Map { .. }
+            | Type::String(_)
+            | Type::Ascii(_)
+            | Type::Buffer(_)
+            | Type::Instance { .. }
+            | Type::Handle => 0,
+        }
+    }
+
+    /// A float, double or full-precision vector in a node of its own, sent on bytes after
+    /// the head.
+    fn aligned(&mut self, ty: TypeId, path: PathId) -> Result<ShapeId, Error> {
+        let node = self.node(0, path, |builder, base| builder.add(ty, base))?;
+        self.add_min_bits(u64::from(self.layout.node(node).bits))?;
+        Ok(self.tail(Tail::Aligned { path, node }))
     }
 
     /// Fields as a struct. Each field `kept` picks out is sent as a tail behind a `Changed`
@@ -331,7 +413,19 @@ impl<'a> Builder<'a> {
             let path = self.path(Some(base), Some(&field.name));
             let shape = if kept(field) {
                 let present = self.leaf(LeafKind::Changed, 1, path)?;
-                let node = self.node(0, path, |builder, base| builder.add(field.ty, base))?;
+                let schema = self.schema;
+                let node = self.node(0, path, |builder, base| {
+                    let shape = builder.add(field.ty, base)?;
+                    // A flag per item takes as many bits as items of one bit, so those are never
+                    // sent by item.
+                    if schema.delta_lists(field.ty)
+                        && let Some(&Tail::Array { element, .. }) = builder.current().tails.last()
+                        && builder.layout.node(element).min_bits > 1
+                    {
+                        builder.leaf(LeafKind::ByItem, 1, base)?;
+                    }
+                    Ok(shape)
+                })?;
                 self.tail(Tail::Optional { path, present, node, delta: true })
             } else {
                 self.add(field.ty, path)?
@@ -435,6 +529,7 @@ impl<'a> Builder<'a> {
                 let axes = self.quantized_axes(min, max, step, path)?;
                 Ok(self.shape(Shape::Vector(axes)))
             }
+            Type::Real { .. } | Type::RealVector if self.align_floats => self.aligned(ty, path),
             Type::Real { wide: false } => leaf(self, Codec::F32, u64::from(u32::MAX)),
             // The low word, then the high word, whose leaf stands for the whole value.
             Type::Real { wide: true } => {
@@ -630,6 +725,71 @@ mod tests {
     }
 
     #[test]
+    fn a_delta_events_list_of_values_is_kept_and_may_send_only_its_changed_items() {
+        let source = "struct P { X: u8 } event A from Server @delta { Hp: u16[..8], Names: string[], Parts: P[], Seen: u8[] @sorted, Flags: bool[..8] }";
+        let schema = parse(source).expect("valid");
+        let layout = layout(&schema).expect("lays out");
+        let node = layout.channels[0].events[0].node;
+        let tails = layout.tails(node);
+        // A list of values is a delta field; a list of structs or a sorted list is sent whole.
+        let kept: Vec<bool> = tails.iter().map(|tail| matches!(tail, Tail::Optional { delta: true, .. })).collect();
+        assert_eq!(kept, [true, true, false, false, true]);
+        let kinds = |tail: usize| {
+            let Tail::Optional { node: inner, .. } = tails[tail] else { panic!("a delta field") };
+            assert!(matches!(layout.tails(inner), [Tail::Array { .. }]));
+            layout.leaves(inner).iter().map(|leaf| leaf.kind).collect::<Vec<LeafKind>>()
+        };
+        assert_eq!(kinds(0), [LeafKind::Count { min: 0 }, LeafKind::ByItem]);
+        // A flag per bool takes as many bits as the bools, so a list of them is sent whole.
+        assert_eq!(kinds(4), [LeafKind::Count { min: 0 }]);
+    }
+
+    #[test]
+    fn a_lone_event_of_a_byte_or_more_sends_no_id() {
+        let schema = parse("event A from Server { X: u8 } event B from Client { F: bool }").expect("valid");
+        let layout = layout(&schema).expect("lays out");
+        let lone = |from: Side| {
+            let channel =
+                layout.channels.iter().find(|channel| channel.from == from && channel.remote == Remote::Reliable);
+            channel.expect("each side has both channels")
+        };
+        let (byte, bit) = (lone(Side::Server), lone(Side::Client));
+        assert_eq!((byte.events[0].code_bits, byte.ids.bits), (0, 0));
+        assert_eq!(layout.leaves(byte.events[0].node)[0].position, 0);
+        assert_eq!(layout.node(byte.events[0].node).min_bits, 8);
+        // One bit of message would let a frame's zero padding read as a message.
+        assert_eq!((bit.events[0].code_bits, bit.ids.bits), (1, 1));
+    }
+
+    #[test]
+    fn an_events_floats_go_on_bytes_after_its_head() {
+        let source = "struct Pose { At: vector, Speed: f64 } \
+                      event A from Client { Fire: bool, P: Pose, Other: f32 } event B from Client { One: f32 }";
+        let schema = parse(source).expect("valid");
+        let layout = layout(&schema).expect("lays out");
+        let channel = &layout.channels[2];
+        let laid = |name: &str| {
+            let found = channel.events.iter().find(|event| schema.events[event.event].name.as_ref() == name);
+            found.expect("the event is on the client's reliable channel")
+        };
+        let event = |name: &str| laid(name).node;
+        let id_bits = laid("A").code_bits;
+        let aligned: Vec<u32> = layout
+            .tails(event("A"))
+            .iter()
+            .map(|tail| match tail {
+                Tail::Aligned { node, .. } => layout.node(*node).bits,
+                other => panic!("expected the floats' own nodes, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(aligned, [96, 64, 32]);
+        assert_eq!(layout.node(event("A")).bits, id_bits + 1, "the id and the bool");
+        assert_eq!(layout.node(event("A")).min_bits, id_bits + 1 + 192);
+        // One f32 is fewer than `MIN_ALIGNED_BITS`, so it stays in the head.
+        assert!(layout.tails(event("B")).is_empty());
+    }
+
+    #[test]
     fn each_remote_numbers_its_own_events() {
         let source = "event A from Client { } event B from Client unreliable { } event C from Client { }";
         let schema = parse(source).expect("valid");
@@ -675,15 +835,23 @@ mod tests {
         let padded: Vec<bool> =
             layout.tails(node).iter().map(|tail| matches!(tail, Tail::Array { padded: true, .. })).collect();
         assert_eq!(padded, [false, false, true]);
-        assert_eq!(layout.node(node).min_bits, 1 + 3 + 24 + 3);
+        assert_eq!(layout.node(node).min_bits, 3 + 24 + 3);
+    }
+
+    /// The node of the first event's first field, an optional: floats there stay in the head.
+    fn optional_node(layout: &Layout) -> NodeId {
+        let Tail::Optional { node, .. } = layout.tails(layout.channels[0].events[0].node)[0] else {
+            panic!("the event's first tail is an optional")
+        };
+        node
     }
 
     #[test]
     fn doubles_vectors_rotations_and_group_words_are_atoms() {
-        let text = "event A from Server { F: bool, D: f64, V: vector, R: rotation(1), G: int(0..99999), H: int(0..99999), I: int(0..99999), Q: vector(0..255, 1) }";
+        let text = "struct S { F: bool, D: f64, V: vector, R: rotation(1), G: int(0..99999), H: int(0..99999), I: int(0..99999), Q: vector(0..255, 1) } event A from Server { S: S? }";
         let schema = parse(text).expect("valid");
         let layout = layout(&schema).expect("lays out");
-        let leaves = layout.leaves(layout.channels[0].events[0].node);
+        let leaves = layout.leaves(optional_node(&layout));
         let first = |codec: fn(&Codec) -> bool| {
             let slot = leaves.iter().position(|leaf| matches!(&leaf.kind, LeafKind::Value(value) if codec(value)));
             let slot = slot.expect("the vector is laid out");
@@ -697,10 +865,10 @@ mod tests {
 
     #[test]
     fn ordering_keeps_doubles_vectors_rotations_and_groups_together() {
-        let text = "event A from Server { F: bool, D: f64, T: u3, V: vector, R: rotation(1), G: int(0..99999), H: int(0..99999), I: int(0..99999), K: u5 }";
+        let text = "struct S { F: bool, D: f64, T: u3, V: vector, R: rotation(1), G: int(0..99999), H: int(0..99999), I: int(0..99999), K: u5 } event A from Server { S: S? }";
         let schema = parse(text).expect("valid");
         let layout = layout(&schema).expect("lays out");
-        let leaves = layout.leaves(layout.channels[0].events[0].node);
+        let leaves = layout.leaves(optional_node(&layout));
         let follows = |kind: fn(&LeafKind) -> bool, count: usize| {
             let start = leaves.iter().position(|leaf| kind(&leaf.kind)).expect("the leaf is laid out");
             for slot in start + 1..start + count {
@@ -743,9 +911,9 @@ mod tests {
 
     #[test]
     fn doubles_take_two_words_and_maps_a_tail() {
-        let schema = parse("event A from Server { D: f64, M: map(u8, bool, ..4) }").expect("valid");
+        let schema = parse("struct S { D: f64, M: map(u8, bool, ..4) } event A from Server { S: S? }").expect("valid");
         let layout = layout(&schema).expect("lays out");
-        let node = layout.channels[0].events[0].node;
+        let node = optional_node(&layout);
         let bits: Vec<u32> = layout.leaves(node).iter().map(|leaf| leaf.bits).collect();
         assert_eq!(bits, [32, 32, 3]);
         assert!(matches!(layout.tails(node)[0], Tail::Map { count: Count::Head { min: 0, max: 4, .. }, .. }));

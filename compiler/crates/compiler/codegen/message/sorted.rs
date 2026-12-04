@@ -116,7 +116,8 @@ impl<'a> Writer<'_, '_, 'a> {
 
 impl<'a> Reader<'_, '_, 'a> {
     /// Reads a sorted list of `total` items into the local `list`, refusing one whose items
-    /// leave the range or whose codes run past the bits.
+    /// leave the range or whose codes run past the bits: after each code where the reader checks
+    /// values, else once after the last.
     pub(super) fn read_sorted(
         &self,
         element: NodeId,
@@ -150,16 +151,18 @@ impl<'a> Reader<'_, '_, 'a> {
             ),
             ast.gt(self.cursor(), self.bit_limit()),
         );
-        let each = vec![
+        let mut each = vec![
             Stmt::Local { name: gap, ty: None, value: None },
             Stmt::Assign(
                 vec![ast.name(gap), self.cursor()],
                 vec![emitter.call(Piece::ReadCoded, [self.source(), self.cursor(), ast.name(order)])],
             ),
             assign(ast.name(previous), ast.add(ast.name(previous), next)),
-            when(bad, vec![self.refuse()]),
-            assign(ast.index(ast.name(list), ast.name(position)), stored(ast.name(previous))),
         ];
+        if self.checks_values() {
+            each.push(when(bad, vec![self.refuse()]));
+        }
+        each.push(assign(ast.index(ast.name(list), ast.name(position)), stored(ast.name(previous))));
         // A bit at least for each gap after the first item and the order.
         let least = ast.add(total, ast.number(f64::from(bits + SORTED_K_BITS - 1)));
         let order_bad = ast.binary(
@@ -171,15 +174,20 @@ impl<'a> Reader<'_, '_, 'a> {
         // Checked before the table is made, so a short frame cannot make the server allocate.
         let too_many = ast.binary(BinOp::And, ast.lt(ast.number(0), total), ast.gt(least, self.room()));
         out.push(when(too_many, vec![self.refuse()]));
-        let body = vec![
+        let mut body = vec![
             local(previous, first),
             increase(self.cursor(), ast.number(bits)),
             local(order, ast.invoke(BAND, [peek(self.cursor()), ast.number(mask(SORTED_K_BITS) as f64)])),
             increase(self.cursor(), ast.number(SORTED_K_BITS)),
-            when(head_bad, vec![self.refuse()]),
-            assign(ast.index(ast.name(list), ast.number(1)), stored(ast.name(previous))),
-            Stmt::For { variable: position, from: ast.number(2), to: total, body: each },
         ];
+        if self.checks_values() {
+            body.push(when(head_bad, vec![self.refuse()]));
+        }
+        body.push(assign(ast.index(ast.name(list), ast.number(1)), stored(ast.name(previous))));
+        body.push(Stmt::For { variable: position, from: ast.number(2), to: total, body: each });
+        if !self.checks_values() {
+            body.push(when(ast.gt(self.cursor(), self.bit_limit()), vec![self.refuse()]));
+        }
         out.push(local(list, ast.cast(ast.invoke(TABLE_CREATE, [total]), "any")));
         out.push(when(ast.lt(ast.number(0), total), body));
     }

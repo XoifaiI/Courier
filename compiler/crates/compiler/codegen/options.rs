@@ -6,7 +6,8 @@ pub enum Mode {
     /// Plain write and read functions with handler tables, in one file.
     Codec,
     /// An `API` table with an object per event (`Fire`, `On`, `AddMiddleware`) and per
-    /// function (`Invoke`), on top of the Courier runtime.
+    /// function (`Invoke`), on top of the Courier runtime: a module for each side, so a client
+    /// never loads the server's code nor the server a client's.
     Api,
 }
 
@@ -34,10 +35,10 @@ pub enum Storage {
 /// The file of an `Api` module being written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApiFile {
-    /// `init.luau`: the public types, in front of the implementation.
+    /// `init.luau`: the public types, in front of the side's module.
     Init,
-    /// `Implementation.luau`.
-    Implementation,
+    /// `Server.luau` or `Client.luau`.
+    Side,
 }
 
 /// Where an `Api` module finds the Courier runtime.

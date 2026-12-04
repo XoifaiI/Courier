@@ -170,6 +170,7 @@ impl<'a> Writer<'_, '_, 'a> {
                 | LeafKind::Value(_)
                 | LeafKind::Presence
                 | LeafKind::Changed
+                | LeafKind::ByItem
                 | LeafKind::Count { .. }
                 | LeafKind::Tag { .. }
                 | LeafKind::Group { .. } => {}

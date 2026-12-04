@@ -16,16 +16,19 @@
 //! - The bit section is read from bit 0 of byte 0, the low bit of each byte first. It holds the
 //!   messages one after another, each:
 //!   1. the event's id, a prefix code (see `IdCodes`) among its channel's events, shorter for
-//!      heavier events;
+//!      heavier events, or nothing in a channel of one event that takes a byte or more;
 //!   2. the head: the event's fixed-size values at the bit positions of its leaves;
 //!   3. its tails (`Tail`) in order, the values whose size is known only once sent: a list's or
 //!      map's count and items, a string's, ascii's or buffer's length, an optional's or union variant's
 //!      node, each item and node with a head and tails of its own. A padded list's items
-//!      start after zero bits up to the next byte.
+//!      start after zero bits up to the next byte. So do the floats, doubles and full-precision
+//!      vectors of an event whose own such values take at least 64 bits (`Tail::Aligned`):
+//!      each run of them in a row starts on a byte and takes whole bytes, a float or axis 4.
 //!
 //!   Unused bits of the section's last byte are zero. A reader stops at id 0, which those zero
 //!   bits read as, or when fewer bits than an id's first read are left before the bytes not yet
-//!   read.
+//!   read. Where no ids are sent, it stops when fewer bits than a message takes are left, which
+//!   those zero bits, at most 7, always are.
 //! - The byte section holds the bytes of strings, ascii and buffers, written from the end of the
 //!   frame backwards: the first one written is last. A reader keeps a cursor at the frame's end
 //!   and moves it down by each value's length, so by the end of the last message it is where

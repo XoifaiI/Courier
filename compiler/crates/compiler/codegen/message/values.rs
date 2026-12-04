@@ -34,14 +34,20 @@ pub(super) struct Stores<'s> {
     pub(super) predeclared: &'s [bool],
     /// Keep full-width ints, f32s and f64s as plain numbers, for a direct buffer write.
     pub(super) raw: bool,
+    /// The raw f32s the caller checks to be finite itself, once for a whole list.
+    pub(super) summed: &'s dyn Fn(usize) -> bool,
 }
 
 fn every(_: usize) -> bool {
     true
 }
 
+fn none(_: usize) -> bool {
+    false
+}
+
 impl Stores<'static> {
-    pub(super) const ALL: Stores<'static> = Stores { include: &every, predeclared: &[], raw: false };
+    pub(super) const ALL: Stores<'static> = Stores { include: &every, predeclared: &[], raw: false, summed: &none };
 }
 
 /// A check a read still needs.
@@ -89,6 +95,7 @@ pub(super) fn is_stored_early(schema: &Schema, kind: LeafKind) -> bool {
         LeafKind::Value(Codec::Bool | Codec::Enum { optional: true, .. })
         | LeafKind::Presence
         | LeafKind::Changed
+        | LeafKind::ByItem
         | LeafKind::Tag { .. } => true,
         LeafKind::Value(Codec::Enum { id, optional: false }) => is_matched_in_turn(schema.enumeration(id).values.len()),
         LeafKind::Value(Codec::Int { .. } | Codec::Float { .. } | Codec::F32 | Codec::F64 { .. })
@@ -195,6 +202,10 @@ impl<'a> Writer<'_, '_, 'a> {
                     let changed = ast.name(self.delta.changed(leaf.path));
                     ast.if_else(changed, self.flag_bit(node, slot), ast.number(0))
                 }
+                LeafKind::ByItem => {
+                    let by_item = ast.name(self.delta.by_item(leaf.path));
+                    ast.if_else(by_item, self.flag_bit(node, slot), ast.number(0))
+                }
                 LeafKind::Value(Codec::Enum { id, optional: true }) => {
                     let missing = ast.eq(emitter.read(leaf.path), ast.nil());
                     let index = self.enum_index(context, id, emitter.read(leaf.path), 1, leaf.path);
@@ -294,7 +305,7 @@ impl<'a> Writer<'_, '_, 'a> {
                 }
                 // The other parts come from the call at the first part.
                 LeafKind::Rotation { .. } | LeafKind::Unit { .. } | LeafKind::Group { .. } => continue,
-                LeafKind::Presence | LeafKind::Changed | LeafKind::Tag { .. } => {
+                LeafKind::Presence | LeafKind::Changed | LeafKind::ByItem | LeafKind::Tag { .. } => {
                     unreachable!("is_stored_early leaves flags and tags to early_values")
                 }
             };
@@ -365,6 +376,7 @@ impl<'a> Writer<'_, '_, 'a> {
             Codec::Float { min, step, steps } => bind(self.stored_float(min, step, steps, value)),
             // An enum matched by comparing names is stored early, so this one is looked up.
             Codec::Enum { id, optional: false } => bind(self.enum_index(context, id, value, 0, leaf.path)),
+            Codec::F32 if stores.raw && (stores.summed)(slot) => bind(value),
             Codec::F32 if stores.raw => vec![
                 self.bind(slot, locals, value, stores.predeclared),
                 self.finite_f32(context, ast.name(locals[slot]), leaf.path),
@@ -477,7 +489,9 @@ impl<'a> Reader<'_, '_, 'a> {
     /// The Luau type of a leaf's local.
     pub(super) fn leaf_type(&self, leaf: &Leaf) -> Cow<'a, str> {
         match leaf.kind {
-            LeafKind::Presence | LeafKind::Changed | LeafKind::Value(Codec::Bool) => "boolean".into(),
+            LeafKind::Presence | LeafKind::Changed | LeafKind::ByItem | LeafKind::Value(Codec::Bool) => {
+                "boolean".into()
+            }
             LeafKind::Value(Codec::Enum { id, optional }) => {
                 let name: &'a str = &self.emitter.schema.enumeration(id).name;
                 if optional { format!("{name}?").into() } else { name.into() }
@@ -514,7 +528,7 @@ impl<'a> Reader<'_, '_, 'a> {
             | LeafKind::Group { .. }
             | LeafKind::Value(Codec::F64 { high: false }) => stored,
             LeafKind::Value(Codec::F64 { high: true }) => panic!("a double's high word is read with its low word"),
-            LeafKind::Presence | LeafKind::Changed | LeafKind::Value(Codec::Bool) => {
+            LeafKind::Presence | LeafKind::Changed | LeafKind::ByItem | LeafKind::Value(Codec::Bool) => {
                 panic!("flags are read with flag_value")
             }
         }
@@ -536,9 +550,13 @@ impl<'a> Reader<'_, '_, 'a> {
         ast.eq(ast.invoke(BAND, [stored, ast.hex(F32_EXPONENT)]), ast.hex(F32_EXPONENT))
     }
 
-    /// Reads an f32 with no f32 read beside it into its local, refusing NaN or infinity.
+    /// Reads an f32 with no f32 read beside it into its local, refusing NaN or infinity where
+    /// the reader checks values.
     pub(super) fn lone_float_assign(&self, context: ReadContext<'a>, leaf: &Leaf, name: Name<'a>) -> Block<'a> {
         let ast = self.emitter.ast;
+        if !self.checks_values() {
+            return vec![assign(ast.name(name), self.leaf_value(context, leaf, self.extract(context, leaf)))];
+        }
         let stored = self.emitter.temp('S');
         vec![
             local(stored, self.extract(context, leaf)),
@@ -581,36 +599,34 @@ impl<'a> Reader<'_, '_, 'a> {
         if matches!(leaf.kind, LeafKind::Value(Codec::F32)) || whole_double {
             let read = assign(target, self.leaf_value(context, leaf, self.extract(context, leaf)));
             return match context.sums.floats {
-                // One check after the list's loop.
-                Some(sum) => LeafRead {
-                    statements: vec![read, increase(ast.name(sum), ast.mul(target, ast.number(0)))],
-                    check: None,
-                },
-                None => LeafRead { statements: vec![read], check: Some(Check::Finite(name)) },
+                // One check after the list's loop. An f32 adds itself: f32s cannot add up past
+                // an f64's range, and one multiply fewer an item read Bench's Vectors 11% faster
+                // interpreted. A double could, so it adds `x * 0`, 0 or NaN.
+                Some(sum) => {
+                    let term = if whole_double { ast.mul(target, ast.number(0)) } else { target };
+                    LeafRead { statements: vec![read, increase(ast.name(sum), term)], check: None }
+                }
+                None if self.checks_values() => LeafRead { statements: vec![read], check: Some(Check::Finite(name)) },
+                None => LeafRead { statements: vec![read], check: None },
             };
         }
         let stored = emitter.temp('S');
-        if let (Some(raw), Some(_)) = (context.raw, leaf.check_max) {
-            // The caller checks the largest of several raw values at once.
-            let statements = vec![
-                assign(ast.name(raw), self.extract(context, leaf)),
-                assign(target, self.leaf_value(context, leaf, ast.name(raw))),
-            ];
-            return LeafRead { statements, check: None };
-        }
         let unchecked = || LeafRead {
             statements: vec![assign(target, self.leaf_value(context, leaf, self.extract(context, leaf)))],
             check: None,
         };
-        if context.checked && leaf.check_max.is_some() {
+        if (context.checked || !self.checks_values()) && leaf.check_max.is_some() {
             return unchecked();
         }
         match leaf.check_max {
             Some(max) => {
-                let statements = vec![
-                    local(stored, self.extract(context, leaf)),
-                    assign(target, self.leaf_value(context, leaf, ast.name(stored))),
-                ];
+                let stored_value = ast.name(stored);
+                let value = self.leaf_value(context, leaf, stored_value);
+                if value == stored_value {
+                    let statements = vec![assign(target, self.extract(context, leaf))];
+                    return LeafRead { statements, check: Some(Check::Limit(Limit { stored: name, max })) };
+                }
+                let statements = vec![local(stored, self.extract(context, leaf)), assign(target, value)];
                 LeafRead { statements, check: Some(Check::Limit(Limit { stored, max })) }
             }
             None => unchecked(),

@@ -1,6 +1,4 @@
 local function PackCFrame(Value: CFrame, Steps: number): (number, number, number, number, number, number, number)
-	-- Untyped: Roblox's native code already knows these are numbers. Typed locals ran no faster
-	-- there (77 ns a call either way), and typed parameters of a helper took longer.
 	local PX, PY, PZ, R00, R01, R02, R10, R11, R12, R20, R21, R22 = Value:GetComponents()
 	local X, Y, Z, W
 	local Trace = R00 + R11 + R22

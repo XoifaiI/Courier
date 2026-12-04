@@ -10,6 +10,7 @@
 
 use std::borrow::Cow;
 
+use crate::layout::Layout;
 use crate::luau::{Ast, Compile, Name, Stmt};
 
 /// One name of the runtime. Declared in this order, so each piece comes after the pieces it
@@ -26,6 +27,7 @@ pub enum Piece {
     StreamInstanceLists,
     DeltaSent,
     DeltaKept,
+    DeltaWords,
     Forget,
     OnFull,
     NewStream,
@@ -55,12 +57,29 @@ pub enum Piece {
     ReadCoded,
     HalfSqrt2,
     Sqrt2,
+    /// A CFrame's position and its rotation's three smallest quaternion parts. Its locals are
+    /// untyped: Roblox's native code already knows they are numbers, typed locals ran no
+    /// faster (77 ns a call either way), and typed parameters of a helper took longer.
     PackCFrame,
     UnpackRotation,
+    /// A direction's point on the octahedron `|x| + |y| + |z| = 1`, its lower half folded out
+    /// over the upper half's corners so that two coordinates in -1..1 name it. With no
+    /// direction (zero, NaN or infinite) the first part is NaN, for the caller to refuse.
     PackUnit,
+    /// The direction from `PackUnit`'s two parts, divided rather than scaled so that the middle
+    /// step is 0 and the last 1 exactly.
     UnpackUnit,
+    /// Each eight characters' seven bits, the first lowest, in seven bytes; the last
+    /// characters, fewer than eight, in only the bytes their bits reach. `bit32.lshift` drops
+    /// the fifth character's top three bits and `writeu16` keeps the sixth to eighth's low
+    /// sixteen, so neither is masked. False if a byte is not ASCII, for the caller to refuse;
+    /// what was written then goes unused.
     PackAscii,
     AsciiScratch,
+    /// Every seven bits back as a character below 128, so any bytes make ASCII. The last group
+    /// is read whole too: its bytes past the text are the frame's or the `READ_PAD` zeros
+    /// after it, and the characters they make are past the length. Its second word is read
+    /// from the group's fourth byte, so its bit 0 is the group's bit 24.
     UnpackAscii,
     FloatBits,
     F32Bits,
@@ -81,6 +100,13 @@ impl Text {
     fn luau(text: &'static str) -> Text {
         Text::Luau(Cow::Borrowed(text))
     }
+}
+
+/// `READ_PAD`: the bytes past a frame that a reader of its widest head may read, two words more
+/// than that head, and at least four words.
+pub fn read_pad(layout: &Layout) -> u32 {
+    let max_words = layout.events().map(|(_, event)| layout.node(event.node).words()).max().unwrap_or(0);
+    max_words.max(2) * 4 + 8
 }
 
 /// What a module's pieces depend on, from its schema and mode: the numbers of the pieces that
@@ -120,7 +146,7 @@ fn append_to_resetting_delta() -> String {
 
 impl Piece {
     /// Every piece, in the order they are declared.
-    pub const ALL: [Piece; 46] = [
+    pub const ALL: [Piece; 47] = [
         Piece::Header,
         Piece::HeaderBits,
         Piece::Gap,
@@ -131,6 +157,7 @@ impl Piece {
         Piece::StreamInstanceLists,
         Piece::DeltaSent,
         Piece::DeltaKept,
+        Piece::DeltaWords,
         Piece::Forget,
         Piece::OnFull,
         Piece::NewStream,
@@ -182,6 +209,7 @@ impl Piece {
             Piece::StreamInstanceLists => "STREAM_INSTANCES",
             Piece::DeltaSent => "DELTA_SENT",
             Piece::DeltaKept => "DELTA_KEPT",
+            Piece::DeltaWords => "DELTA_WORDS",
             Piece::Forget => "Forget",
             Piece::OnFull => "OnFull",
             Piece::NewStream => "NewStream",
@@ -260,6 +288,7 @@ impl Piece {
             | Piece::StreamInstanceLists
             | Piece::DeltaSent
             | Piece::DeltaKept
+            | Piece::DeltaWords
             | Piece::OnFull
             | Piece::BroadcastScratch
             | Piece::EmptyList
@@ -312,6 +341,7 @@ impl Piece {
             | Piece::StreamInstanceLists
             | Piece::DeltaSent
             | Piece::DeltaKept
+            | Piece::DeltaWords
             | Piece::Forget
             | Piece::OnFull
             | Piece::NewStream
@@ -352,6 +382,8 @@ impl Piece {
             // What each sender's last message of each delta event held: by player on the
             // server, under `true` on a client.
             Piece::DeltaKept => Text::luau("local DELTA_KEPT: { [any]: { [string]: { [string]: any } } } = {}\n"),
+            // The words of flags a delta event's writer made for its lists that may go by item.
+            Piece::DeltaWords => Text::luau("local DELTA_WORDS: { number } = {}\n"),
             // Drops what a player that left last sent of the delta events.
             Piece::Forget => Text::luau("local function Forget(Player: any)\n\tDELTA_KEPT[Player] = nil\nend\n"),
             Piece::OnFull => Text::luau("local OnFull: ((Stream: Stream) -> ())? = nil\n"),
@@ -407,6 +439,12 @@ impl Pieces {
 
     pub fn contains(self, piece: Piece) -> bool {
         self.0 & (1 << piece as u32) != 0
+    }
+
+    /// Whether code that used these pieces writes into a stream, and calls `OnFull` when it
+    /// fills: what `SetOnFull` sets is used only then.
+    pub fn fills_streams(self) -> bool {
+        self.contains(Piece::Full) || self.contains(Piece::Overflow)
     }
 
     /// These pieces and every piece they need.

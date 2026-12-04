@@ -38,9 +38,11 @@ pub const MIN: &str = "math.min";
 pub const ROUND: &str = "math.round";
 
 pub const TABLE_CREATE: &str = "table.create";
+/// Rather than `#`: Bench's 500 strings wrote 9.7% slower natively with `#`, 4% faster
+/// interpreted.
+pub const STRING_LEN: &str = "string.len";
 pub const TABLE_CLONE: &str = "table.clone";
 
-pub const STRING_LEN: &str = "string.len";
 pub const STRING_SUB: &str = "string.sub";
 
 pub const TYPEOF: &str = "typeof";
