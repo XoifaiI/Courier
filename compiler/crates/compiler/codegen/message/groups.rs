@@ -5,7 +5,7 @@
 
 use super::read::{ReadContext, Reader};
 use super::segments::HeadSize;
-use super::write::{Writer, number};
+use super::write::{Writer, local_number};
 use super::{CARRY, WORD};
 use crate::layout::{LeafSlot, NodeId};
 use crate::luau::builtins::FLOOR;
@@ -40,7 +40,7 @@ impl<'a> Writer<'_, '_, 'a> {
                 Some(high) => {
                     let high = high.index();
                     let whole = emitter.temp('R');
-                    out.push(number(whole, packed));
+                    out.push(local_number(whole, packed));
                     let high_word = ast.invoke(FLOOR, [ast.mul(ast.name(whole), ast.number(CARRY))]);
                     out.push(self.bind(high, locals, high_word, predeclared));
                     let low_word = ast.sub(ast.name(whole), ast.mul(ast.name(locals[high]), ast.number(WORD)));
@@ -83,7 +83,7 @@ impl<'a> Reader<'_, '_, 'a> {
                 Some(high) => ast.add(part(group.low), ast.mul(part(high), ast.number(WORD))),
             };
             let mut quotient = emitter.temp('R');
-            out.push(number(quotient, packed));
+            out.push(local_number(quotient, packed));
             if self.checks_values() {
                 out.push(when(ast.gt(ast.name(quotient), ast.number((group.product - 1) as f64)), refuse()));
             }

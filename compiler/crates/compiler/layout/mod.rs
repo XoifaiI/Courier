@@ -45,7 +45,7 @@ mod packing;
 mod types;
 
 pub use builder::{MAX_MIN_BITS, Measure, layout, measure, varies};
-pub use error::LayoutError;
+pub use error::{LayoutError, LayoutFailure, PathStep};
 pub use id_codes::{IdCode, IdCodes};
 pub use numbers::{bits_for, float_steps, mask, rotation_steps, unit_steps};
 pub use order::SEGMENT_WORDS;

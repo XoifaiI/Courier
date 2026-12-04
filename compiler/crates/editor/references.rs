@@ -2,7 +2,6 @@
 //! references and rename. A field name stands for itself alone; any other name is followed to
 //! its declaration and every type that uses it.
 
-use courier_compiler::Error;
 use courier_compiler::Span;
 use courier_compiler::schema::{SourceFile, SpannedToken, is_word, parse_unit, tokenize, tokenize_file};
 use lsp_types::{
@@ -42,6 +41,11 @@ impl<'s> RenameTargets<'s> {
             RenameTargets::Field { occurrence, .. } => std::slice::from_ref(occurrence),
             RenameTargets::Type { occurrences, .. } => occurrences,
         }
+    }
+
+    /// The places in the file with index `file`.
+    fn in_file(&self, file: usize) -> impl Iterator<Item = &Occurrence> {
+        self.occurrences().iter().filter(move |occurrence| occurrence.file == file)
     }
 }
 
@@ -123,12 +127,7 @@ pub fn references_unit(files: &[SourceFile], uris: &[Uri], current: usize, posit
 
 /// Whether a file of the unit declares `name`.
 fn is_declared(files: &[SourceFile], name: &str) -> bool {
-    for tokens in tokenize_unit(files) {
-        if declarations(&tokens).iter().any(|declaration| declaration.name == name) {
-            return true;
-        }
-    }
-    false
+    tokenize_unit(files).iter().any(|tokens| declarations(tokens).iter().any(|declaration| declaration.name == name))
 }
 
 /// `text` with the `old_len` bytes at each span replaced by `new_text`.
@@ -155,24 +154,13 @@ fn check_rename_parses(files: &[SourceFile], targets: &RenameTargets, new_name: 
     }
     let mut renamed_texts: Vec<String> = Vec::with_capacity(files.len());
     for (file, source) in files.iter().enumerate() {
-        let spans: Vec<Span> = targets
-            .occurrences()
-            .iter()
-            .filter(|occurrence| occurrence.file == file)
-            .map(|occurrence| occurrence.span)
-            .collect();
+        let spans: Vec<Span> = targets.in_file(file).map(|occurrence| occurrence.span).collect();
         renamed_texts.push(replace_spans(source.text, &spans, targets.name().len(), new_name));
     }
     let renamed_files: Vec<SourceFile> =
-        files.iter().zip(&renamed_texts).map(|(source, text)| SourceFile::new(source.name, text)).collect();
-    let Err(error) = parse_unit(&renamed_files) else { return Ok(()) };
-    let problem = match error {
-        Error::Schema(_, problem) => problem.to_string(),
-        other @ (Error::Layout { .. } | Error::TooManyLocals { .. } | Error::FunctionTooLarge { .. }) => {
-            other.to_string()
-        }
-    };
-    Err(format!("renaming \"{}\" to \"{new_name}\" would break the schema: {problem}", targets.name()))
+        files.iter().zip(&renamed_texts).map(|(source, text)| SourceFile { name: source.name, text }).collect();
+    let Err(failure) = parse_unit(&renamed_files) else { return Ok(()) };
+    Err(format!("renaming \"{}\" to \"{new_name}\" would break the schema: {}", targets.name(), failure.error))
 }
 
 /// The edits that rename every occurrence, grouped by file.
@@ -181,9 +169,7 @@ fn rename_edit(files: &[SourceFile], uris: &[Uri], targets: &RenameTargets, new_
     let mut documents: Vec<TextDocumentEdit> = Vec::new();
     for (file, uri) in uris.iter().enumerate().take(files.len()) {
         let edits: Vec<OneOf<TextEdit, AnnotatedTextEdit>> = targets
-            .occurrences()
-            .iter()
-            .filter(|occurrence| occurrence.file == file)
+            .in_file(file)
             .map(|occurrence| {
                 let range = lsp_range(files[file].text, occurrence.span, length);
                 OneOf::Left(TextEdit { range, new_text: new_name.to_string() })
@@ -232,8 +218,11 @@ mod tests {
     #[test]
     fn renaming_a_type_follows_it_across_files() {
         let files = [
-            SourceFile::new("A.courier", "event Hit from Server { W: Weapon, L: Weapon[..2] }"),
-            SourceFile::new("B.courier", "enum Weapon { Sword, Bow }\nunion U { Weapon, Other { Weapon: u8 } }"),
+            SourceFile { name: "A.courier", text: "event Hit from Server { W: Weapon, L: Weapon[..2] }" },
+            SourceFile {
+                name: "B.courier",
+                text: "enum Weapon { Sword, Bow }\nunion U { Weapon, Other { Weapon: u8 } }",
+            },
         ];
         let uris: Vec<Uri> = ["file:///a.courier", "file:///b.courier"].map(|uri| uri.parse().expect("a uri")).to_vec();
         assert_eq!(references_unit(&files, &uris, 1, Position::new(0, 6)).len(), 3);
@@ -253,7 +242,7 @@ mod tests {
 
     #[test]
     fn a_type_that_appears_once_is_renamed_only_when_declared() {
-        let files = [SourceFile::new("A.courier", "event Hit from Server { W: u8, X: Missing }")];
+        let files = [SourceFile { name: "A.courier", text: "event Hit from Server { W: u8, X: Missing }" }];
         let uris: Vec<Uri> = vec!["file:///a.courier".parse().expect("a uri")];
         let rename = |character: u32| rename_unit(&files, &uris, 0, Position::new(0, character), "Byte").err();
         assert_eq!(rename(27).as_deref(), Some(NOT_RENAMEABLE), "u8 is built in");
@@ -263,7 +252,10 @@ mod tests {
 
     #[test]
     fn a_field_name_goes_nowhere_even_when_a_type_has_its_name() {
-        let files = [SourceFile::new("A.courier", "struct Weapon { X: u8 }\nevent Hit from Server { Weapon: Weapon }")];
+        let files = [SourceFile {
+            name: "A.courier",
+            text: "struct Weapon { X: u8 }\nevent Hit from Server { Weapon: Weapon }",
+        }];
         let uris: Vec<Uri> = vec!["file:///a.courier".parse().expect("a uri")];
         assert_eq!(definition_unit(&files, &uris, 0, Position::new(1, 25)), None, "the field");
         assert!(definition_unit(&files, &uris, 0, Position::new(1, 33)).is_some(), "the type after it");

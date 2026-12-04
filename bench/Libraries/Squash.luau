@@ -2,15 +2,14 @@
 
 --[=[
 	Squash: fires and listens for each test through Squash, for the Throughput and Attack runs.
-	Every write goes through one shared cursor with a capacity of 4096 bytes.
+	Every write goes through one shared cursor with a capacity of CAPACITY bytes.
+
+	Return type: the Squash Library
 --]=]
 
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local RunService = game:GetService("RunService")
+local Adapter = require("./Adapter")
 
 local Squash = require("../Vendor/squash") :: any
-
-local TESTS = { "Booleans", "Entities", "Strings", "Numbers", "Dict", "Vectors" }
 
 local CAPACITY = 4096
 
@@ -21,9 +20,7 @@ local Flag = Squash.boolean()
 
 local SERIALIZERS: { [string]: any } = {
 	Booleans = Squash.array(Flag),
-	Entities = Squash.array(
-		Squash.record({ id = Byte, x = Byte, y = Byte, z = Byte, orientation = Byte, animation = Byte })
-	),
+	Entities = Squash.array(Squash.record(Adapter.EntityFields(Byte))),
 	Strings = Squash.array(Text),
 	Numbers = Squash.array(Byte),
 	Dict = Squash.map(Text, Byte),
@@ -32,16 +29,6 @@ local SERIALIZERS: { [string]: any } = {
 
 local Cursor = Squash.cursor(CAPACITY)
 local Start = Squash.getpos(Squash.getbuf(Cursor))
-
-local function Remote(Name: string): RemoteEvent
-	if RunService:IsServer() then
-		local Event = Instance.new("RemoteEvent")
-		Event.Name = `Squash{Name}`
-		Event.Parent = ReplicatedStorage
-		return Event
-	end
-	return ReplicatedStorage:WaitForChild(`Squash{Name}`) :: RemoteEvent
-end
 
 local function Write(Name: string, Value: any): buffer
 	Squash.setpos(Squash.getbuf(Cursor), Start)
@@ -54,26 +41,18 @@ local function Read(Name: string, Data: buffer): any
 end
 
 local Remotes: { [string]: RemoteEvent } = {}
-for Name in SERIALIZERS do
-	Remotes[Name] = Remote(Name)
+for Test in SERIALIZERS do
+	Remotes[Test] = Adapter.Remote("Squash", Test)
 end
 
-local Fire: { [string]: (any) -> () } = {}
-for _, Test in TESTS do
-	local Target = Remotes[Test]
-	Fire[Test] = function(Value: any)
+return Adapter.Wrap(Remotes, function(Test: string, Target: RemoteEvent): (any) -> ()
+	return function(Value: any)
 		Target:FireServer(Write(Test, Value))
 	end
-end
-
-return {
-	Tests = TESTS,
-	Fire = Fire,
-	On = function(Test: string, Handler: (Player, any) -> ())
-		Remotes[Test].OnServerEvent:Connect(function(Player: Player, Data: unknown)
-			if typeof(Data) == "buffer" then
-				Handler(Player, Read(Test, Data))
-			end
-		end)
-	end,
-}
+end, function(Test: string, Target: RemoteEvent, Handler: (Player, any) -> ())
+	Target.OnServerEvent:Connect(function(Player: Player, Data: unknown)
+		if typeof(Data) == "buffer" then
+			Handler(Player, Read(Test, Data))
+		end
+	end)
+end)

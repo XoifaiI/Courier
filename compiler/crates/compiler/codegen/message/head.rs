@@ -14,9 +14,10 @@ use std::ops::Range;
 
 use super::read::{ReadContext, Reader, Start};
 use super::values::Stores;
-use super::whole::Direct;
+use super::whole::{Direct, DirectLeaf};
 use super::write::{Context, WriteLocals, Writer};
 use super::{BITS_PAST_CURSOR, CARRY};
+use crate::codegen::emitter::WordLocal;
 use crate::layout::{Leaf, NodeId, WORD_BITS, mask};
 use crate::luau::builtins::{
     BAND, BOR, BTEST, EXTRACT, FLOOR, LSHIFT, READU8, READU32, RSHIFT, WRITEU8, WRITEU16, WRITEU32,
@@ -104,7 +105,7 @@ impl<'a> Writer<'_, '_, 'a> {
         let ast = self.emitter.ast;
         let bits = self.emitter.layout.node(node).bits;
         let count = self.emitter.layout.node(node).words();
-        let scaled = |at: u32| Name::Temp('M', at % SCALED);
+        let scaled = |at: u32| WordLocal::Scaled.name(at % SCALED);
         let carry = |at: u32| ast.invoke(FLOOR, [ast.mul(ast.name(scaled(at)), ast.number(CARRY))]);
         let shift = ast.invoke(BAND, [self.cursor(), ast.number(7)]);
         let mut body: Block<'a> = vec![
@@ -184,12 +185,17 @@ impl<'a> Writer<'_, '_, 'a> {
 }
 
 impl<'a> Reader<'_, '_, 'a> {
-    /// How a leaf is read with one buffer call, inside a padded list.
-    pub(super) fn direct(&self, context: ReadContext<'a>, leaf: &Leaf) -> Option<Direct> {
+    /// How a leaf is read directly, inside a padded list.
+    pub(super) fn direct_leaf(&self, context: ReadContext<'a>, leaf: &Leaf) -> Option<DirectLeaf> {
         if !context.start.is_aligned() {
             return None;
         }
-        Direct::of(leaf)
+        DirectLeaf::of(leaf)
+    }
+
+    /// The buffer call that reads a leaf, inside a padded list.
+    pub(super) fn direct(&self, context: ReadContext<'a>, leaf: &Leaf) -> Option<Direct> {
+        self.direct_leaf(context, leaf)?.call()
     }
 
     /// Whether `leaf` is read from the two raw words it lies across rather than from two
@@ -212,7 +218,7 @@ impl<'a> Reader<'_, '_, 'a> {
         let layout = self.emitter.layout;
         let mut used = vec![false; layout.node(node).words() as usize];
         let shifted = |leaf: &&Leaf| {
-            leaf.is_placed() && self.direct(context, leaf).is_none() && !self.reads_raw_pair(context, leaf)
+            leaf.is_placed() && self.direct_leaf(context, leaf).is_none() && !self.reads_raw_pair(context, leaf)
         };
         for leaf in layout.leaves(node).iter().filter(shifted) {
             let word = leaf.word() as usize;
@@ -262,7 +268,10 @@ impl<'a> Reader<'_, '_, 'a> {
             FirstWord::Load => {
                 out.push(local(Name::Fixed("Byte"), self.cursor_byte()));
                 out.push(local(Name::Fixed("Shift"), ast.invoke(BAND, [self.cursor(), ast.number(7)])));
-                out.push(local(Name::Temp('A', start), ast.invoke(READU32, [self.source(), at_byte(ast, start * 4)])));
+                out.push(local(
+                    WordLocal::Raw.name(start),
+                    ast.invoke(READU32, [self.source(), at_byte(ast, start * 4)]),
+                ));
             }
             FirstWord::Loaded => {}
         }
@@ -274,7 +283,7 @@ impl<'a> Reader<'_, '_, 'a> {
                 // Past the last word only its top byte is needed, and the frame may end there.
                 let read = if at == count { READU8 } else { READU32 };
                 let offset = ast.add(ast.fixed("Byte"), ast.number(at * 4));
-                out.push(local(Name::Temp('A', at), ast.invoke(read, [self.source(), offset])));
+                out.push(local(WordLocal::Raw.name(at), ast.invoke(read, [self.source(), offset])));
             }
         }
         out
@@ -284,13 +293,16 @@ impl<'a> Reader<'_, '_, 'a> {
     /// word above.
     fn join_words(&self, node: NodeId, first: FirstWord, used: &[bool], high: &[bool]) -> Block<'a> {
         let ast = self.emitter.ast;
-        let raw = |at: u32| ast.name(Name::Temp('A', at));
+        let raw = |at: u32| ast.name(WordLocal::Raw.name(at));
         let mut out = Vec::new();
         for at in (0..self.emitter.layout.node(node).words()).filter(|at| used[*at as usize]) {
             // A loaded first word is `A0 >> Shift` already, and gains its high part in place.
             let loaded = at == 0 && first == FirstWord::Loaded;
-            let low =
-                if loaded { ast.name(Name::Temp('W', 0)) } else { ast.invoke(RSHIFT, [raw(at), ast.fixed("Shift")]) };
+            let low = if loaded {
+                ast.name(WordLocal::Shifted.name(0))
+            } else {
+                ast.invoke(RSHIFT, [raw(at), ast.fixed("Shift")])
+            };
             let value = if high[at as usize] {
                 // `<< Back << 1` is `<< (32 - Shift)` without the shift of 32 that Luau's
                 // lshift would turn into a shift of 0.
@@ -300,9 +312,9 @@ impl<'a> Reader<'_, '_, 'a> {
                 low
             };
             out.push(if loaded {
-                assign(ast.name(Name::Temp('W', 0)), value)
+                assign(ast.name(WordLocal::Shifted.name(0)), value)
             } else {
-                local(Name::Temp('W', at), value)
+                local(WordLocal::Shifted.name(at), value)
             });
         }
         out
@@ -322,7 +334,7 @@ impl<'a> Reader<'_, '_, 'a> {
             .layout
             .leaves(node)
             .iter()
-            .any(|leaf| self.direct(context, leaf).is_some() && words.contains(&leaf.word()));
+            .any(|leaf| self.direct_leaf(context, leaf).is_some() && words.contains(&leaf.word()));
         if !direct && !used.iter().any(|&is_used| is_used) {
             return Vec::new();
         }
@@ -334,7 +346,7 @@ impl<'a> Reader<'_, '_, 'a> {
         for (at, &is_used) in used.iter().enumerate() {
             if is_used {
                 let offset = at_byte(ast, at as u32 * 4);
-                out.push(local(Name::Temp('W', at as u32), ast.invoke(READU32, [self.source(), offset])));
+                out.push(local(WordLocal::Shifted.name(at as u32), ast.invoke(READU32, [self.source(), offset])));
             }
         }
         out
@@ -357,7 +369,11 @@ impl<'a> Reader<'_, '_, 'a> {
             // The first word arrives as a parameter, which the head words of lists read inside
             // this block would shadow. Copying it into a local of the block costs one move.
             let ast = self.emitter.ast;
-            return if used[0] { vec![local(Name::Temp('W', 0), ast.fixed(GIVEN_FIRST_WORD))] } else { Vec::new() };
+            return if used[0] {
+                vec![local(WordLocal::Shifted.name(0), ast.fixed(GIVEN_FIRST_WORD))]
+            } else {
+                Vec::new()
+            };
         }
         if context.start.is_aligned() {
             return self.load_aligned_words(context, node, &words, &used);
@@ -384,7 +400,7 @@ impl<'a> Reader<'_, '_, 'a> {
         offsets.dedup();
         let ast = self.emitter.ast;
         for offset in offsets {
-            out.push(local(Name::Temp('O', offset), ast.add(ast.fixed("Shift"), ast.number(offset))));
+            out.push(local(WordLocal::OffsetShift.name(offset), ast.add(ast.fixed("Shift"), ast.number(offset))));
         }
         out
     }
@@ -400,13 +416,14 @@ impl<'a> Reader<'_, '_, 'a> {
         if let Some(direct) = self.direct(context, leaf) {
             return ast.invoke(direct.read(), [self.source(), at_byte(ast, leaf.position() / 8)]);
         }
-        let word = |at: u32| ast.name(Name::Temp('W', at));
+        let word = |at: u32| ast.name(WordLocal::Shifted.name(at));
         let at = leaf.word();
         let offset = leaf.offset_in_word();
         if self.reads_raw_pair(context, leaf) {
-            let shift = ast.name(Name::Temp('O', offset));
-            let low = ast.invoke(RSHIFT, [ast.name(Name::Temp('A', at)), shift]);
-            let high = ast.invoke(LSHIFT, [ast.name(Name::Temp('A', at + 1)), ast.sub(ast.number(WORD_BITS), shift)]);
+            let shift = ast.name(WordLocal::OffsetShift.name(offset));
+            let low = ast.invoke(RSHIFT, [ast.name(WordLocal::Raw.name(at)), shift]);
+            let high =
+                ast.invoke(LSHIFT, [ast.name(WordLocal::Raw.name(at + 1)), ast.sub(ast.number(WORD_BITS), shift)]);
             let joined = ast.invoke(BOR, [low, high]);
             return if leaf.bits() == WORD_BITS {
                 joined
@@ -434,7 +451,7 @@ impl<'a> Reader<'_, '_, 'a> {
     /// Whether a flag's bit is set, in its loaded head word.
     pub(super) fn flag_value(&self, leaf: &Leaf) -> ExprId {
         let ast = self.emitter.ast;
-        let word = ast.name(Name::Temp('W', leaf.word()));
+        let word = ast.name(WordLocal::Shifted.name(leaf.word()));
         ast.invoke(BTEST, [word, ast.hex(1 << leaf.offset_in_word())])
     }
 }

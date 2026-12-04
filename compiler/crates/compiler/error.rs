@@ -1,19 +1,19 @@
 //! The errors the compiler returns, worded the way the CLI prints them.
 
-use crate::layout::LayoutError;
+use crate::layout::LayoutFailure;
 use crate::luau::limits::{MAX_LOCALS, MAX_REGISTERS};
-use crate::schema::{SchemaError, Span};
+use crate::schema::SchemaFailure;
 
 /// What the compiler refuses. A schema and a layout each own their error, and the rest are
 /// raised by code generation.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// The schema text is wrong at `Span`.
-    #[error("{0}: {1}")]
-    Schema(Span, SchemaError),
-    /// The schema is valid but a value cannot be sent; `path` names it, as `Event.Field`.
-    #[error("{path}: {problem}")]
-    Layout { path: String, problem: LayoutError },
+    /// The schema text is wrong.
+    #[error(transparent)]
+    Schema(#[from] SchemaFailure),
+    /// The schema is valid but a value cannot be sent.
+    #[error(transparent)]
+    Layout(#[from] LayoutFailure),
     /// The module declares more enums, unions and functions than Luau allows top level locals.
     #[error(
         "the module needs {needed} top level locals, over Luau's limit of {MAX_LOCALS}, one for each enum, union and function; merge some"

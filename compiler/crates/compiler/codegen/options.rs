@@ -1,6 +1,8 @@
 //! What a module is generated as: a codec or an API, where it finds the runtime, and how it
 //! keeps its functions.
 
+use crate::schema::Side;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     /// Plain write and read functions with handler tables, in one file.
@@ -22,9 +24,35 @@ impl Mode {
     }
 }
 
+/// One module being generated: the codec's one file, or the API module of one side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Target {
+    Codec,
+    /// The module of the side it runs on, which sends that side's events and receives the other's.
+    Api(Side),
+}
+
+impl Target {
+    pub(crate) fn mode(self) -> Mode {
+        match self {
+            Target::Codec => Mode::Codec,
+            Target::Api(_) => Mode::Api,
+        }
+    }
+
+    /// Whether the module reads the frames `from` sends: a codec reads every channel, and a
+    /// side's module only the other side's.
+    pub(crate) fn reads(self, from: Side) -> bool {
+        match self {
+            Target::Codec => true,
+            Target::Api(side) => side != from,
+        }
+    }
+}
+
 /// Where a module keeps its writer and reader functions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Storage {
+pub(crate) enum Storage {
     /// Each in a local of its own, called directly.
     Locals,
     /// In the `WRITERS` and `READERS` tables, for a module whose functions would be more
@@ -34,7 +62,7 @@ pub enum Storage {
 
 /// The file of an `Api` module being written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ApiFile {
+pub(crate) enum ApiFile {
     /// `init.luau`: the public types, in front of the side's module.
     Init,
     /// `Server.luau` or `Client.luau`.

@@ -1,4 +1,4 @@
-local function NewHandle(Value: Instance?): InstanceHandle
+local function HandleFor(Value: Instance?): InstanceHandle
 	if Value == nil then
 		return EMPTY_HANDLE
 	end

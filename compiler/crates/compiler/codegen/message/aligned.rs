@@ -7,7 +7,7 @@
 
 use super::head::byte_plus;
 use super::read::Reader;
-use super::write::{Writer, number};
+use super::write::{Writer, local_number};
 use crate::layout::{Codec, Layout, LeafKind, NodeId, PathId, Tail};
 use crate::luau::builtins::{BAND, READF32, READF64, RSHIFT, WRITEF32, WRITEF64};
 use crate::luau::{Ast, Block, ExprId, Name, Stmt, assign, increase, local};
@@ -81,7 +81,7 @@ impl<'a> Writer<'_, '_, 'a> {
         let mut out: Block<'a> = self.mark(path, behind).into_iter().collect();
         out.push(assign(self.cursor(), aligned_cursor(ast, behind)));
         if !self.sized {
-            out.push(self.room(Some(ast.number(bits))));
+            out.push(self.check_room(ast.number(bits)));
         }
         let byte = emitter.temp('B');
         let mut block = vec![local(byte, ast.floor_div(self.cursor(), ast.number(8)))];
@@ -93,7 +93,7 @@ impl<'a> Writer<'_, '_, 'a> {
                 for leaf in layout.leaves(node) {
                     let Some(float) = float_of(leaf.kind) else { continue };
                     let value = emitter.temp('X');
-                    loads.push(number(value, emitter.read(leaf.path)));
+                    loads.push(local_number(value, emitter.read(leaf.path)));
                     let write = match float {
                         Float::Single => WRITEF32,
                         Float::Double => WRITEF64,
@@ -142,7 +142,7 @@ impl<'a> Reader<'_, '_, 'a> {
                     Float::Double => READF64,
                 };
                 let at = byte_plus(ast, byte, offset + leaf.position() / 8);
-                out.push(number(name, ast.invoke(call, [self.source(), at])));
+                out.push(local_number(name, ast.invoke(call, [self.source(), at])));
                 // A double's value stands at its high word, which follows its low word.
                 let slot = if matches!(float, Float::Double) { slot + 1 } else { slot };
                 read[slot] = ast.name(name);

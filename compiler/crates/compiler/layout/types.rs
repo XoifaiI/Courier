@@ -7,7 +7,7 @@
 
 use std::ops::Range;
 
-use super::id_codes::IdCodes;
+use super::id_codes::{IdCode, IdCodes};
 use super::numbers::mask;
 use super::packing::{Chunk, group_bits};
 use crate::ids::id;
@@ -457,18 +457,10 @@ pub struct EventLayout {
     pub event: usize,
     /// Its number among its channel's events, from 1; 0 ends a frame.
     pub id: u32,
-    /// The id as sent, `code_bits` wide (see `IdCodes`): none in a channel that sends no ids.
-    pub code: u32,
-    pub code_bits: u32,
+    /// Its channel's index in `Layout::channels`, whose `ids` hold the code it is sent as.
+    pub channel: usize,
     pub role: Role,
     pub node: NodeId,
-}
-
-impl EventLayout {
-    /// The id as sent, or None in a channel that sends no ids.
-    pub fn sent_id(&self) -> Option<u32> {
-        (self.code_bits > 0).then_some(self.code)
-    }
 }
 
 /// One of the two remotes each side sends over.
@@ -484,7 +476,7 @@ impl Remote {
 
     /// The remote an event is sent over.
     pub fn of(event: &Event) -> Remote {
-        if event.reliable { Remote::Reliable } else { Remote::Unreliable }
+        if event.is_reliable() { Remote::Reliable } else { Remote::Unreliable }
     }
 }
 
@@ -581,6 +573,17 @@ impl<'a> Layout<'a> {
 
     pub fn variant_nodes(&self, range: &Range<u32>) -> &[NodeId] {
         &self.variants[range.start as usize..range.end as usize]
+    }
+
+    /// The code `event` is sent as, `width` bits wide: none in a channel that sends no ids.
+    pub fn event_code(&self, event: &EventLayout) -> IdCode {
+        self.channels[event.channel].ids.code(event.id)
+    }
+
+    /// The id `event` is sent as, or None in a channel that sends no ids.
+    pub fn sent_id(&self, event: &EventLayout) -> Option<u32> {
+        let IdCode { code, width } = self.event_code(event);
+        (width > 0).then_some(code)
     }
 
     /// Every event, with its direction.

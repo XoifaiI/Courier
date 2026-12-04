@@ -10,36 +10,20 @@
 use std::cell::OnceCell;
 use std::ops::Range;
 
+use super::HeadCheck;
 use super::aligned::{align_cursor, aligned_run, continues_run, is_sized};
 use super::delta::{DeltaFields, ListDelta};
-use super::sorted::is_float_key;
-use super::HeadCheck;
 use crate::codegen::emitter::{Binding, Emitter};
-use crate::codegen::luau_types::{Perspective, fields_typed, parameters};
+use crate::codegen::luau_types::{Perspective, parameters, typed_fields};
 use crate::codegen::options::{Mode, Storage};
 use crate::codegen::pieces::Piece;
-use crate::layout::{Codec, Count, EventLayout, Layout, LeafKind, NodeId, PathId, Tail};
+use crate::layout::{Count, EventLayout, Layout, NodeId, PathId, Tail};
 use crate::luau::builtins::{ERROR, READU32, WRITEU32};
 use crate::luau::{
-    BinOp, Block, Compile, ExprId, Function, Name, Stmt, TableStyle, TypedName, assign, increase, local, typed_local,
-    when, when_else,
+    BinOp, Block, Compile, ExprId, Function, Name, Stmt, TypedName, assign, increase, local, typed_local, when,
+    when_else,
 };
 use crate::schema::{ERROR_REASON, RESULT_OK, Role, UnionId};
-
-/// The byte offset of the cursor in a stream's header. The runtime's templates use the same
-/// header offsets.
-pub(super) const HEADER_CURSOR: u32 = 0;
-/// The byte offset of the limit in a stream's header: where string bytes begin.
-pub(super) const HEADER_LIMIT: u32 = 4;
-/// The byte offset of `Top` in a stream's header: the strings' bytes are written below it.
-pub(super) const HEADER_TOP: u32 = 8;
-/// The byte offset of the count of instances in a stream's header.
-pub(super) const HEADER_INSTANCES: u32 = 12;
-/// The byte offset of `Mark` in a stream's header: where the padding of the first padded list
-/// starts. A last word, at 20, is the stream's length, which only the templates read.
-///
-/// Measured: `buffer.len` costs four times a read.
-pub(super) const HEADER_MARK: u32 = 16;
 
 /// What the writer of one event generates its code from, and the state it keeps while it does.
 pub(super) struct Writer<'e, 'f, 'a> {
@@ -134,12 +118,12 @@ impl<'a> WriteLocals<'a> {
         WriteLocals { leaves, counts, unions }
     }
 
-    /// The count of tail `tail`: a number when fixed, else its local.
-    pub(super) fn count(&self, emitter: &Emitter<'_, 'a>, tail: usize, count: Count) -> ExprId {
+    /// The count of the tail at `tail_index`: a number when fixed, else its local.
+    pub(super) fn count(&self, emitter: &Emitter<'_, 'a>, tail_index: usize, count: Count) -> ExprId {
         match count {
             Count::Fixed(fixed) => emitter.ast.number(fixed),
             Count::Head { .. } | Count::Coded { .. } => {
-                emitter.ast.name(self.counts[tail].expect("a tail whose count is sent has a count local"))
+                emitter.ast.name(self.counts[tail_index].expect("a tail whose count is sent has a count local"))
             }
         }
     }
@@ -189,12 +173,19 @@ impl<'a> Writer<'_, '_, 'a> {
     }
 
     /// Overflows unless `bits` more fit below the limit, where string bytes begin.
-    pub(super) fn room(&self, bits: Option<ExprId>) -> Stmt<'a> {
+    pub(super) fn check_room(&self, bits: ExprId) -> Stmt<'a> {
         let ast = self.emitter.ast;
-        let end = match bits {
-            Some(bits) => ast.add(self.cursor(), bits),
-            None => self.cursor(),
-        };
+        self.overflow_past_limit(ast.add(self.cursor(), bits))
+    }
+
+    /// Overflows when the cursor is past the limit.
+    pub(super) fn check_cursor(&self) -> Stmt<'a> {
+        self.overflow_past_limit(self.cursor())
+    }
+
+    /// Overflows when `end` is past the limit.
+    fn overflow_past_limit(&self, end: ExprId) -> Stmt<'a> {
+        let ast = self.emitter.ast;
         when(ast.gt(end, ast.fixed("Limit")), self.overflow())
     }
 
@@ -205,16 +196,15 @@ impl<'a> Writer<'_, '_, 'a> {
         vec![Stmt::Return(vec![*call])]
     }
 
-    /// The header word at `offset`.
-    pub(super) fn header(&self, offset: u32) -> ExprId {
-        let ast = self.emitter.ast;
-        ast.invoke(READU32, [self.stream(), ast.number(offset)])
+    /// The header word `word`, one of the `Header...` pieces that give an offset.
+    pub(super) fn header(&self, word: Piece) -> ExprId {
+        self.emitter.ast.invoke(READU32, [self.stream(), self.emitter.piece(word)])
     }
 
-    /// Sets the header word at `offset` to `value`.
-    pub(super) fn write_header(&self, offset: u32, value: ExprId) -> Stmt<'a> {
+    /// Sets the header word `word` to `value`.
+    pub(super) fn write_header(&self, word: Piece, value: ExprId) -> Stmt<'a> {
         let ast = self.emitter.ast;
-        ast.run(ast.invoke(WRITEU32, [self.stream(), ast.number(offset), value]))
+        ast.run(ast.invoke(WRITEU32, [self.stream(), self.emitter.piece(word), value]))
     }
 
     /// Writes a node in its own scope: its head, then its tails.
@@ -226,7 +216,7 @@ impl<'a> Writer<'_, '_, 'a> {
             out.extend(self.counts(node, &locals, context));
             let bits = emitter.layout.node(node).bits;
             if check == HeadCheck::Needed && bits > 0 {
-                out.push(self.room(Some(emitter.ast.number(bits))));
+                out.push(self.check_room(emitter.ast.number(bits)));
             }
             out.extend(self.head(node, &locals, context, None));
             out.extend(self.tails(node, &locals, context, bits));
@@ -249,8 +239,8 @@ impl<'a> Writer<'_, '_, 'a> {
                 // A run of aligned floats is written at its first.
                 Tail::Aligned { .. } if continues_run(layout, node, index) => {}
                 Tail::Aligned { path, .. } => {
-                    let behind = if index == 0 { behind } else { 0 };
-                    out.extend(self.write_aligned(path, &aligned_run(layout, node, index), behind));
+                    let run_behind = if index == 0 { behind } else { 0 };
+                    out.extend(self.write_aligned(path, &aligned_run(layout, node, index), run_behind));
                 }
                 Tail::Optional { path, node: inner, delta, .. } => {
                     let sent =
@@ -330,60 +320,6 @@ impl<'a> Writer<'_, '_, 'a> {
         }
     }
 
-    /// What an item of a distinct list is sent as, so that two items its reader would see as
-    /// one have the same key: an int or float as the number it is stored as, an f32 as its
-    /// bits (with -0 as 0, which a reader sees as equal), and a string as itself, since one
-    /// longer than its most bytes has already raised an error.
-    fn sent_key(&self, element: NodeId, item: ExprId) -> ExprId {
-        let (emitter, ast) = (self.emitter, self.emitter.ast);
-        let layout = emitter.layout;
-        if let [Tail::Bytes { .. }] = layout.tails(element) {
-            return item;
-        }
-        let leaf = match layout.leaves(element) {
-            [leaf] => leaf,
-            // An f64 is two leaves, the words of the one number.
-            [leaf, _] if matches!(leaf.kind, LeafKind::Value(Codec::F64 { .. })) => leaf,
-            _ => panic!("a distinct list's item is one value, an f64 or a string"),
-        };
-        let LeafKind::Value(codec) = leaf.kind else { panic!("a distinct list's item has a value") };
-        match codec {
-            Codec::Int { min, span, wraps } => self.stored_int(min, span, wraps, item),
-            Codec::Float { min, step, steps } => self.stored_float(min, step, steps, item),
-            Codec::F32 => {
-                let bits = emitter.call(Piece::F32Bits, [item]);
-                ast.if_else(ast.eq(item, ast.number(0)), ast.number(0), bits)
-            }
-            // A table keys -0 and 0 as one, as a reader compares them.
-            Codec::F64 { .. } | Codec::Bool | Codec::Enum { .. } => item,
-        }
-    }
-
-    /// Raises an error when the distinct list at `path` holds an item twice among the `total`
-    /// it sends, as its reader sees them, since a server refuses such a list from a client,
-    /// dropping the whole frame. It runs after the items are written, so an item's own error
-    /// comes first. A NaN item is passed over, as the reader passes it over.
-    fn fail_repeats(&self, path: PathId, element: NodeId, total: ExprId, context: Context) -> Stmt<'a> {
-        let (emitter, ast) = (self.emitter, self.emitter.ast);
-        let (seen, position, item) = (emitter.temp('S'), emitter.temp('I'), emitter.temp('V'));
-        let message = format!("Courier: {} must hold no item twice", self.place(context, path));
-        let key = self.sent_key(element, ast.index(emitter.read(path), ast.name(position)));
-        let check = vec![
-            when(ast.index(ast.name(seen), ast.name(item)), vec![self.fail(message)]),
-            assign(ast.index(ast.name(seen), ast.name(item)), ast.boolean(true)),
-        ];
-        let mut each = vec![local(item, key)];
-        if is_float_key(emitter.layout, element) {
-            each.push(when(ast.eq(ast.name(item), ast.name(item)), check));
-        } else {
-            each.extend(check);
-        }
-        Stmt::Do(vec![
-            typed_local(seen, "{ [any]: boolean }", ast.table(Vec::new(), TableStyle::OneLine)),
-            Stmt::For { variable: position, from: ast.number(1), to: total, body: each },
-        ])
-    }
-
     /// The writer's body: the values worked out before the stream is touched, the head with the
     /// event's id if its channel sends ids, the tails, then the header stored back.
     fn message_body(&self, event: &EventLayout) -> Block<'a> {
@@ -394,7 +330,7 @@ impl<'a> Writer<'_, '_, 'a> {
         body.extend(self.early_values(node, &locals, context));
         body.extend(self.counts(node, &locals, context));
         body.extend(self.open_stream(event));
-        body.extend(self.head(node, &locals, context, event.sent_id()));
+        body.extend(self.head(node, &locals, context, self.emitter.layout.sent_id(event)));
         if self.mark == Mark::First {
             body.push(local(Name::Fixed("Mark"), self.emitter.ast.number(0)));
         }
@@ -408,7 +344,7 @@ impl<'a> Writer<'_, '_, 'a> {
     fn open_stream(&self, event: &EventLayout) -> Block<'a> {
         let (layout, ast) = (self.emitter.layout, self.emitter.ast);
         let mut bits = layout.node(event.node).bits;
-        let mut out = vec![local(Name::Fixed("Cursor"), self.header(HEADER_CURSOR))];
+        let mut out = vec![local(Name::Fixed("Cursor"), self.header(Piece::HeaderCursor))];
 
         if self.sized {
             // A message of a head and aligned floats takes at most 7 bits of padding.
@@ -423,21 +359,21 @@ impl<'a> Writer<'_, '_, 'a> {
             // through the full handler.
             let full = self.emitter.call(Piece::Full, [self.stream(), ast.number(bits), ast.number(0)]);
             out.push(when(
-                ast.gt(ast.add(self.cursor(), ast.number(bits)), self.header(HEADER_LIMIT)),
-                vec![ast.run(full), assign(self.cursor(), self.header(HEADER_CURSOR))],
+                ast.gt(ast.add(self.cursor(), ast.number(bits)), self.header(Piece::HeaderLimit)),
+                vec![ast.run(full), assign(self.cursor(), self.header(Piece::HeaderCursor))],
             ));
             return out;
         }
-        if self.has_tail(event, |tail| matches!(tail, Tail::Bytes { .. })) {
-            out.push(local(Name::Fixed("Top"), self.header(HEADER_TOP)));
+        if self.has_bytes(event) {
+            out.push(local(Name::Fixed("Top"), self.header(Piece::HeaderTop)));
         }
-        out.push(local(Name::Fixed("Limit"), self.header(HEADER_LIMIT)));
-        out.push(self.room(Some(ast.number(bits))));
-        if self.has_tail(event, |tail| matches!(tail, Tail::Instance { .. })) {
+        out.push(local(Name::Fixed("Limit"), self.header(Piece::HeaderLimit)));
+        out.push(self.check_room(ast.number(bits)));
+        if self.has_instances(event) {
             let listed = ast.index(self.emitter.piece(Piece::StreamInstanceLists), self.stream());
             let list = ast.or(listed, self.emitter.call(Piece::StreamInstances, [self.stream()]));
             out.push(local(Name::Fixed("Instances"), list));
-            out.push(local(Name::Fixed("InstanceCount"), self.header(HEADER_INSTANCES)));
+            out.push(local(Name::Fixed("InstanceCount"), self.header(Piece::HeaderInstances)));
         }
         out
     }
@@ -445,9 +381,9 @@ impl<'a> Writer<'_, '_, 'a> {
     /// Stores the cursor, and whatever else the message moved, back in the stream's header.
     fn close_stream(&self, event: &EventLayout) -> Block<'a> {
         let ast = self.emitter.ast;
-        let mut out = vec![self.write_header(HEADER_CURSOR, self.cursor())];
-        let unmarked = ast.eq(self.header(HEADER_MARK), ast.number(0));
-        let set = vec![self.write_header(HEADER_MARK, ast.fixed("Mark"))];
+        let mut out = vec![self.write_header(Piece::HeaderCursor, self.cursor())];
+        let unmarked = ast.eq(self.header(Piece::HeaderMark), ast.number(0));
+        let set = vec![self.write_header(Piece::HeaderMark, ast.fixed("Mark"))];
         match self.mark {
             Mark::Unpadded => {}
             Mark::At(_) => out.push(when(unmarked, set)),
@@ -456,18 +392,24 @@ impl<'a> Writer<'_, '_, 'a> {
                 out.push(when(ast.binary(BinOp::And, marked, unmarked), set));
             }
         }
-        if self.has_tail(event, |tail| matches!(tail, Tail::Instance { .. })) {
-            out.push(self.write_header(HEADER_INSTANCES, ast.fixed("InstanceCount")));
+        if self.has_instances(event) {
+            out.push(self.write_header(Piece::HeaderInstances, ast.fixed("InstanceCount")));
         }
-        if self.has_tail(event, |tail| matches!(tail, Tail::Bytes { .. })) {
-            out.push(self.write_header(HEADER_TOP, ast.fixed("Top")));
-            out.push(self.write_header(HEADER_LIMIT, ast.fixed("Limit")));
+        if self.has_bytes(event) {
+            out.push(self.write_header(Piece::HeaderTop, ast.fixed("Top")));
+            out.push(self.write_header(Piece::HeaderLimit, ast.fixed("Limit")));
         }
         out
     }
 
-    fn has_tail(&self, event: &EventLayout, found: impl Fn(&Tail) -> bool) -> bool {
-        self.emitter.layout.any_tail(event.node, &found)
+    /// Whether the message holds a string or buffer, which uses `Top` and `Limit`.
+    fn has_bytes(&self, event: &EventLayout) -> bool {
+        self.emitter.layout.any_tail(event.node, &|tail| matches!(tail, Tail::Bytes { .. }))
+    }
+
+    /// Whether the message holds an Instance, which uses the stream's list of them.
+    fn has_instances(&self, event: &EventLayout) -> bool {
+        self.emitter.layout.any_tail(event.node, &|tail| matches!(tail, Tail::Instance { .. }))
     }
 
     /// Binds the fields of a reply's variant to the writer's parameters. A success's results are
@@ -507,21 +449,21 @@ fn reply_parameters<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout) -> Optio
         Tail::Union { path, .. } => Some(*path),
         _ => None,
     })?;
-    let mut all = parameters(&fields_typed(emitter.schema, &declared.fields[..1], Perspective::Sender));
+    let mut all = parameters(&typed_fields(emitter.schema, &declared.fields[..1], Perspective::Sender));
     all.push(TypedName::new(Name::Fixed("Success"), "boolean"));
     all.push(TypedName::new(Name::Fixed(ERROR_REASON), "string?"));
     let results = &emitter.schema.function(function).results;
-    all.extend(parameters(&fields_typed(emitter.schema, results, Perspective::Sender)));
+    all.extend(parameters(&typed_fields(emitter.schema, results, Perspective::Sender)));
     Some(ReplySignature { parameters: all, result })
 }
 
 /// The name of `event`'s writer: `WriteHit`.
-pub fn writer_name<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout) -> Name<'a> {
+pub(crate) fn writer_name<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout) -> Name<'a> {
     emitter.ast.symbol("writer", format!("Write{}", emitter.schema.events[event.event].name))
 }
 
 /// The writer function of `event`.
-pub fn writer<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout, storage: Storage, mode: Mode) -> Stmt<'a> {
+pub(crate) fn writer<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout, storage: Storage, mode: Mode) -> Stmt<'a> {
     let ast = emitter.ast;
     emitter.begin_function();
     let declared = &emitter.schema.events[event.event];
@@ -539,7 +481,7 @@ pub fn writer<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout, storage: Stora
             Some(result)
         }
         None => {
-            signature.extend(parameters(&fields_typed(emitter.schema, &declared.fields, Perspective::Sender)));
+            signature.extend(parameters(&typed_fields(emitter.schema, &declared.fields, Perspective::Sender)));
             None
         }
     };
@@ -568,6 +510,6 @@ pub fn writer<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout, storage: Stora
 }
 
 /// `local name: number = value`.
-pub(super) fn number<'a>(name: Name<'a>, value: ExprId) -> Stmt<'a> {
+pub(super) fn local_number<'a>(name: Name<'a>, value: ExprId) -> Stmt<'a> {
     typed_local(name, "number", value)
 }

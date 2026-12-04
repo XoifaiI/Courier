@@ -122,19 +122,19 @@ pub(super) struct ListDelta<'a> {
     pub(super) previous: Name<'a>,
 }
 
-/// The locals of a delta list that may be sent by item: whether it is, and how many words of
-/// `DELTA_WORDS` the event's lists before it took.
+/// The locals of a delta list that may be sent by item: whether it is, how many words of
+/// `DELTA_WORDS` the event's lists before it took, and `words`, which counts the words the
+/// event's lists have taken so far and is shared by all its lists that may go by item.
 #[derive(Clone, Copy)]
 pub(super) struct ByItem<'a> {
     pub(super) flag: Name<'a>,
     pub(super) words_before: Name<'a>,
+    words: Name<'a>,
 }
 
 /// The fields a delta event's writer may leave out: none when it is not a delta event.
 pub(super) struct DeltaFields<'a> {
     fields: Vec<ChangedField<'a>>,
-    /// The words of `DELTA_WORDS` the event's lists have taken so far, if one may go by item.
-    words: Option<Name<'a>>,
 }
 
 impl<'a> DeltaFields<'a> {
@@ -142,28 +142,41 @@ impl<'a> DeltaFields<'a> {
     pub(super) fn of(emitter: &Emitter<'_, 'a>, node: NodeId) -> DeltaFields<'a> {
         let layout = emitter.layout;
         let fields = delta_fields(layout, node);
-        let words = fields.iter().any(|field| field.goes_by_item(layout)).then(|| emitter.temp('C'));
-        let fields = fields.into_iter().map(|field| {
-            let list = field.is_list(layout).then(|| ListDelta {
-                by_item: field
-                    .goes_by_item(layout)
-                    .then(|| ByItem { flag: emitter.temp('Y'), words_before: emitter.temp('D') }),
-                previous: emitter.temp('P'),
-            });
-            ChangedField { field, changed: emitter.temp('D'), compared: emitter.temp('K'), list }
-        });
-        DeltaFields { fields: fields.collect(), words }
+        let words = if fields.iter().any(|field| field.goes_by_item(layout)) { Some(emitter.temp('C')) } else { None };
+        let mut changed_fields = Vec::new();
+        for field in fields {
+            let mut list = None;
+            if field.is_list(layout) {
+                let mut by_item = None;
+                if let Some(words) = words.filter(|_| field.goes_by_item(layout)) {
+                    by_item = Some(ByItem { flag: emitter.temp('Y'), words_before: emitter.temp('D'), words });
+                }
+                list = Some(ListDelta { by_item, previous: emitter.temp('P') });
+            }
+            changed_fields.push(ChangedField { field, changed: emitter.temp('D'), compared: emitter.temp('K'), list });
+        }
+        DeltaFields { fields: changed_fields }
+    }
+
+    /// The field at `path`.
+    fn field_at(&self, path: PathId) -> Option<&ChangedField<'a>> {
+        self.fields.iter().find(|delta| delta.field.path == path)
+    }
+
+    /// The word counter shared by the event's lists that may go by item, if it has one.
+    fn words(&self) -> Option<Name<'a>> {
+        self.fields.iter().find_map(|delta| delta.list?.by_item).map(|by_item| by_item.words)
     }
 
     /// The local that says whether the delta field at `path` changed.
     pub(super) fn changed(&self, path: PathId) -> Name<'a> {
-        let found = self.fields.iter().find(|delta| delta.field.path == path);
+        let found = self.field_at(path);
         found.expect("only a delta field's tail and its Changed flag ask, and `of` gave each a local").changed
     }
 
     /// The locals of the delta list at `path`, if it is one.
     pub(super) fn list(&self, path: PathId) -> Option<ListDelta<'a>> {
-        self.fields.iter().find(|delta| delta.field.path == path).and_then(|delta| delta.list)
+        self.field_at(path).and_then(|delta| delta.list)
     }
 
     /// The local that says whether the delta list at `path` is sent by item.
@@ -182,7 +195,7 @@ fn previous<'a>(emitter: &Emitter<'_, 'a>, table: Piece, key: ExprId, event_name
     let ast = emitter.ast;
     let kept = ast.fixed("Kept");
     vec![
-        local(Name::Fixed("Kept"), ast.index(emitter.piece(table), key)),
+        typed_local(Name::Fixed("Kept"), "{ [string]: { [string]: any } }", ast.index(emitter.piece(table), key)),
         typed_local(
             Name::Fixed("Previous"),
             "{ [string]: any }?",
@@ -225,7 +238,7 @@ impl<'a> Writer<'_, '_, 'a> {
         }
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let mut out = previous(emitter, Piece::DeltaSent, self.stream(), self.event_name);
-        out.extend(self.delta.words.map(|words| local(words, ast.number(0))));
+        out.extend(self.delta.words().map(|words| local(words, ast.number(0))));
         let previous = ast.fixed("Previous");
         for &ChangedField { field, changed, compared, list } in &self.delta.fields {
             out.push(local(compared, self.compared(field)));
@@ -258,10 +271,9 @@ impl<'a> Writer<'_, '_, 'a> {
         let mut out = vec![typed_local(list.previous, "{ any }?", last), boolean(changed, ast.boolean(true))];
         let found = match list.by_item {
             Some(by_item) => {
-                let words = self.delta.words.expect("`of` gave an event with a by-item list a word count");
                 out.push(boolean(by_item.flag, ast.boolean(false)));
-                out.push(local(by_item.words_before, ast.name(words)));
-                self.flag_changes(field, changed, compared, list.previous, by_item.flag, words)
+                out.push(local(by_item.words_before, ast.name(by_item.words)));
+                self.flag_changes(field, changed, compared, list.previous, by_item.flag, by_item.words)
             }
             None => self.count_changes(changed, compared, list.previous),
         };
@@ -352,7 +364,7 @@ impl<'a> Writer<'_, '_, 'a> {
         let body = vec![
             local(count, word_items(ast, first, total)),
             local(flags, ast.index(emitter.piece(Piece::DeltaWords), stored)),
-            self.room(Some(ast.name(count))),
+            self.check_room(ast.name(count)),
             assign(self.cursor(), append),
             each_flagged(ast, flags, place, write_item),
         ];

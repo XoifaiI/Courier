@@ -1,4 +1,5 @@
 //! Turns a laid out schema into Luau.
+#![warn(unreachable_pub)]
 
 mod api;
 mod declarations;
@@ -9,5 +10,6 @@ mod module;
 mod options;
 mod pieces;
 
-pub use module::{File, generate};
+pub use module::{File, Generated, generate};
 pub use options::{Mode, Options, Runtime};
+pub use pieces::HEADER_WORDS;

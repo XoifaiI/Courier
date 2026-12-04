@@ -28,19 +28,41 @@ id! {
 }
 
 /// The limits on a count: an array's length, a map's entries, or a string's or buffer's bytes.
-/// `max` is `None` when there is no upper limit, and then `min` is 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Bounds {
-    pub min: u32,
-    pub max: Option<u32>,
+pub enum Bounds {
+    /// Any count from 0 up.
+    Unbounded,
+    /// From `min` to `max` items, both included, with `min` at most `max`.
+    Within { min: u32, max: u32 },
 }
 
 impl Bounds {
-    pub const UNBOUNDED: Bounds = Bounds { min: 0, max: None };
+    /// The fewest items: 0 when unbounded.
+    pub fn min(self) -> u32 {
+        match self {
+            Bounds::Unbounded => 0,
+            Bounds::Within { min, .. } => min,
+        }
+    }
+
+    /// The most items, or `None` when unbounded.
+    pub fn max(self) -> Option<u32> {
+        match self {
+            Bounds::Unbounded => None,
+            Bounds::Within { max, .. } => Some(max),
+        }
+    }
+
+    pub fn is_bounded(self) -> bool {
+        self != Bounds::Unbounded
+    }
 
     /// The count, when `min` and `max` are the same so every value has exactly that many.
     pub fn fixed(self) -> Option<u32> {
-        self.max.filter(|max| *max == self.min)
+        match self {
+            Bounds::Within { min, max } if min == max => Some(max),
+            Bounds::Within { .. } | Bounds::Unbounded => None,
+        }
     }
 }
 
@@ -52,6 +74,13 @@ pub struct ListForm {
     pub distinct: bool,
     pub columns: bool,
     pub view: bool,
+}
+
+impl ListForm {
+    /// Whether the list carries none of the attributes.
+    pub fn is_plain(self) -> bool {
+        self == ListForm::default()
+    }
 }
 
 /// How often an event with no weight is sent, against which `@weight` is measured.
@@ -66,6 +95,29 @@ pub const MAX_WEIGHT: f64 = 1_000_000.0;
 /// The largest span of a sorted list's items, `max - min`: below 2^31, so a gap and the
 /// Exp-Golomb code's offset fit one 32-bit word.
 pub const MAX_SORTED_SPAN: i64 = (1 << 31) - 1;
+/// The smallest error, in degrees, a `rotation` or `unit` may be sent with.
+pub const MIN_DEGREES: f64 = 0.001;
+/// The largest error, in degrees, a `rotation` or `unit` may be sent with.
+pub const MAX_DEGREES: f64 = 45.0;
+/// The largest count a bound on an array's length, a map's entries or a string's or buffer's bytes
+/// may name.
+pub const MAX_BOUND: u32 = 16_777_215;
+
+/// The field of a union value, in Luau, that holds the name of its variant.
+pub const UNION_TAG: &str = "Kind";
+/// The first field of a function's request and reply events, which pairs a reply with its call.
+pub const CALL_ID: &str = "CallId";
+/// The field of a function's reply event that holds its `{name}Result` union.
+pub const CALL_RESULT: &str = "Result";
+/// The variant of a function's result union for a call that succeeded; its fields are the
+/// function's results.
+pub const RESULT_OK: &str = "Ok";
+/// The variant of a function's result union for a call that failed.
+pub const RESULT_ERROR: &str = "Error";
+/// The one field of `RESULT_ERROR`: why the call failed.
+pub const ERROR_REASON: &str = "Reason";
+/// The most bytes an `ERROR_REASON` may hold.
+pub const MAX_REASON_BYTES: u32 = 200;
 
 /// A type a field can have. Types that hold other types refer to them by `TypeId`.
 #[derive(Debug, Clone, PartialEq)]
@@ -98,11 +150,13 @@ pub enum Type<'s> {
     },
     /// `vector` with no range: a `Vector3` whose axes are each an `f32`.
     RealVector,
-    /// `rotation(degrees)`: the rotation of a `CFrame`, sent to within `degrees`.
+    /// `rotation(degrees)`: the rotation of a `CFrame`, sent to within `degrees`, from
+    /// `MIN_DEGREES` to `MAX_DEGREES`.
     Rotation {
         degrees: f64,
     },
-    /// `unit(degrees)`: a direction, a `Vector3` of length 1, sent to within `degrees`.
+    /// `unit(degrees)`: a direction, a `Vector3` of length 1, sent to within `degrees`, from
+    /// `MIN_DEGREES` to `MAX_DEGREES`.
     Unit {
         degrees: f64,
     },
@@ -147,6 +201,7 @@ pub enum Type<'s> {
     Handle,
 }
 
+/// A named, typed value of an event, function, struct or variant.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Field<'s> {
     pub name: Name<'s>,
@@ -182,22 +237,40 @@ pub enum Role {
     Reply(FunctionId),
 }
 
+/// How an event is delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// Every message arrives, in order. With `delta` (`@delta`), each field
+    /// `Schema::delta_can_skip` is sent only when it changed since the event's last message on the
+    /// same stream, which a lost message would leave the receiver wrong about.
+    Reliable { delta: bool },
+    /// An event declared `unreliable`, which carries no Instances.
+    Unreliable,
+}
+
 /// An event, declared or made from a function by `Schema::desugar`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Event<'s> {
     pub name: Name<'s>,
     /// The side that sends it.
     pub from: Side,
-    /// False for an event declared `unreliable`, which then carries no Instances.
-    pub reliable: bool,
+    pub delivery: Delivery,
     pub role: Role,
     pub fields: Vec<Field<'s>>,
     /// How often it is sent against an event with no weight (`DEFAULT_WEIGHT`), which sets
     /// how short its id is.
     pub weight: f64,
-    /// `@delta`: each field `Schema::delta_keeps` is sent only when it changed since the
-    /// event's last message on the same stream.
-    pub delta: bool,
+}
+
+impl Event<'_> {
+    pub fn is_reliable(&self) -> bool {
+        self.delivery != Delivery::Unreliable
+    }
+
+    /// Whether the event is `@delta`.
+    pub fn is_delta(&self) -> bool {
+        self.delivery == (Delivery::Reliable { delta: true })
+    }
 }
 
 /// A function as declared: a call from `from` with `arguments`, answered with `results`.
@@ -248,24 +321,25 @@ pub enum Declaration {
     Union(UnionId),
 }
 
-/// The field of a union value, in Luau, that holds the name of its variant.
-pub const UNION_TAG: &str = "Kind";
-/// The first field of a function's request and reply events, which pairs a reply with its call.
-pub const CALL_ID: &str = "CallId";
-/// The field of a function's reply event that holds its `{name}Result` union.
-pub const CALL_RESULT: &str = "Result";
-/// The variant of a function's result union for a call that succeeded; its fields are the
-/// function's results.
-pub const RESULT_OK: &str = "Ok";
-/// The variant of a function's result union for a call that failed.
-pub const RESULT_ERROR: &str = "Error";
-/// The one field of `RESULT_ERROR`: why the call failed.
-pub const ERROR_REASON: &str = "Reason";
-/// The most bytes an `ERROR_REASON` may hold.
-pub const REASON_LENGTH: u32 = 200;
-/// The largest count a bound on an array's length, a map's entries or a string's or buffer's bytes
-/// may name.
-pub const MAX_SIZE: u32 = 16_777_215;
+impl Declaration {
+    /// The type a field of this declaration has.
+    pub fn ty(self) -> Type<'static> {
+        match self {
+            Declaration::Enum(id) => Type::Enum(id),
+            Declaration::Struct(id) => Type::Struct(id),
+            Declaration::Union(id) => Type::Union(id),
+        }
+    }
+
+    /// Its name in `schema`.
+    pub fn name<'a>(self, schema: &'a Schema) -> &'a str {
+        match self {
+            Declaration::Enum(id) => &schema.enumeration(id).name,
+            Declaration::Struct(id) => &schema.structure(id).name,
+            Declaration::Union(id) => &schema.union(id).name,
+        }
+    }
+}
 
 /// The name of the event that carries a function's reply.
 pub(super) fn reply_event_name(function: &str) -> String {
@@ -295,6 +369,38 @@ pub struct Schema<'s> {
     pub declarations: Vec<Declaration>,
 }
 
+impl Type<'_> {
+    /// Whether values of this type can be told apart by `==` in Luau, as a map's keys and a
+    /// `@distinct` list's items are: a bool, a number, an enum or a string. A float qualifies
+    /// although NaN is not equal to itself: a reader refuses a NaN map key, which no table can
+    /// hold (`message::maps`), and a distinct list's repeat check passes a NaN item over
+    /// (`message::sorted`, `message::write`).
+    pub fn is_key(&self) -> bool {
+        match self {
+            Type::Bool
+            | Type::Int { .. }
+            | Type::Float { .. }
+            | Type::Real { .. }
+            | Type::Enum(_)
+            | Type::String(_)
+            | Type::Ascii(_) => true,
+            Type::Vector { .. }
+            | Type::RealVector
+            | Type::Rotation { .. }
+            | Type::Unit { .. }
+            | Type::CFrame { .. }
+            | Type::Struct(_)
+            | Type::Union(_)
+            | Type::Optional(_)
+            | Type::Array { .. }
+            | Type::Map { .. }
+            | Type::Buffer(_)
+            | Type::Instance { .. }
+            | Type::Handle => false,
+        }
+    }
+}
+
 impl<'s> Schema<'s> {
     pub fn ty(&self, id: TypeId) -> &Type<'s> {
         &self.types[id.index()]
@@ -318,21 +424,19 @@ impl<'s> Schema<'s> {
 
     /// The id of `ty` in `types`, adding it if no equal type is there yet.
     pub fn intern(&mut self, ty: Type<'s>) -> TypeId {
-        if let Some(found) = self.types.iter().position(|existing| *existing == ty) {
-            return TypeId(found as u32);
+        match self.types.iter().position(|existing| *existing == ty) {
+            Some(found) => TypeId(found as u32),
+            None => TypeId::push(&mut self.types, ty),
         }
-        self.types.push(ty);
-        TypeId(self.types.len() as u32 - 1)
     }
 
-    /// Whether a delta event may leave out a field of this type while it is unchanged, its
-    /// receiver keeping the last value. True for a type Luau's `==` compares by value (not a
-    /// table, buffer or Instance) that takes more than the one bit its flag costs. A bare bool is
-    /// always sent. A list qualifies only as `delta_lists` says: its items are then compared one
-    /// by one, and a list of the same count may send only those that changed.
-    pub fn delta_keeps(&self, ty: TypeId) -> bool {
+    /// Whether a delta event may leave out a field of this type while it is unchanged. True for a
+    /// type Luau's `==` compares by value (not a table, buffer or Instance) that takes more than
+    /// the one bit its flag costs. A bare bool is always sent. A list qualifies only as
+    /// `delta_lists` says.
+    pub fn delta_can_skip(&self, ty: TypeId) -> bool {
         match self.ty(ty) {
-            Type::Optional(inner) => matches!(self.ty(*inner), Type::Bool) || self.delta_keeps(*inner),
+            Type::Optional(inner) => matches!(self.ty(*inner), Type::Bool) || self.delta_can_skip(*inner),
             Type::Array { .. } => self.delta_lists(ty),
             Type::Int { .. }
             | Type::Float { .. }
@@ -355,17 +459,34 @@ impl<'s> Schema<'s> {
         }
     }
 
-    /// Whether a delta event compares a list of this type item by item: a list that is not
-    /// sorted, distinct, of columns or a view, whose items `==` compares for what they hold.
+    /// Whether a delta event compares a list of this type item by item, and may send only the
+    /// items that changed: a list with no attribute whose items `==` compares for what they hold.
     pub fn delta_lists(&self, ty: TypeId) -> bool {
         let &Type::Array { element, form, .. } = self.ty(ty) else { return false };
-        let plain = !(form.sorted || form.distinct || form.columns || form.view);
-        let by_value = match self.ty(element) {
+        let items_compare_by_value = match self.ty(element) {
             Type::Bool => true,
+            // A list of lists or optionals is sent whole.
             Type::Optional(_) | Type::Array { .. } => false,
-            _ => self.delta_keeps(element),
+            // Every other element is as a field is: by value or not at all.
+            Type::Int { .. }
+            | Type::Float { .. }
+            | Type::Vector { .. }
+            | Type::Real { .. }
+            | Type::RealVector
+            | Type::Rotation { .. }
+            | Type::Unit { .. }
+            | Type::CFrame { .. }
+            | Type::Enum(_)
+            | Type::Struct(_)
+            | Type::Union(_)
+            | Type::Map { .. }
+            | Type::String(_)
+            | Type::Ascii(_)
+            | Type::Buffer(_)
+            | Type::Instance { .. }
+            | Type::Handle => self.delta_can_skip(element),
         };
-        plain && by_value
+        form.is_plain() && items_compare_by_value
     }
 
     /// Whether a value of this type carries an `Instance` or a `Handle` anywhere inside it.
@@ -404,14 +525,14 @@ impl<'s> Schema<'s> {
     /// - a request named as the function, sent from its side, whose fields are `CALL_ID` (a
     ///   `u16`) and then the arguments;
     /// - a `{name}Result` union with an `Ok` variant holding the results and an `Error` variant
-    ///   holding a `Reason` string of at most `REASON_LENGTH` bytes;
+    ///   holding a `Reason` string of at most `MAX_REASON_BYTES` bytes;
     /// - a `{name}Reply` event, sent from the other side, whose fields are `CALL_ID` and
     ///   `CALL_RESULT`, the result union.
     ///
-    /// The functions stay in `functions`. Run it once; `parse_unit` does.
-    pub fn desugar(&mut self) {
+    /// The functions stay in `functions`.
+    pub(super) fn desugar(&mut self) {
         let call_id = self.intern(Type::Int { min: 0, max: i64::from(u16::MAX), wraps: true });
-        let reason = self.intern(Type::String(Bounds { min: 0, max: Some(REASON_LENGTH) }));
+        let reason = self.intern(Type::String(Bounds::Within { min: 0, max: MAX_REASON_BYTES }));
         for index in 0..self.functions.len() {
             self.desugar_function(FunctionId(index as u32), call_id, reason);
         }
@@ -425,36 +546,37 @@ impl<'s> Schema<'s> {
         self.events.push(Event {
             name: function.name.clone(),
             from: function.from,
-            reliable: true,
+            delivery: Delivery::Reliable { delta: false },
             role: Role::Request(id),
             fields: request,
             weight: function.weight,
-            delta: false,
         });
 
-        self.unions.push(Union {
-            name: Cow::Owned(result_union_name(&function.name)),
-            variants: vec![
-                Variant { name: Cow::Borrowed(RESULT_OK), fields: function.results },
-                Variant {
-                    name: Cow::Borrowed(RESULT_ERROR),
-                    fields: vec![Field { name: Cow::Borrowed(ERROR_REASON), ty: reason }],
-                },
-            ],
-        });
-        let result = self.intern(Type::Union(UnionId(self.unions.len() as u32 - 1)));
+        let result_union = UnionId::push(
+            &mut self.unions,
+            Union {
+                name: Cow::Owned(result_union_name(&function.name)),
+                variants: vec![
+                    Variant { name: Cow::Borrowed(RESULT_OK), fields: function.results },
+                    Variant {
+                        name: Cow::Borrowed(RESULT_ERROR),
+                        fields: vec![Field { name: Cow::Borrowed(ERROR_REASON), ty: reason }],
+                    },
+                ],
+            },
+        );
+        let result = self.intern(Type::Union(result_union));
 
         self.events.push(Event {
             name: Cow::Owned(reply_event_name(&function.name)),
             from: function.from.other(),
-            reliable: true,
+            delivery: Delivery::Reliable { delta: false },
             role: Role::Reply(id),
             fields: vec![
                 Field { name: Cow::Borrowed(CALL_ID), ty: call_id },
                 Field { name: Cow::Borrowed(CALL_RESULT), ty: result },
             ],
             weight: function.weight,
-            delta: false,
         });
     }
 }

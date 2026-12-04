@@ -3,28 +3,31 @@
 
 --[=[
 	Courier: the runtime behind a compiled schema. It owns the remotes, sends each player's
-	messages once per Heartbeat, and runs handlers, middleware and calls
+	messages once per Heartbeat, and runs calls. Event holds an event's middleware and handler,
+	Runner the threads handlers run on, and Future what an invoke gives back
 
-	A middleware is a function of the event's Call; it can change Call.Args, which the handler then
-	receives, or Reject the call
+	A Schema is one side's module, tagged by its Side: it has the frame readers of that side
+	only, OnServer or OnClient, and Forget only on the server, where a client sends a delta event
+	and Forget drops what a player that left last sent of it. SetOnFull is there only where the
+	module writes messages, as a side that sends nothing never fills a stream
 
 	Call ids are 16 bit and count up across every peer; a new call skips an id whose call is still
-	waiting for its results, and fails only when all of that peer's ids are waiting. When a player
-	leaves, their streams go and each of their waiting calls fails with "the player left". Invoke
-	takes the request's writer and its values rather than a closure made for each call.
-	Measured: 79 ns an invoke this way against 95 ns with a closure made for each call
+	waiting for its results, and fails only when all of that peer's ids are waiting. Complete frees
+	an id before it settles its call, and a cancelled or timed out call frees its own. When a
+	player leaves, their streams go and each of their waiting calls fails with "the player left".
+	Invoke takes the request's writer and its values rather than a closure made for each call
 
 	StreamList holds the players' streams in an array and PlayerList holds each one's player at the
 	same index, so Flush walks them by index and sends without looking a stream up. The generated
-	code reads both arrays directly. Send, which a full stream calls, looks the owner up in
-	StreamOwner. Measured: 671 ns a Heartbeat for 16 players walking StreamList, against 795 ns
-	walking the PlayerStreams map. Each remote is read with its own reader, which knows only that
-	remote's events
+	code reads PlayerStreams, PlayerList, StreamList, ClientStreams, Invoke, Complete, Event and
+	the Deliver functions directly. A player's streams are the reliable one at index 1 and the
+	unreliable one at index 2. Send, which a full stream calls, looks the owner up in StreamOwner.
+	Each remote is read with its own reader, which knows only that remote's events
 
-	ReliableCapacity and UnreliableCapacity are read when streams are made: a player's as they join,
-	a client's when the schema binds. The other Config fields are read each time they are used.
-	ReliableCapacity is how much a stream holds before it sends early, and MaxFrameBytes is the
-	biggest frame the server will read from a client
+	ReliableCapacity and UnreliableCapacity are read when streams are made: a player's as they
+	join, a client's when the schema binds. The other Config fields are read each time they are
+	used. ReliableCapacity is how much a stream holds before it sends early, and MaxFrameBytes is
+	the biggest frame the server will read from a client
 
 	The server makes the remotes when the schema binds and listens on them before parenting them,
 	so a client never finds a remote nobody listens to. It marks them with the schema's hash, and a
@@ -41,41 +44,91 @@
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 
-local Types = require("@self/Types")
+local Event = require("@self/Event")
 local Future = require("@self/Future")
-local Result = require("@self/Result")
+local Runner = require("@self/Runner")
 
-local Spawn = Future.Spawn
+export type Call = Event.Call
+export type Event = Event.Event
+export type Future<T...> = Future.Future<T...>
+export type Middleware = Event.Middleware
 
-type Args = Types.Args
-type Config = Types.Config
-type Reply = Types.Reply
-type Schema = Types.Schema
-type Stream = Types.Stream
+type Reply = Event.Reply
+type Remote = {
+	FireClient: (self: any, Player: Player, ...any) -> (),
+	FireServer: (self: any, ...any) -> (),
+}
+type Stream = buffer
 type Done = (Success: boolean, ...any) -> ()
 type ServerReader = (Frame: buffer, Sender: Player, Received: { any }?) -> boolean
+type ClientReader = (Frame: buffer, Received: { any }?) -> boolean
 
-export type Call = Types.Call
-export type Event = Types.Event
-export type Future<T...> = Types.Future<T...>
-export type Middleware = Types.Middleware
+type CommonSchema = {
+	NewStream: (Capacity: number) -> Stream,
+	SetOnFull: ((Handler: (Stream: Stream) -> ()) -> ())?,
+	IsEmpty: (Stream: Stream) -> boolean,
+	Finish: (Stream: Stream) -> (buffer, { any }?),
+	SchemaHash: number,
+}
+
+type ServerSchema = CommonSchema & {
+	Side: "Server",
+	ReadReliableOnServer: ServerReader,
+	ReadUnreliableOnServer: ServerReader,
+	Forget: ((Player: Player) -> ())?,
+}
+
+type ClientSchema = CommonSchema & {
+	Side: "Client",
+	ReadReliableOnClient: ClientReader,
+	ReadUnreliableOnClient: ClientReader,
+}
+
+type Schema = ServerSchema | ClientSchema
+
+type Config = {
+	ReliableCapacity: number,
+	UnreliableCapacity: number,
+	InvokeTimeout: number,
+	MaxFrameBytes: number,
+	OnFrame: ((Player: Player, Success: boolean) -> ())?,
+}
 
 local IS_SERVER = RunService:IsServer()
 
-local Reliable: RemoteEvent = nil :: any
-local Unreliable: UnreliableRemoteEvent = nil :: any
+local RELIABLE_STREAM = 1
+local UNRELIABLE_STREAM = 2
 
-local Courier = {}
+local CALL_IDS = 65536
 
-Courier.Config = {
+local NOT_BOUND = "Courier: no schema is bound yet; require the schema's module first"
+
+local UnboundSchema: CommonSchema = {
+	NewStream = function(Capacity: number): Stream
+		error(NOT_BOUND)
+	end,
+	IsEmpty = function(Stream: Stream): boolean
+		error(NOT_BOUND)
+	end,
+	Finish = function(Stream: Stream): (buffer, { any }?)
+		error(NOT_BOUND)
+	end,
+	SchemaHash = 0,
+}
+
+local Config: Config = {
 	ReliableCapacity = 1048576,
 	UnreliableCapacity = 900,
 	InvokeTimeout = 30,
 	MaxFrameBytes = 65536,
-	OnFrame = nil,
-} :: Config
+}
 
-local Bound: Schema? = nil
+local IsBound = false
+local Bound: CommonSchema = UnboundSchema
+local Forget: ((Player: Player) -> ())? = nil
+
+local Reliable: RemoteEvent = nil :: any
+local Unreliable: UnreliableRemoteEvent = nil :: any
 
 local PlayerStreams: { [Player]: { Stream } } = {}
 local PlayerList: { Player } = {}
@@ -84,24 +137,11 @@ local ClientStreams: { Stream } = {}
 local StreamOwner: { [Stream]: Player } = {}
 local StreamReliable: { [Stream]: boolean } = {}
 
-local CALL_IDS = 65536
-
 local PendingByPlayer: { [Player]: { [number]: Done } } = {}
 local ClientPending: { [number]: Done } = {}
 local NextCallId = 0
 
-local SUCCESS = Result.SUCCESS
-local Rejections: { [string]: Types.Result<nil, string> } = setmetatable({}, { __mode = "v" }) :: any
 local WarnedFrameSize = false
-
-local function SendResults(Reply: Reply, Name: string, Sender: Player?, CallId: number, Success: boolean, ...: any)
-	if Success then
-		Reply(Sender, CallId, true, ...)
-		return
-	end
-	warn(`Courier: the handler for {Name} failed: {(...)}`)
-	Reply(Sender, CallId, false, "the handler failed")
-end
 
 local function PendingFor(Peer: Player?): { [number]: Done }?
 	if Peer then
@@ -110,8 +150,8 @@ local function PendingFor(Peer: Player?): { [number]: Done }?
 	return ClientPending
 end
 
-local function SendFrame(Stream: Stream, Remote: any, Player: Player?)
-	local Frame, Instances = (Bound :: Schema).Finish(Stream)
+local function SendFrame(Stream: Stream, Remote: Remote, Player: Player?)
+	local Frame, Instances = Bound.Finish(Stream)
 	if Player then
 		if Instances then
 			Remote:FireClient(Player, Frame, Instances)
@@ -131,61 +171,66 @@ local function Send(Stream: Stream)
 end
 
 local function NewStreams(Owner: Player?): { Stream }
-	local Schema = Bound :: Schema
 	local Streams = {
-		Schema.NewStream(Courier.Config.ReliableCapacity),
-		Schema.NewStream(Courier.Config.UnreliableCapacity),
+		Bound.NewStream(Config.ReliableCapacity),
+		Bound.NewStream(Config.UnreliableCapacity),
 	}
-	StreamReliable[Streams[1]] = true
-	StreamReliable[Streams[2]] = false
+	StreamReliable[Streams[RELIABLE_STREAM]] = true
+	StreamReliable[Streams[UNRELIABLE_STREAM]] = false
 	if Owner then
-		StreamOwner[Streams[1]] = Owner
-		StreamOwner[Streams[2]] = Owner
+		StreamOwner[Streams[RELIABLE_STREAM]] = Owner
+		StreamOwner[Streams[UNRELIABLE_STREAM]] = Owner
 	end
 	return Streams
 end
 
 local function Flush()
-	local IsEmpty = (Bound :: Schema).IsEmpty
+	local IsEmpty = Bound.IsEmpty
 	if IS_SERVER then
 		for Index = 1, #StreamList do
 			local Streams = StreamList[Index]
 			local Player = PlayerList[Index]
-			if not IsEmpty(Streams[1]) then
-				SendFrame(Streams[1], Reliable, Player)
+			if not IsEmpty(Streams[RELIABLE_STREAM]) then
+				SendFrame(Streams[RELIABLE_STREAM], Reliable, Player)
 			end
-			if not IsEmpty(Streams[2]) then
-				SendFrame(Streams[2], Unreliable, Player)
+			if not IsEmpty(Streams[UNRELIABLE_STREAM]) then
+				SendFrame(Streams[UNRELIABLE_STREAM], Unreliable, Player)
 			end
 		end
 		return
 	end
-	if not IsEmpty(ClientStreams[1]) then
-		SendFrame(ClientStreams[1], Reliable, nil)
+	if not IsEmpty(ClientStreams[RELIABLE_STREAM]) then
+		SendFrame(ClientStreams[RELIABLE_STREAM], Reliable, nil)
 	end
-	if not IsEmpty(ClientStreams[2]) then
-		SendFrame(ClientStreams[2], Unreliable, nil)
+	if not IsEmpty(ClientStreams[UNRELIABLE_STREAM]) then
+		SendFrame(ClientStreams[UNRELIABLE_STREAM], Unreliable, nil)
 	end
 end
 
-local function Receive(Read: ServerReader, Player: Player, Frame: unknown, Instances: unknown)
-	local Success = false
-	if typeof(Frame) == "buffer" then
-		local Length = buffer.len(Frame)
-		local Max = Courier.Config.MaxFrameBytes
-		if Length > Max then
-			if not WarnedFrameSize then
-				WarnedFrameSize = true
-				warn(
-					`Courier: refused a {Length} byte frame from {Player.Name}, past Config.MaxFrameBytes of {Max}; raise it if your clients send larger frames`
-				)
-			end
-		else
-			Success = (Instances == nil or type(Instances) == "table")
-				and Read(Frame, Player, Instances :: { any }?)
-		end
+local function Accept(Read: ServerReader, Player: Player, Frame: unknown, Instances: unknown): boolean
+	if typeof(Frame) ~= "buffer" then
+		return false
 	end
-	local OnFrame = Courier.Config.OnFrame
+	local Length = buffer.len(Frame)
+	local Max = Config.MaxFrameBytes
+	if Length > Max then
+		if not WarnedFrameSize then
+			WarnedFrameSize = true
+			warn(
+				`Courier: refused a {Length} byte frame from {Player.Name}, past Config.MaxFrameBytes of {Max}; raise it if your clients send larger frames`
+			)
+		end
+		return false
+	end
+	if Instances ~= nil and type(Instances) ~= "table" then
+		return false
+	end
+	return Read(Frame, Player, Instances :: { any }?)
+end
+
+local function Receive(Read: ServerReader, Player: Player, Frame: unknown, Instances: unknown)
+	local Success = Accept(Read, Player, Frame, Instances)
+	local OnFrame = Config.OnFrame
 	if OnFrame then
 		OnFrame(Player, Success)
 	end
@@ -203,7 +248,6 @@ local function AddPlayer(Player: Player)
 end
 
 local function RemovePlayer(Player: Player)
-	local Forget = (Bound :: Schema).Forget
 	if Forget then
 		Forget(Player)
 	end
@@ -233,121 +277,7 @@ local function RemovePlayer(Player: Player)
 	end
 end
 
-local CallProto = {}
-CallProto.__index = CallProto
-
-function CallProto.Reject(self: Call, Reason: string)
-	local Rejection = Rejections[Reason]
-	if Rejection == nil then
-		Rejection = Result.Error(Reason)
-		Rejections[Reason] = Rejection
-	end
-	self.State = Rejection
-end
-
-local EventProto = {}
-EventProto.__index = EventProto
-
-function EventProto.AddMiddleware(self: Event, Middleware: Middleware): () -> ()
-	local Added = Middleware :: (Call: Call) -> ()
-	if not table.find(self.Middlewares, Added) then
-		local Middlewares = table.clone(self.Middlewares)
-		table.insert(Middlewares, Added)
-		self.Middlewares = Middlewares
-	end
-	return function()
-		local Index = table.find(self.Middlewares, Added)
-		if Index then
-			local Middlewares = table.clone(self.Middlewares)
-			table.remove(Middlewares, Index)
-			self.Middlewares = Middlewares
-		end
-	end
-end
-
-function EventProto.RunMiddlewares(self: Event, Sender: Player?, Args: Args): (Call?, string?)
-	local Context: Call = setmetatable({
-		Name = self.Name,
-		Player = Sender,
-		Args = Args,
-		Shared = {},
-		State = SUCCESS,
-	}, CallProto) :: any
-	for _, Middleware in self.Middlewares do
-		Middleware(Context)
-		local State = Context.State
-		if State ~= SUCCESS and State.Result == "Error" then
-			return nil, State.Reason
-		end
-	end
-	return Context, nil
-end
-
-function EventProto.Handle(self: Event, Handler: (...any) -> (), Sender: Player?, ...: any)
-	if self.Middlewares[1] == nil then
-		if Sender then
-			Spawn(Handler, Sender, ...)
-		else
-			Spawn(Handler, ...)
-		end
-		return
-	end
-	Spawn(self.HandleThroughMiddlewares, self, Handler, Sender, ...)
-end
-
-function EventProto.HandleThroughMiddlewares(self: Event, Handler: (...any) -> (), Sender: Player?, ...: any)
-	local Context = self:RunMiddlewares(Sender, self.Pack(...))
-	if Context == nil then
-		return
-	end
-	if Sender then
-		Handler(Sender, self.Unpack(Context.Args))
-	else
-		Handler(self.Unpack(Context.Args))
-	end
-end
-
-function EventProto.Respond(self: Event, Handler: (...any) -> ...any, Sender: Player?, CallId: number, ...: any)
-	local Reply = self.Reply :: Reply
-	if self.Middlewares[1] == nil then
-		if Sender then
-			SendResults(Reply, self.Name, Sender, CallId, pcall(Handler, Sender, ...))
-		else
-			SendResults(Reply, self.Name, Sender, CallId, pcall(Handler, ...))
-		end
-		return
-	end
-
-	local Context, Reason = self:RunMiddlewares(Sender, self.Pack(...))
-	if Context == nil then
-		Reply(Sender, CallId, false, Reason or "the call was rejected")
-		return
-	end
-	if Sender then
-		SendResults(Reply, self.Name, Sender, CallId, pcall(Handler, Sender, self.Unpack(Context.Args)))
-	else
-		SendResults(Reply, self.Name, Sender, CallId, pcall(Handler, self.Unpack(Context.Args)))
-	end
-end
-
-function EventProto.HandleInvoke(self: Event, Handler: any, Sender: Player?, CallId: number, ...: any)
-	if Handler == nil then
-		(self.Reply :: Reply)(Sender, CallId, false, "nothing handles this call")
-		return
-	end
-	Spawn(self.Respond, self, Handler, Sender, CallId, ...)
-end
-
-function Courier.Event(Name: string, Pack: (...any) -> Args, Unpack: (Args: Args) -> ...any): Event
-	return setmetatable({
-		Name = Name,
-		Pack = Pack,
-		Unpack = Unpack,
-		Middlewares = {},
-	}, EventProto) :: any
-end
-
-function Courier.Invoke(
+local function Invoke(
 	Peer: Player?,
 	Write: (Stream: Stream, CallId: number, ...any) -> (),
 	...: any
@@ -356,7 +286,7 @@ function Courier.Invoke(
 	if Pending == nil then
 		return Future.Errored("Courier: the player left before the call was sent")
 	end
-	local Stream = if Peer then PlayerStreams[Peer][1] else ClientStreams[1]
+	local Stream = if Peer then PlayerStreams[Peer][RELIABLE_STREAM] else ClientStreams[RELIABLE_STREAM]
 
 	local CallId = NextCallId
 	while Pending[CallId] ~= nil do
@@ -367,11 +297,8 @@ function Courier.Invoke(
 	end
 	NextCallId = (CallId + 1) % CALL_IDS
 
-	local Job: Future<...any>, Settled: Done
-	Job, Settled = Future.Pending(Courier.Config.InvokeTimeout, function()
-		if Pending[CallId] == Settled then
-			Pending[CallId] = nil
-		end
+	local Job, Settled = Future.Pending(Config.InvokeTimeout, function()
+		Pending[CallId] = nil
 	end)
 	Pending[CallId] = Settled
 	local Written, Problem = pcall(Write, Stream, CallId, ...)
@@ -382,7 +309,7 @@ function Courier.Invoke(
 	return Job
 end
 
-function Courier.Complete(Peer: Player?, CallId: number, Success: boolean, ...: any)
+local function Complete(Peer: Player?, CallId: number, Success: boolean, ...: any)
 	local Pending = PendingFor(Peer)
 	if Pending == nil then
 		return
@@ -395,70 +322,85 @@ function Courier.Complete(Peer: Player?, CallId: number, Success: boolean, ...: 
 	Settled(Success, ...)
 end
 
-function Courier.Bind(Schema: Schema)
-	assert(Bound == nil, "Courier: a schema is already bound; a game uses one schema")
+local function BindServer(Schema: ServerSchema)
+	local Remotes = Instance.new("Folder")
+	Remotes.Name = "Remotes"
+	Reliable = Instance.new("RemoteEvent")
+	Reliable.Name = "Reliable"
+	Reliable.Parent = Remotes
+	Unreliable = Instance.new("UnreliableRemoteEvent")
+	Unreliable.Name = "Unreliable"
+	Unreliable.Parent = Remotes
+	local ReadReliable = Schema.ReadReliableOnServer
+	local ReadUnreliable = Schema.ReadUnreliableOnServer
+	Reliable.OnServerEvent:Connect(function(Player, Frame, Instances)
+		Receive(ReadReliable, Player, Frame, Instances)
+	end)
+	Unreliable.OnServerEvent:Connect(function(Player, Frame, Instances)
+		Receive(ReadUnreliable, Player, Frame, Instances)
+	end)
+	Remotes:SetAttribute("SchemaHash", Schema.SchemaHash)
+	Remotes.Parent = script
+
+	Forget = Schema.Forget
+	for _, Player in Players:GetPlayers() do
+		AddPlayer(Player)
+	end
+	Players.PlayerAdded:Connect(AddPlayer)
+	Players.PlayerRemoving:Connect(RemovePlayer)
+end
+
+local function BindClient(Schema: ClientSchema)
+	local Remotes = script:WaitForChild("Remotes")
+	local ServerHash = Remotes:GetAttribute("SchemaHash")
+	if ServerHash ~= Schema.SchemaHash then
+		error(
+			`Courier: this client's schema (hash {Schema.SchemaHash}) is not the server's (hash {ServerHash}); build both from the same schema with the same compiler`,
+			3
+		)
+	end
+	Reliable = Remotes:WaitForChild("Reliable") :: RemoteEvent
+	Unreliable = Remotes:WaitForChild("Unreliable") :: UnreliableRemoteEvent
+
+	local Streams = NewStreams(nil)
+	ClientStreams[RELIABLE_STREAM] = Streams[RELIABLE_STREAM]
+	ClientStreams[UNRELIABLE_STREAM] = Streams[UNRELIABLE_STREAM]
+
+	Reliable.OnClientEvent:Connect(Schema.ReadReliableOnClient :: (...any) -> ())
+	Unreliable.OnClientEvent:Connect(Schema.ReadUnreliableOnClient :: (...any) -> ())
+end
+
+local function Bind(Schema: Schema)
+	assert(not IsBound, "Courier: a schema is already bound; a game uses one schema")
+	IsBound = true
 	Bound = Schema
 	local SetOnFull = Schema.SetOnFull
 	if SetOnFull then
 		SetOnFull(Send)
 	end
 
-	if IS_SERVER then
-		local Remotes = Instance.new("Folder")
-		Remotes.Name = "Remotes"
-		Reliable = Instance.new("RemoteEvent")
-		Reliable.Name = "Reliable"
-		Reliable.Parent = Remotes
-		Unreliable = Instance.new("UnreliableRemoteEvent")
-		Unreliable.Name = "Unreliable"
-		Unreliable.Parent = Remotes
-		local ReadReliable = Schema.ReadReliableOnServer :: ServerReader
-		local ReadUnreliable = Schema.ReadUnreliableOnServer :: ServerReader
-		Reliable.OnServerEvent:Connect(function(...)
-			Receive(ReadReliable, ...)
-		end)
-		Unreliable.OnServerEvent:Connect(function(...)
-			Receive(ReadUnreliable, ...)
-		end)
-		Remotes:SetAttribute("SchemaHash", Schema.SchemaHash)
-		Remotes.Parent = script
-
-		for _, Player in Players:GetPlayers() do
-			AddPlayer(Player)
-		end
-		Players.PlayerAdded:Connect(AddPlayer)
-		Players.PlayerRemoving:Connect(RemovePlayer)
+	if Schema.Side == "Server" then
+		BindServer(Schema)
 	else
-		local Remotes = script:WaitForChild("Remotes")
-		local ServerHash = Remotes:GetAttribute("SchemaHash")
-		if ServerHash ~= Schema.SchemaHash then
-			error(
-				`Courier: this client's schema (hash {Schema.SchemaHash}) is not the server's (hash {ServerHash}); build both from the same schema with the same compiler`,
-				2
-			)
-		end
-		Reliable = Remotes:WaitForChild("Reliable") :: RemoteEvent
-		Unreliable = Remotes:WaitForChild("Unreliable") :: UnreliableRemoteEvent
-
-		local Streams = NewStreams(nil)
-		ClientStreams[1] = Streams[1]
-		ClientStreams[2] = Streams[2]
-
-		Reliable.OnClientEvent:Connect(Schema.ReadReliableOnClient :: any)
-		Unreliable.OnClientEvent:Connect(Schema.ReadUnreliableOnClient :: any)
+		BindClient(Schema)
 	end
 
 	RunService.Heartbeat:Connect(Flush)
 end
 
-Courier.IsServer = IS_SERVER
-Courier.Deliver = Future.Deliver
-Courier.Deliver1 = Future.Deliver1
-Courier.Deliver2 = Future.Deliver2
-Courier.Deliver3 = Future.Deliver3
-Courier.PlayerStreams = PlayerStreams
-Courier.PlayerList = PlayerList
-Courier.StreamList = StreamList
-Courier.ClientStreams = ClientStreams
-
-return Courier
+return table.freeze({
+	IsServer = IS_SERVER,
+	Config = Config,
+	Bind = Bind,
+	Event = Event.New,
+	Invoke = Invoke,
+	Complete = Complete,
+	Deliver = Runner.Deliver,
+	Deliver1 = Runner.Deliver1,
+	Deliver2 = Runner.Deliver2,
+	Deliver3 = Runner.Deliver3,
+	PlayerStreams = PlayerStreams,
+	PlayerList = PlayerList,
+	StreamList = StreamList,
+	ClientStreams = ClientStreams,
+})

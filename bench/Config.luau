@@ -1,16 +1,19 @@
 --!strict
 
 --[=[
-	Config: which run Play starts, which libraries and tests it covers (nil for all), and each
-	run's own settings. Throughput fires FiresPerFrame payloads a frame for Seconds per library and
-	test, Rounds times, and pools the samples of all rounds. Codec reports the mean of Rounds timings
-	per library and test.
+	Config: which run Play starts (any run Runs names), which libraries and tests it covers (nil
+	for all), and each run's own settings. Throughput fires FiresPerFrame payloads a frame for
+	Seconds per library and test, Rounds times, pools the samples of all rounds and reports their
+	median and P10 to P90. Codec reports the mean of Rounds timings per library and test, by
+	design: see Runs/Codec/init.luau.
 
 	Return type: the Config table
 --]=]
 
+local Runs = require("./Runs")
+
 export type Config = {
-	Run: "Throughput" | "Attack" | "Codec",
+	Run: Runs.Name,
 	Libraries: { string }?,
 	Tests: { string }?,
 	Throughput: {
@@ -25,8 +28,6 @@ export type Config = {
 
 local Config: Config = {
 	Run = "Codec",
-	Libraries = nil,
-	Tests = nil,
 	Throughput = {
 		Seconds = 1,
 		Rounds = 2,

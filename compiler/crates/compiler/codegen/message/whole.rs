@@ -8,7 +8,7 @@ use super::arrays::Items;
 use super::head::at_byte;
 use super::read::{ReadContext, Reader};
 use super::values::Stores;
-use super::write::{Context, WriteLocals, Writer, number};
+use super::write::{Context, WriteLocals, Writer, local_number};
 use crate::codegen::emitter::Binding;
 use crate::layout::{Codec, Layout, Leaf, LeafKind, LeafSlot, NodeId, PathId, WORD_BITS, mask};
 use crate::luau::builtins::{
@@ -17,40 +17,21 @@ use crate::luau::builtins::{
 };
 use crate::luau::{Block, ExprId, Name, Stmt, assign, increase, local, typed_local, when};
 
-/// A leaf written and read with one buffer call.
+/// A buffer call that writes and reads a whole leaf.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Direct {
     U8,
     U16,
     U32,
     F32,
-    /// A double's low word, read and written with its high word as one f64.
+    /// A double's two words, written and read as one f64 from its low word's place.
     ///
-    /// Measured: Arrays' Doubles, 320 doubles in three lists, wrote in 2606 ns against 3514 as
-    /// two words, and read in 4733 against 6496.
+    /// Measured: Bench's Arrays/Doubles case, 320 doubles in three lists, wrote in 2606 ns
+    /// against 3514 as two words, and read in 4733 against 6496.
     F64,
-    /// A double's high word, which its low word's call covers.
-    F64High,
 }
 
 impl Direct {
-    /// How a leaf is written directly, if it can be: a whole float, or an int of a whole
-    /// number of bytes, starting on a byte.
-    pub(super) fn of(leaf: &Leaf) -> Option<Direct> {
-        if !leaf.is_placed() || leaf.is_flag() || !leaf.position().is_multiple_of(8) {
-            return None;
-        }
-        match (leaf.kind, leaf.bits()) {
-            (LeafKind::Value(Codec::F32), _) => Some(Direct::F32),
-            (LeafKind::Value(Codec::F64 { high: false }), _) => Some(Direct::F64),
-            (LeafKind::Value(Codec::F64 { high: true }), _) => Some(Direct::F64High),
-            (_, 8) => Some(Direct::U8),
-            (_, 16) => Some(Direct::U16),
-            (_, WORD_BITS) => Some(Direct::U32),
-            _ => None,
-        }
-    }
-
     /// The buffer function that writes it.
     pub(super) fn write(self) -> &'static str {
         match self {
@@ -59,7 +40,6 @@ impl Direct {
             Direct::U32 => WRITEU32,
             Direct::F32 => WRITEF32,
             Direct::F64 => WRITEF64,
-            Direct::F64High => panic!("a double's high word is written with its low word"),
         }
     }
 
@@ -71,7 +51,43 @@ impl Direct {
             Direct::U32 => READU32,
             Direct::F32 => READF32,
             Direct::F64 => READF64,
-            Direct::F64High => panic!("a double's high word is read with its low word"),
+        }
+    }
+}
+
+/// How a leaf of a padded item is stored directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DirectLeaf {
+    /// With a buffer call of its own.
+    Call(Direct),
+    /// A double's high word, which its low word's `Direct::F64` covers.
+    HighWord,
+}
+
+impl DirectLeaf {
+    /// How a leaf is stored directly, if it can be: a whole float, or an int of a whole number
+    /// of bytes, starting on a byte.
+    pub(super) fn of(leaf: &Leaf) -> Option<DirectLeaf> {
+        if !leaf.is_placed() || leaf.is_flag() || !leaf.position().is_multiple_of(8) {
+            return None;
+        }
+        let call = match (leaf.kind, leaf.bits()) {
+            (LeafKind::Value(Codec::F32), _) => Direct::F32,
+            (LeafKind::Value(Codec::F64 { high: false }), _) => Direct::F64,
+            (LeafKind::Value(Codec::F64 { high: true }), _) => return Some(DirectLeaf::HighWord),
+            (_, 8) => Direct::U8,
+            (_, 16) => Direct::U16,
+            (_, WORD_BITS) => Direct::U32,
+            _ => return None,
+        };
+        Some(DirectLeaf::Call(call))
+    }
+
+    /// The leaf's own buffer call, if it has one.
+    pub(super) fn call(self) -> Option<Direct> {
+        match self {
+            DirectLeaf::Call(call) => Some(call),
+            DirectLeaf::HighWord => None,
         }
     }
 }
@@ -86,6 +102,17 @@ const BUFFER_VECTORS: bool = false;
 /// three f32s in a row.
 fn whole_vectors(layout: &Layout, node: NodeId) -> Vec<[LeafSlot; 3]> {
     if BUFFER_VECTORS { layout.byte_vectors(node) } else { Vec::new() }
+}
+
+/// Which axis a leaf is of a vector in `vectors`, read or written whole, if it is one: 0 for the
+/// axis that holds the vector, and 1 or 2 for the others.
+pub(super) fn axis_of(vectors: &[[LeafSlot; 3]], slot: usize) -> Option<usize> {
+    vectors.iter().find_map(|axes| axes.iter().position(|axis| axis.index() == slot))
+}
+
+/// How many items of `bits` each, of one or two bytes, make one 32-bit word.
+fn items_per_word(bits: u32) -> u32 {
+    WORD_BITS / bits
 }
 
 /// The loop that reads a list four bytes at a time, and how many items it reads.
@@ -103,19 +130,19 @@ pub(super) fn is_raw_int(leaf: &Leaf) -> bool {
 
 impl<'a> Writer<'_, '_, 'a> {
     /// How each leaf of a list item is written directly, if the item is written that way. It
-    /// pays when the item is one leaf, holds a float (which then skips `F32Bits` or `F64Bits`),
+    /// pays when the item is one leaf, holds a float (which then skips `FloatToBits32` or `FloatToBits64`),
     /// or is all raw ints and floats.
-    pub(super) fn whole_writes(&self, element: NodeId, context: Context) -> Option<Vec<Direct>> {
+    pub(super) fn whole_writes(&self, element: NodeId, context: Context) -> Option<Vec<DirectLeaf>> {
         let layout = self.emitter.layout;
         if !context.aligned || !layout.tails(element).is_empty() || !layout.groups(element).is_empty() {
             return None;
         }
         let leaves = layout.leaves(element);
-        let writes = leaves.iter().map(Direct::of).collect::<Option<Vec<_>>>()?;
+        let writes = leaves.iter().map(DirectLeaf::of).collect::<Option<Vec<_>>>()?;
         let is_float = |leaf: &Leaf| matches!(leaf.kind, LeafKind::Value(Codec::F32 | Codec::F64 { .. }));
-        let floats = leaves.iter().any(is_float);
-        let raw = leaves.iter().all(|leaf| is_raw_int(leaf) || is_float(leaf));
-        (leaves.len() == 1 || floats || raw).then_some(writes)
+        let has_float = leaves.iter().any(is_float);
+        let all_raw = leaves.iter().all(|leaf| is_raw_int(leaf) || is_float(leaf));
+        (leaves.len() == 1 || has_float || all_raw).then_some(writes)
     }
 
     /// The path of the vector whose axes are `axes`.
@@ -132,7 +159,7 @@ impl<'a> Writer<'_, '_, 'a> {
     fn write_whole_item(
         &self,
         element: NodeId,
-        writes: &[Direct],
+        writes: &[DirectLeaf],
         byte: Name<'a>,
         vectors: &[[LeafSlot; 3]],
         context: Context,
@@ -141,17 +168,19 @@ impl<'a> Writer<'_, '_, 'a> {
         let bytes = emitter.layout.node(element).bits / 8;
         emitter.scope(emitter.layout.node(element).base, || {
             let locals = WriteLocals::new(emitter, element);
-            let first_axis = |slot: usize| vectors.iter().any(|axes| axes[0].index() == slot);
-            let other_axis = |slot: usize| vectors.iter().any(|axes| axes[1..].iter().any(|axis| axis.index() == slot));
+            let is_first_axis = |slot: usize| axis_of(vectors, slot) == Some(0);
+            let is_other_axis = |slot: usize| matches!(axis_of(vectors, slot), Some(1 | 2));
             let mut out = self.early_values(element, &locals, context);
             let leaves = emitter.layout.leaves(element);
-            let read_in_write = |slot: usize| is_raw_int(&leaves[slot]) && !first_axis(slot) && !other_axis(slot);
-            let stored = |slot: usize| !first_axis(slot) && !other_axis(slot) && !read_in_write(slot);
+            // A raw int is written from its field itself, less its minimum, with no local of its own.
+            let is_read_in_write =
+                |slot: usize| is_raw_int(&leaves[slot]) && !is_first_axis(slot) && !is_other_axis(slot);
+            let is_stored = |slot: usize| !is_first_axis(slot) && !is_other_axis(slot) && !is_read_in_write(slot);
             out.extend(self.store_leaves(
                 element,
                 &locals,
                 context,
-                Stores { include: &stored, predeclared: &[], raw: true },
+                Stores { include: &is_stored, predeclared: &[], raw: true },
             ));
             for axes in vectors {
                 out.push(typed_local(
@@ -160,15 +189,18 @@ impl<'a> Writer<'_, '_, 'a> {
                     emitter.read(self.vector_path(element, axes)),
                 ));
             }
-            let mut order: Vec<usize> =
-                (0..leaves.len()).filter(|slot| !other_axis(*slot) && writes[*slot] != Direct::F64High).collect();
-            order.sort_by_key(|slot| std::cmp::Reverse(leaves[*slot].position()));
-            for slot in order {
+            let mut order: Vec<(usize, Direct)> = writes
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, leaf)| leaf.call().filter(|_| !is_other_axis(slot)).map(|call| (slot, call)))
+                .collect();
+            order.sort_by_key(|(slot, _)| std::cmp::Reverse(leaves[*slot].position()));
+            for (slot, call) in order {
                 let offset = leaves[slot].position() / 8;
                 let at = if offset == 0 { ast.name(byte) } else { ast.add(ast.name(byte), ast.number(offset)) };
-                let write = if first_axis(slot) { WRITEVEC } else { writes[slot].write() };
+                let write = if is_first_axis(slot) { WRITEVEC } else { call.write() };
                 let value = match leaves[slot].kind {
-                    LeafKind::Value(Codec::Int { min, .. }) if read_in_write(slot) => {
+                    LeafKind::Value(Codec::Int { min, .. }) if is_read_in_write(slot) => {
                         ast.minus(emitter.read(leaves[slot].path), min as f64)
                     }
                     _ => ast.name(locals.leaves[slot]),
@@ -184,7 +216,7 @@ impl<'a> Writer<'_, '_, 'a> {
     pub(super) fn write_whole(
         &self,
         element: NodeId,
-        writes: &[Direct],
+        writes: &[DirectLeaf],
         items: &Items<'a>,
         context: Context,
     ) -> Block<'a> {
@@ -217,21 +249,21 @@ impl<'a> Writer<'_, '_, 'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let base = emitter.layout.node(element).base;
         let bits = emitter.layout.node(element).bits;
-        let factor = WORD_BITS / bits;
+        let per_word = items_per_word(bits);
         let list = emitter.read(items.path);
+        let leaf = emitter.layout.leaves(element)[0];
         let (byte, step, end) = (emitter.temp('B'), emitter.temp('P'), emitter.temp('E'));
-        let mut each_word = vec![local(end, ast.mul(ast.name(step), ast.number(factor)))];
+        let mut each_word = vec![local(end, ast.mul(ast.name(step), ast.number(per_word)))];
         let mut terms = Vec::new();
-        for at in 0..factor {
+        for at in 0..per_word {
             let item = emitter.temp('X');
             emitter.bind(base, Binding::Local(item));
-            let back = f64::from(factor - 1 - at);
+            let back = f64::from(per_word - 1 - at);
             let index = ast.minus(ast.name(end), back);
             each_word.push(local(item, ast.index(list, index)));
-            let leaf = emitter.layout.leaves(element)[0];
             let value = match leaf.kind {
                 // The top item's shift drops its high bits, so it needs no mask.
-                LeafKind::Value(Codec::Int { min, .. }) if at == factor - 1 && is_raw_int(&leaf) => {
+                LeafKind::Value(Codec::Int { min, .. }) if at == per_word - 1 && is_raw_int(&leaf) => {
                     let mut read = None;
                     each_word.extend(emitter.scope(base, || {
                         read = Some(ast.minus(emitter.read(leaf.path), min as f64));
@@ -258,9 +290,9 @@ impl<'a> Writer<'_, '_, 'a> {
         each_word.push(increase(ast.name(byte), ast.number(4)));
         emitter.bind(base, Binding::Local(items.item));
         let mut single = vec![items.fetch(self)];
-        single.extend(self.write_whole_item(element, &[write], byte, &[], context));
-        let words = ast.floor_div(items.total, ast.number(factor));
-        let done = ast.mul(words, ast.number(factor));
+        single.extend(self.write_whole_item(element, &[DirectLeaf::Call(write)], byte, &[], context));
+        let words = ast.floor_div(items.total, ast.number(per_word));
+        let done = ast.mul(words, ast.number(per_word));
         vec![
             Stmt::Do(vec![
                 local(byte, ast.floor_div(self.cursor(), ast.number(8))),
@@ -310,16 +342,16 @@ impl<'a> Reader<'_, '_, 'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let [leaf] = emitter.layout.leaves(element) else { panic!("an item read by word is one leaf") };
         let bits = leaf.bits();
-        let factor = WORD_BITS / bits;
+        let per_word = items_per_word(bits);
         let (step, end, word) = (emitter.temp('P'), emitter.temp('E'), emitter.temp('R'));
-        let start = ast.minus(ast.name(end), f64::from(factor - 1));
+        let start = ast.minus(ast.name(end), f64::from(per_word - 1));
         let offset = if bits == 8 { start } else { ast.mul(start, ast.number(bits / 8)) };
         let mut each_word = vec![
-            local(end, ast.mul(ast.name(step), ast.number(factor))),
-            number(word, ast.invoke(READU32, [self.source(), ast.add(ast.name(base), offset)])),
+            local(end, ast.mul(ast.name(step), ast.number(per_word))),
+            local_number(word, ast.invoke(READU32, [self.source(), ast.add(ast.name(base), offset)])),
         ];
         let mut raws = Vec::new();
-        for at in 0..factor {
+        for at in 0..per_word {
             let shift = at * bits;
             let split = match shift {
                 0 => ast.invoke(BAND, [ast.name(word), ast.hex(mask(bits))]),
@@ -327,11 +359,11 @@ impl<'a> Reader<'_, '_, 'a> {
                 _ => ast.invoke(EXTRACT, [ast.name(word), ast.number(shift), ast.number(bits)]),
             };
             let raw = emitter.temp('R');
-            each_word.push(number(raw, split));
+            each_word.push(local_number(raw, split));
             raws.push(ast.name(raw));
             let shape = emitter.layout.node(element).shape;
             let value = self.shape_value(shape, &[self.leaf_value(context, leaf, ast.name(raw))], &[], &[], None);
-            let ahead = f64::from(factor - 1 - at);
+            let ahead = f64::from(per_word - 1 - at);
             let index = ast.minus(ast.name(end), ahead);
             each_word.push(assign(ast.index(ast.name(list), index), value));
         }
@@ -340,8 +372,8 @@ impl<'a> Reader<'_, '_, 'a> {
             let highest = if let [one, two] = pairs[..] { ast.invoke(MAX, [one, two]) } else { pairs[0] };
             each_word.push(when(ast.gt(highest, ast.number(max as f64)), vec![self.refuse()]));
         }
-        let words = ast.floor_div(total, ast.number(factor));
-        let done = ast.mul(words, ast.number(factor));
+        let words = ast.floor_div(total, ast.number(per_word));
+        let done = ast.mul(words, ast.number(per_word));
         WordLoop { body: Stmt::For { variable: step, from: ast.number(1), to: words, body: each_word }, done }
     }
 }

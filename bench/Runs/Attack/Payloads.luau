@@ -2,9 +2,12 @@
 
 --[=[
 	Payloads: the hostile argument lists the Attack run fires, by category, each built from the
-	samples a library's own remotes carried, and Size, the bytes one list costs to send. Each
-	category draws from its own random stream, seeded by its place in CATEGORIES, so its payloads
-	are the same whichever categories and libraries ran before it.
+	samples a library's own remotes carried. Each category draws from its own random stream,
+	seeded by its place in CATEGORIES, so its payloads are the same whichever categories and
+	libraries ran before it. NaN and infinity appear as inputs a library must survive, not as data
+	it must refuse: Validate accepts them as values a game may send.
+
+	Return type: the Payloads module
 --]=]
 
 export type Payload = { n: number, [number]: any }
@@ -37,9 +40,9 @@ local function RandomBuffer(Length: number): buffer
 	return Data
 end
 
-local function Filled(Length: number, Byte: number): buffer
+local function Filled(Length: number, Value: number): buffer
 	local Data = buffer.create(Length)
-	buffer.fill(Data, 0, Byte)
+	buffer.fill(Data, 0, Value)
 	return Data
 end
 
@@ -58,22 +61,6 @@ local function Nested(Depth: number): { any }
 		At = Next
 	end
 	return Root
-end
-
-local function Size(Value: any, Depth: number?): number
-	local Level = Depth or 0
-	if typeof(Value) == "buffer" then
-		return buffer.len(Value)
-	elseif type(Value) == "string" then
-		return #Value
-	elseif type(Value) == "table" and Level < 64 then
-		local Total = 0
-		for Key, Field in Value do
-			Total += Size(Key, Level + 1) + Size(Field, Level + 1)
-		end
-		return Total
-	end
-	return 8
 end
 
 local function DeepCopy(Value: any): any
@@ -224,11 +211,11 @@ local BUILD: { [string]: (Samples: { Payload }) -> { Payload } } = {
 			for Variant = 1, 24 do
 				local Copy = Resized(Data, Length)
 				for _ = 1, (Variant - 1) % 4 + 1 do
-					local Byte = Rng:NextInteger(0, Length - 1)
+					local Offset = Rng:NextInteger(0, Length - 1)
 					buffer.writeu8(
 						Copy,
-						Byte,
-						bit32.bxor(buffer.readu8(Copy, Byte), bit32.lshift(1, Rng:NextInteger(0, 7)))
+						Offset,
+						bit32.bxor(buffer.readu8(Copy, Offset), bit32.lshift(1, Rng:NextInteger(0, 7)))
 					)
 				end
 				table.insert(Out, Copy)
@@ -451,12 +438,13 @@ local BUILD: { [string]: (Samples: { Payload }) -> { Payload } } = {
 }
 
 local function Build(Category: string, Samples: { Payload }): { Payload }
-	Rng = Random.new(assert(table.find(CATEGORIES, Category), Category))
+	local Seed = table.find(CATEGORIES, Category)
+	assert(Seed, Category)
+	Rng = Random.new(Seed)
 	return BUILD[Category](Samples)
 end
 
 return {
 	CATEGORIES = CATEGORIES,
 	Build = Build,
-	Size = Size,
 }

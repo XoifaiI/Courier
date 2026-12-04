@@ -1,5 +1,4 @@
-//! Sorted lists (`@sorted`), and the check for repeats in a distinct list that is not sorted
-//! (`@distinct`).
+//! Sorted lists (`@sorted`).
 //!
 //! A sorted list of ints is sent as its first item, then an order `k` in `SORTED_K_BITS`, then
 //! each gap to the next item as an Exp-Golomb code of order `k`; a distinct one sends each gap
@@ -15,17 +14,7 @@ use super::write::{Context, Writer};
 use crate::codegen::pieces::Piece;
 use crate::layout::{Codec, Layout, LeafKind, MAX_SORTED_K, NodeId, PathId, SORTED_K_BITS, bits_for, mask};
 use crate::luau::builtins::{BAND, COUNTLZ, LSHIFT, MAX, MIN, RSHIFT, TABLE_CREATE};
-use crate::luau::{
-    BinOp, Block, Declaration, ExprId, Name, Stmt, TableStyle, assign, increase, local, typed_local, when,
-};
-
-/// Whether the item of a distinct list, or the key of a map, of `element` is a float. A float may
-/// be NaN: a table cannot hold it as a key, and `==` finds it equal to nothing, so a NaN is never
-/// a repeat.
-pub(super) fn is_float_key(layout: &Layout, element: NodeId) -> bool {
-    let float = |kind| matches!(kind, LeafKind::Value(Codec::F32 | Codec::F64 { .. }));
-    matches!(layout.leaves(element).first(), Some(leaf) if float(leaf.kind))
-}
+use crate::luau::{BinOp, Block, Declaration, ExprId, Name, Stmt, assign, increase, local, when};
 
 /// The range of a sorted list's items, from its element's only leaf, an int: `min` to
 /// `min + span`. The first item is sent less `min`, in `bits`.
@@ -104,7 +93,7 @@ impl<'a> Writer<'_, '_, 'a> {
             local(previous, item(ast.number(1))),
             when(ast.not(within(ast.name(previous), ast.name(previous))), fail()),
             local(order, ast.invoke(MAX, [ast.number(1), log])),
-            self.room(Some(ast.number(bits + SORTED_K_BITS))),
+            self.check_room(ast.number(bits + SORTED_K_BITS)),
         ];
         body.extend(self.append_head(ast.name(previous), ast.name(order), bits));
 
@@ -120,7 +109,7 @@ impl<'a> Writer<'_, '_, 'a> {
             when(ast.not(within(ast.name(gap), ast.name(value))), fail()),
             local(shifted, ast.add(ast.name(gap), ast.invoke(LSHIFT, [ast.number(1), ast.name(order)]))),
             local(top, ast.sub(ast.number(31), ast.invoke(COUNTLZ, [ast.name(shifted)]))),
-            self.room(Some(length)),
+            self.check_room(length),
             assign(self.cursor(), write),
             assign(ast.name(previous), ast.name(value)),
         ];
@@ -187,7 +176,7 @@ impl<'a> Reader<'_, '_, 'a> {
         );
         let head_bad = ast.binary(BinOp::Or, ast.gt(ast.name(previous), ast.number(span as f64)), order_bad);
         // Checked before the table is made, so a short frame cannot make the server allocate.
-        let too_many = ast.binary(BinOp::And, ast.lt(ast.number(0), total), ast.gt(least, self.room()));
+        let too_many = ast.binary(BinOp::And, ast.lt(ast.number(0), total), ast.gt(least, self.bits_left()));
         out.push(when(too_many, vec![self.refuse()]));
         let mut body = vec![
             local(previous, first),
@@ -205,25 +194,5 @@ impl<'a> Reader<'_, '_, 'a> {
         }
         out.push(local(list, ast.cast(ast.invoke(TABLE_CREATE, [total]), "any")));
         out.push(when(ast.lt(ast.number(0), total), body));
-    }
-
-    /// Refuses a list with two equal items. A NaN item is passed over.
-    pub(super) fn refuse_repeats(&self, element: NodeId, list: Name<'a>, total: ExprId) -> Stmt<'a> {
-        let (emitter, ast) = (self.emitter, self.emitter.ast);
-        let (seen, position, value) = (emitter.temp('S'), emitter.temp('I'), emitter.temp('V'));
-        let check = vec![
-            when(ast.index(ast.name(seen), ast.name(value)), vec![self.refuse()]),
-            assign(ast.index(ast.name(seen), ast.name(value)), ast.boolean(true)),
-        ];
-        let mut each = vec![local(value, ast.index(ast.name(list), ast.name(position)))];
-        if is_float_key(emitter.layout, element) {
-            each.push(when(ast.eq(ast.name(value), ast.name(value)), check));
-        } else {
-            each.extend(check);
-        }
-        Stmt::Do(vec![
-            typed_local(seen, "{ [any]: boolean }", ast.table(Vec::new(), TableStyle::OneLine)),
-            Stmt::For { variable: position, from: ast.number(1), to: total, body: each },
-        ])
     }
 }

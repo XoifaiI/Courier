@@ -5,15 +5,12 @@
 //! for each side, `Server.luau` and `Client.luau`, beside an `init.luau` that holds the public
 //! types and requires the module of the side it runs on. A side's module holds the writers of
 //! what it sends and the readers of what it receives, so neither side loads the other's code.
-//!
-//! Measured: on the Bench schema a client loads 52% fewer bytecode instructions and the server
-//! 38% fewer.
 
 use super::api::{ApiTable, api, bindings, middleware_types};
 use super::declarations::{alias, declarations, handler_names, lookup_tables, schema_types};
 use super::emitter::Emitter;
 use super::message::{ChannelNames, Reader, chunk_tables, writer, writer_name};
-use super::options::{ApiFile, Mode, Options, Runtime, Storage};
+use super::options::{ApiFile, Mode, Options, Runtime, Storage, Target};
 use super::pieces::{Piece, PieceSettings, declare, read_pad};
 use crate::Error;
 use crate::layout::{Layout, WIRE_FORMAT};
@@ -39,24 +36,34 @@ struct Module<'a> {
     api_type: Option<Stmt<'a>>,
 }
 
-/// A generated file. Its path is relative to the module's folder; empty for a module that is
-/// one file.
+/// A file of an API module. Its path is relative to the module's folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct File {
     pub path: &'static str,
     pub text: String,
 }
 
+/// What `generate` makes for each `Mode`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Generated {
+    /// `Mode::Codec`: the text of one file, which the caller places.
+    Codec(String),
+    /// `Mode::Api`: `init.luau` and a file for each side, in the module's folder.
+    Module(Vec<File>),
+}
+
 /// The runtime pieces the module's code used, after all of it is made.
-fn runtime_pieces<'a>(emitter: &Emitter<'_, 'a>, mode: Mode) -> Vec<Stmt<'a>> {
+fn runtime_pieces<'a>(emitter: &Emitter<'_, 'a>, target: Target) -> Vec<Stmt<'a>> {
     let layout = emitter.layout;
     let max_id_bits = layout.channels.iter().map(|channel| channel.ids.bits()).max().unwrap_or(1);
     let settings = PieceSettings {
+        // The bits a writer may reach past its cursor: a 32-bit write from a cursor up to 7 bits
+        // into its byte, and the id of a message, which is written with the head.
         gap: 32 + 7 + max_id_bits,
         read_pad: read_pad(layout),
         // A runtime function a writer calls is one level further from the sender.
-        sender: mode.sender_level() + 1,
-        delta: emitter.schema.events.iter().any(|event| event.delta),
+        sender: target.mode().sender_level() + 1,
+        delta: emitter.schema.events.iter().any(|event| event.is_delta()),
     };
     let mut out = declare(emitter.ast, emitter.used_pieces(), &settings);
     out.push(Stmt::Blank);
@@ -78,29 +85,32 @@ fn schema_hash(schema: &Schema) -> u32 {
     crc32fast::hash(input.as_bytes())
 }
 
-/// Whether a module on `side` reads what `from` sends: a side's module reads only the other
-/// side's channels, and a codec (`side` none) reads every channel.
-fn reads(side: Option<Side>, from: Side) -> bool {
-    side != Some(from)
-}
-
 /// What both modes export: the functions a stream's owner calls itself, the frame reader of
 /// each channel the module reads, `Forget` and the schema hash. A codec returns them beside its
-/// writers and handler tables, and a side's API module hands them to the runtime's `Bind`.
-fn runtime_exports<'a>(emitter: &Emitter<'_, 'a>, side: Option<Side>) -> Vec<Entry<'a>> {
+/// writers and handler tables, and a side's API module hands them to the runtime's `Bind`, with
+/// its `Side`, by which `Bind` tells a server's module from a client's.
+fn runtime_exports<'a>(emitter: &Emitter<'_, 'a>, target: Target) -> Vec<Entry<'a>> {
     let ast = emitter.ast;
-    let mut entries: Vec<Entry> = STREAM_FUNCTIONS.map(|piece| piece_entry(emitter, piece)).into();
+    let mut entries: Vec<Entry> = Vec::new();
+    if let Target::Api(side) = target {
+        let name = match side {
+            Side::Server => "Server",
+            Side::Client => "Client",
+        };
+        entries.push(Entry { key: Some("Side".into()), value: ast.string(name) });
+    }
+    entries.extend(STREAM_FUNCTIONS.map(|piece| piece_entry(emitter, piece)));
     if emitter.used_pieces().fills_streams() {
         entries.push(piece_entry(emitter, Piece::SetOnFull));
     }
-    for channel in emitter.layout.channels.iter().filter(|channel| reads(side, channel.from)) {
+    for channel in emitter.layout.channels.iter().filter(|channel| target.reads(channel.from)) {
         let reader = ChannelNames::of(channel).reader;
         entries.push(Entry { key: Some(reader.into()), value: ast.fixed(reader) });
     }
     // `Forget`, which the runtime calls when a player leaves, where a client sends a delta
     // event: the server keeps what each player last sent of it.
-    let forgets = emitter.schema.events.iter().any(|event| event.delta && event.from == Side::Client);
-    if forgets && reads(side, Side::Client) {
+    let forgets = emitter.schema.events.iter().any(|event| event.is_delta() && event.from == Side::Client);
+    if forgets && target.reads(Side::Client) {
         entries.push(piece_entry(emitter, Piece::Forget));
     }
     entries.push(Entry { key: Some("SchemaHash".into()), value: ast.hex(schema_hash(emitter.schema).into()) });
@@ -124,7 +134,7 @@ fn codec_exports<'a>(emitter: &Emitter<'_, 'a>, storage: Storage) -> Stmt<'a> {
             ast.table(entries, TableStyle::EntryPerLine)
         }
     };
-    let mut entries = runtime_exports(emitter, None);
+    let mut entries = runtime_exports(emitter, Target::Codec);
     let [from_client, from_server] = [Side::Client, Side::Server].map(handler_names);
     entries.extend([
         // The sender's code calls `AppendTo` directly, as it calls a writer, so it is exported as
@@ -138,8 +148,8 @@ fn codec_exports<'a>(emitter: &Emitter<'_, 'a>, storage: Storage) -> Stmt<'a> {
 }
 
 /// `Courier.Bind(...)`, given the runtime exports of `side`'s module.
-fn bind<'a>(emitter: &Emitter<'_, 'a>, side: Side) -> Stmt<'a> {
-    let codec = emitter.ast.table(runtime_exports(emitter, Some(side)), TableStyle::EntryPerLine);
+fn bind_to_runtime<'a>(emitter: &Emitter<'_, 'a>, side: Side) -> Stmt<'a> {
+    let codec = emitter.ast.table(runtime_exports(emitter, Target::Api(side)), TableStyle::EntryPerLine);
     emitter.ast.run(emitter.ast.invoke("Courier.Bind", [codec]))
 }
 
@@ -169,11 +179,18 @@ fn runtime_types<'a>(emitter: &Emitter<'_, 'a>, file: ApiFile) -> Vec<Stmt<'a>> 
     out
 }
 
-/// The file of `side`'s API module, and its name in a require from `init.luau`.
-fn side_file(side: Side) -> (&'static str, &'static str) {
-    match side {
-        Side::Server => ("Server.luau", "@self/Server"),
-        Side::Client => ("Client.luau", "@self/Client"),
+/// The file of a side's API module, and its name in a require from `init.luau`.
+struct SideFile {
+    path: &'static str,
+    require: &'static str,
+}
+
+impl SideFile {
+    fn of(side: Side) -> SideFile {
+        match side {
+            Side::Server => SideFile { path: "Server.luau", require: "@self/Server" },
+            Side::Client => SideFile { path: "Client.luau", require: "@self/Client" },
+        }
     }
 }
 
@@ -185,7 +202,7 @@ fn init_file<'a>(schema: &'a Schema<'a>, layout: &Layout<'a>, options: &'a Optio
     let what = "The schema's API: its types, and the module of the side it runs on returned as Api";
     let mut out = vec![opening("--!strict\n", what), Stmt::Blank, require_runtime(&ast, options, ApiFile::Init)];
     let [server, client] =
-        [Side::Server, Side::Client].map(|side| ast.invoke(REQUIRE, [ast.string(side_file(side).1)]));
+        [Side::Server, Side::Client].map(|side| ast.invoke(REQUIRE, [ast.string(SideFile::of(side).require)]));
     let implementation = ast.if_else(ast.field(ast.fixed("Courier"), "IsServer"), server, client);
     out.push(local(Name::Fixed("Implementation"), implementation));
     out.push(Stmt::Blank);
@@ -208,43 +225,60 @@ fn too_large(oversized: Oversized) -> Error {
     }
 }
 
-/// The writers, the readers and the exports: every one in a codec (`side` none), and in a
-/// side's API module those of what it sends and receives.
-fn code<'a>(emitter: &Emitter<'_, 'a>, mode: Mode, storage: Storage, side: Option<Side>) -> Module<'a> {
+/// The tables a module declares to hold its functions, when it keeps them in tables
+/// (`Storage::Tables`): the readers', and in a codec the writers' too.
+fn function_tables<'a>(emitter: &Emitter<'_, 'a>, target: Target, storage: Storage) -> Vec<Stmt<'a>> {
     let ast = emitter.ast;
+    if storage == Storage::Locals {
+        return Vec::new();
+    }
+    let mut out = vec![typed_local(Name::Fixed("READERS"), "{ [string]: any }", ast.table([], TableStyle::OneLine))];
+    if target == Target::Codec {
+        out.push(typed_local(Name::Fixed("WRITERS"), "{ [string]: any }", ast.table([], TableStyle::OneLine)));
+    }
+    out.push(Stmt::Blank);
+    out
+}
+
+/// The readers of every channel the module reads.
+fn read_channels<'a>(emitter: &Emitter<'_, 'a>, target: Target, storage: Storage) -> Vec<Stmt<'a>> {
     let mut out = Vec::new();
-    if storage == Storage::Tables {
-        out.push(typed_local(Name::Fixed("READERS"), "{ [string]: any }", ast.table([], TableStyle::OneLine)));
-        if mode == Mode::Codec {
-            out.push(typed_local(Name::Fixed("WRITERS"), "{ [string]: any }", ast.table([], TableStyle::OneLine)));
-        }
+    for channel in emitter.layout.channels.iter().filter(|channel| target.reads(channel.from)) {
+        let reader = Reader::new(emitter, channel.from, target.mode(), storage);
+        out.extend(reader.readers(channel, |function, target| into_field(emitter.ast, function, target)));
+    }
+    out
+}
+
+/// The writers of every event, the readers of every channel, and the exports.
+fn codec_code<'a>(emitter: &Emitter<'_, 'a>, storage: Storage) -> Module<'a> {
+    let ast = emitter.ast;
+    let mut out = function_tables(emitter, Target::Codec, storage);
+    for (_, event) in emitter.layout.events() {
+        let written = writer(emitter, event, storage, Mode::Codec);
+        let name: &'a str = &emitter.schema.events[event.event].name;
+        out.push(match storage {
+            Storage::Tables => into_field(ast, written, ast.field(ast.fixed("WRITERS"), name)),
+            Storage::Locals => written,
+        });
         out.push(Stmt::Blank);
     }
-    let field = |function, target| into_field(ast, function, target);
-    if let Some(side) = side {
-        out.extend(bindings(emitter, side));
-    } else {
-        for (_, event) in emitter.layout.events() {
-            let written = writer(emitter, event, storage, mode);
-            let name: &'a str = &emitter.schema.events[event.event].name;
-            out.push(match storage {
-                Storage::Tables => field(written, ast.field(ast.fixed("WRITERS"), name)),
-                Storage::Locals => written,
-            });
-            out.push(Stmt::Blank);
-        }
-    }
-    for channel in emitter.layout.channels.iter().filter(|channel| reads(side, channel.from)) {
-        out.extend(Reader::new(emitter, channel.from, mode, storage).readers(channel, field));
-    }
-    let Some(side) = side else {
-        out.push(codec_exports(emitter, storage));
-        return Module { statements: out, api_type: None };
-    };
+    out.extend(read_channels(emitter, Target::Codec, storage));
+    out.push(codec_exports(emitter, storage));
+    Module { statements: out, api_type: None }
+}
+
+/// The code of `side`'s API module: those of what it sends and receives, and the `API` table.
+fn api_code<'a>(emitter: &Emitter<'_, 'a>, side: Side, storage: Storage) -> Module<'a> {
+    let ast = emitter.ast;
+    let target = Target::Api(side);
+    let mut out = function_tables(emitter, target, storage);
+    out.extend(bindings(emitter, side));
+    out.extend(read_channels(emitter, target, storage));
     let ApiTable { alias, statements } = api(emitter, side);
     out.extend([alias.clone(), Stmt::Blank]);
     out.extend(statements);
-    out.extend([Stmt::Blank, bind(emitter, side), Stmt::Blank]);
+    out.extend([Stmt::Blank, bind_to_runtime(emitter, side), Stmt::Blank]);
     out.push(Stmt::Return(vec![ast.fixed("API")]));
     Module { statements: out, api_type: Some(alias) }
 }
@@ -269,39 +303,67 @@ fn longest_function(text: &str) -> usize {
     longest
 }
 
+/// What a generated file's header says after its first line: where the file comes from, and the layout
+/// of a stream, which the runtime pieces and the writers all read by the `HEADER_` names.
+const STREAM_LAYOUT: &str = "
+\tMade by the Courier compiler from a schema: change the schema and compile again rather than
+\tediting this file
+
+\tA stream is a buffer that holds a header of six 32-bit words, then the bits of the messages
+\twritten so far, and the bytes of their strings and buffers, which grow down from its end. The
+\twords, by name:
+\t\tHEADER_CURSOR     the bit where the next message starts; HEADER_BITS in an empty stream
+\t\tHEADER_LIMIT      the bit a message may not reach: 4 bytes before the end while the stream has
+\t\t                  no string bytes, otherwise Top * 8 - GAP
+\t\tHEADER_TOP        the byte where the string bytes begin, which the writers hold as Top
+\t\tHEADER_INSTANCES  how many Instances the stream's list holds
+\t\tHEADER_MARK       0, or 1 + the bit, counted from the header's end, where the padding of the
+\t\t                  first padded list or aligned float starts, which the writers hold as Mark
+\t\tHEADER_END        the stream's length in bytes, which costs less to read than buffer.len
+\tAppending a stream to another moves the Lead bits before its Mark to the other's cursor, and
+\tcopies the Rest, the bits after that padding, whole from the next byte boundary
+";
+
 /// The pragmas and the header block that open a generated file, saying what it is.
 fn opening(pragmas: &str, what: &str) -> Stmt<'static> {
-    let header = format!(
-        "{pragmas}\n--[=[\n\t{what}\n\n\tMade by the Courier compiler from a schema: change the schema and compile \
-         again rather than\n\tediting this file\n--]=]\n"
-    );
+    let header = format!("{pragmas}\n--[=[\n\t{what}\n{STREAM_LAYOUT}--]=]\n");
     Stmt::Verbatim(header.into())
 }
 
 /// The whole module: its header, the declarations, the runtime pieces and the code.
-fn assemble<'a>(emitter: &Emitter<'_, 'a>, options: &'a Options, storage: Storage, side: Option<Side>) -> Module<'a> {
-    let (mode, ast) = (options.mode, emitter.ast);
-    let what = match side {
-        None => "Codec: writes the schema's messages into streams and reads them from frames",
-        Some(Side::Server) => "Server: the schema's events and functions as the server sends and receives them",
-        Some(Side::Client) => "Client: the schema's events and functions as a client sends and receives them",
+fn assemble<'a>(emitter: &Emitter<'_, 'a>, options: &'a Options, storage: Storage, target: Target) -> Module<'a> {
+    let what = match target {
+        Target::Codec => "Codec: writes the schema's messages into streams and reads them from frames",
+        Target::Api(Side::Server) => "Server: the schema's events and functions as the server sends and receives them",
+        Target::Api(Side::Client) => "Client: the schema's events and functions as a client sends and receives them",
     };
-    let mut out = vec![opening("--!strict\n--!optimize 2\n", what), Stmt::Blank];
-    if side.is_some() {
-        out.push(require_runtime(ast, options, ApiFile::Side));
+    let mut out = vec![
+        opening(
+            "--!strict
+--!optimize 2
+",
+            what,
+        ),
+        Stmt::Blank,
+    ];
+    if matches!(target, Target::Api(_)) {
+        out.push(require_runtime(emitter.ast, options, ApiFile::Side));
         out.push(Stmt::Blank);
         out.extend(runtime_types(emitter, ApiFile::Side));
     }
-    out.extend(declarations(emitter, mode, side));
+    out.extend(declarations(emitter, target));
     let tables = chunk_tables(emitter);
-    let code = code(emitter, mode, storage, side);
+    let module = match target {
+        Target::Codec => codec_code(emitter, storage),
+        Target::Api(side) => api_code(emitter, side, storage),
+    };
     // The runtime and the name tables come before the code that uses them, but are known only
     // once the code is made.
-    out.extend(runtime_pieces(emitter, mode));
+    out.extend(runtime_pieces(emitter, target));
     out.extend(lookup_tables(emitter));
     out.extend(tables);
-    out.extend(code.statements);
-    Module { statements: out, api_type: code.api_type }
+    out.extend(module.statements);
+    Module { statements: out, api_type: module.api_type }
 }
 
 /// A module printed: its text, and in `Api` mode the `Api` type that `init.luau` declares.
@@ -310,20 +372,20 @@ struct Printed<'a> {
     api_type: Option<Stmt<'a>>,
 }
 
-/// The module, as the codec's one file (`side` none) or a side's API module.
-fn implementation<'a>(
+/// The text of one generated module: the codec's one file, or a side's API module.
+fn generate_module<'a>(
     schema: &'a Schema<'a>,
     layout: &Layout<'a>,
     options: &'a Options,
-    side: Option<Side>,
+    target: Target,
 ) -> Result<Printed<'a>, Error> {
     let mut ast = Ast::default();
-    let mut module = assemble(&Emitter::new(schema, layout, &ast), options, Storage::Locals, side);
+    let mut module = assemble(&Emitter::new(schema, layout, &ast), options, Storage::Locals, target);
     // Functions kept in locals need room at the top level for all of them; failing that, they
     // go into tables, built again in the same tree.
     if !Usage::of(&ast, &[], &module.statements).fits() {
         ast.clear();
-        module = assemble(&Emitter::new(schema, layout, &ast), options, Storage::Tables, side);
+        module = assemble(&Emitter::new(schema, layout, &ast), options, Storage::Tables, target);
     }
     if let Some(oversized) = limits::check(&ast, &module.statements).into_iter().next() {
         return Err(too_large(oversized));
@@ -344,26 +406,43 @@ fn implementation<'a>(
     Ok(Printed { text, api_type: module.api_type })
 }
 
-/// The Luau files of a laid out schema.
-pub fn generate(schema: &Schema, layout: &Layout, options: &Options) -> Result<Vec<File>, Error> {
+/// The Luau of a laid out schema.
+pub fn generate(schema: &Schema, layout: &Layout, options: &Options) -> Result<Generated, Error> {
     if options.mode == Mode::Codec {
-        return Ok(vec![File { path: "", text: implementation(schema, layout, options, None)?.text }]);
+        return Ok(Generated::Codec(generate_module(schema, layout, options, Target::Codec)?.text));
     }
-    let server = implementation(schema, layout, options, Some(Side::Server))?;
-    let client = implementation(schema, layout, options, Some(Side::Client))?;
+    let server = generate_module(schema, layout, options, Target::Api(Side::Server))?;
+    let client = generate_module(schema, layout, options, Target::Api(Side::Client))?;
     let api_type = server.api_type.expect("an API module has the Api type");
-    Ok(vec![
+    Ok(Generated::Module(vec![
         File { path: "init.luau", text: init_file(schema, layout, options, api_type) },
-        File { path: side_file(Side::Server).0, text: server.text },
-        File { path: side_file(Side::Client).0, text: client.text },
-    ])
+        File { path: SideFile::of(Side::Server).path, text: server.text },
+        File { path: SideFile::of(Side::Client).path, text: client.text },
+    ]))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Mode, Options, Runtime, longest_function, schema_hash};
+    use super::{File, Generated, Mode, Options, Runtime, longest_function, schema_hash};
     use crate::compile_schema;
     use crate::schema::parse;
+
+    /// The files of `schema` in `mode`; a codec's one file is named `Codec.luau` here.
+    fn compiled(schema: &crate::schema::Schema, mode: Mode) -> Vec<File> {
+        let options = Options { mode, runtime: Runtime::Bundled };
+        match compile_schema(schema, &options).expect("it compiles") {
+            Generated::Codec(text) => vec![File { path: "Codec.luau", text }],
+            Generated::Module(files) => files,
+        }
+    }
+
+    /// The files of an API module.
+    fn module_files(schema: &crate::schema::Schema, options: &Options) -> Vec<File> {
+        match compile_schema(schema, options).expect("it compiles") {
+            Generated::Module(files) => files,
+            Generated::Codec(_) => panic!("a codec is one file, not a module"),
+        }
+    }
 
     fn hash(source: &str) -> u32 {
         schema_hash(&parse(source).expect("the schema parses"))
@@ -390,8 +469,7 @@ mod tests {
         let schema = parse("event Hit from Client { Damage: u8 }").expect("the schema parses");
         let expected = format!("SchemaHash = 0x{:X},", schema_hash(&schema));
         for mode in [Mode::Codec, Mode::Api] {
-            let files = compile_schema(&schema, &Options { mode, runtime: Runtime::Bundled }).expect("it compiles");
-            for module in files.iter().filter(|file| file.path != "init.luau") {
+            for module in compiled(&schema, mode).iter().filter(|file| file.path != "init.luau") {
                 assert!(module.text.contains(&expected), "{mode:?} exports `{expected}`:\n{}", module.text);
             }
         }
@@ -407,7 +485,7 @@ mod tests {
         ))
         .expect("the schema parses");
         for mode in [Mode::Codec, Mode::Api] {
-            let files = compile_schema(&schema, &Options { mode, runtime: Runtime::Bundled }).expect("it compiles");
+            let files = compiled(&schema, mode);
             let modules: Vec<&str> =
                 files.iter().filter(|file| file.path != "init.luau").map(|file| file.text.as_str()).collect();
             let module = &modules.concat();
@@ -446,7 +524,7 @@ mod tests {
         ))
         .expect("the schema parses");
         let options = Options { mode: Mode::Api, runtime: Runtime::Bundled };
-        let files = compile_schema(&schema, &options).expect("it compiles");
+        let files = module_files(&schema, &options);
         let paths: Vec<&str> = files.iter().map(|file| file.path).collect();
         assert_eq!(paths, ["init.luau", "Server.luau", "Client.luau"]);
         let text = |path: &str| &files.iter().find(|file| file.path == path).expect("the file is written").text;
@@ -471,7 +549,7 @@ mod tests {
         let text = format!("event Up from Client {fields}\nevent Down from Server {fields}\n");
         let schema = parse(&text).expect("the schema parses");
         let options = Options { mode: Mode::Api, runtime: Runtime::Bundled };
-        let files = compile_schema(&schema, &options).expect("it compiles");
+        let files = module_files(&schema, &options);
         let reader = |path: &str, name: &str| {
             let text = &files.iter().find(|file| file.path == path).expect("the file is written").text;
             let start = text.find(&format!("local function {name}(")).expect("the reader is written");

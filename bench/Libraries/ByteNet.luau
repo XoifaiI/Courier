@@ -2,29 +2,25 @@
 
 --[=[
 	ByteNet: fires and listens for each test through ByteNet, for the Throughput and Attack runs.
-	It has no Dict or Strings test, so those are skipped.
+	ByteNet has no Dict or Strings test, so those are skipped. The client waits for the namespace
+	the server replicates before it defines its own packets.
+
+	Return type: the ByteNet Library
 --]=]
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 
-local ByteNet = require("../Vendor/bytenet") :: any
+local Adapter = require("./Adapter")
 
-local TESTS = { "Booleans", "Entities", "Numbers", "Vectors" }
+local ByteNet = require("../Vendor/bytenet") :: any
 
 if not RunService:IsServer() then
 	ReplicatedStorage:WaitForChild("BytenetStorage"):WaitForChild("Bench")
 end
 
-local Net = ByteNet.defineNamespace("Bench", function()
-	local Entity = ByteNet.struct({
-		id = ByteNet.uint8,
-		x = ByteNet.uint8,
-		y = ByteNet.uint8,
-		z = ByteNet.uint8,
-		orientation = ByteNet.uint8,
-		animation = ByteNet.uint8,
-	})
+local Packets: { [string]: any } = ByteNet.defineNamespace("Bench", function()
+	local Entity = ByteNet.struct(Adapter.EntityFields(ByteNet.uint8))
 	return {
 		Booleans = ByteNet.definePacket({ value = ByteNet.array(ByteNet.bool) }),
 		Entities = ByteNet.definePacket({ value = ByteNet.array(Entity) }),
@@ -33,17 +29,10 @@ local Net = ByteNet.defineNamespace("Bench", function()
 	}
 end)
 
-local Fire: { [string]: (any) -> () } = {}
-for _, Test in TESTS do
-	Fire[Test] = Net[Test].send
-end
-
-return {
-	Tests = TESTS,
-	Fire = Fire,
-	On = function(Test: string, Handler: (Player, any) -> ())
-		Net[Test].listen(function(Value: any, Player: Player)
-			Handler(Player, Value)
-		end)
-	end,
-}
+return Adapter.Wrap(Packets, function(_: string, Target: any): (any) -> ()
+	return Target.send
+end, function(_: string, Target: any, Handler: (Player, any) -> ())
+	Target.listen(function(Value: any, Player: Player)
+		Handler(Player, Value)
+	end)
+end)

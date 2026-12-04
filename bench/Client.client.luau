@@ -2,15 +2,15 @@
 
 --[=[
 	Bench client: starts the client half of the run Config.Run names, which sends what the server
-	measures. The Codec run has nothing to do here.
+	measures. A run with no Client function, such as Codec, has nothing to do here.
 --]=]
 
-local Config = require("./Config")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
-local RUNS = {
-	Throughput = require("./Runs/Throughput"),
-	Attack = require("./Runs/Attack"),
-	Codec = require("./Runs/Codec"),
-}
+local Config = require(ReplicatedStorage.Bench.Config)
+local Runs = require(ReplicatedStorage.Bench.Runs)
 
-RUNS[Config.Run].Client()
+local Client = Runs.Load(Config.Run).Client
+if Client then
+	Client()
+end

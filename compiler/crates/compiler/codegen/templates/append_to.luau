@@ -1,28 +1,28 @@
 local function AppendTo(Stream: Stream, From: Stream)
-	local Bits = buffer.readu32(From, 0) - HEADER_BITS
-	local Mark = buffer.readu32(From, 16)
+	local Bits = buffer.readu32(From, HEADER_CURSOR) - HEADER_BITS
+	local Mark = buffer.readu32(From, HEADER_MARK)
 	local Lead = if Mark > 0 then Mark - 1 else Bits
 	local Rest = if Mark > 0 then Bits - bit32.band(Lead + 7, 0xFFFFFFF8) else 0
-	local FromTop = buffer.readu32(From, 8)
-	local Bytes = buffer.readu32(From, 20) - FromTop
-	local Cursor = buffer.readu32(Stream, 0)
-	local Top = buffer.readu32(Stream, 8)
+	local FromTop = buffer.readu32(From, HEADER_TOP)
+	local Bytes = buffer.readu32(From, HEADER_END) - FromTop
+	local Cursor = buffer.readu32(Stream, HEADER_CURSOR)
+	local Top = buffer.readu32(Stream, HEADER_TOP)
 	local Body = if Mark > 0 then bit32.band(Cursor + Lead + 7, 0xFFFFFFF8) else Cursor + Bits
-	if Body + Rest > (if Bytes > 0 then (Top - Bytes) * 8 - GAP else buffer.readu32(Stream, 4)) then
+	if Body + Rest > (if Bytes > 0 then (Top - Bytes) * 8 - GAP else buffer.readu32(Stream, HEADER_LIMIT)) then
 		Full(Stream, Bits, Bytes)
-		Cursor = buffer.readu32(Stream, 0)
-		Top = buffer.readu32(Stream, 8)
+		Cursor = buffer.readu32(Stream, HEADER_CURSOR)
+		Top = buffer.readu32(Stream, HEADER_TOP)
 		Body = if Mark > 0 then bit32.band(Cursor + Lead + 7, 0xFFFFFFF8) else Cursor + Bits
 	end
 	local Byte = Cursor // 8
 	local Shift = bit32.band(Cursor, 7)
-	local P = bit32.lshift(1, Shift)
-	local Carry = bit32.band(buffer.readu8(Stream, Byte), P - 1)
+	local Multiplier = bit32.lshift(1, Shift)
+	local Carry = bit32.band(buffer.readu8(Stream, Byte), Multiplier - 1)
 	local Words = bit32.rshift(Lead + 31, 5)
 	for Index = 0, Words - 1 do
-		local Scaled = buffer.readu32(From, HEADER + Index * 4) * P
-		local High = math.floor(Scaled * 2.3283064365386963e-10)
-		buffer.writeu32(Stream, Byte + Index * 4, Scaled - High * 4294967296 + Carry)
+		local Scaled = buffer.readu32(From, HEADER + Index * 4) * Multiplier
+		local High = math.floor(Scaled * 2 ^ -32)
+		buffer.writeu32(Stream, Byte + Index * 4, Scaled - High * 2 ^ 32 + Carry)
 		Carry = High
 	end
 	if Shift + Lead > Words * 32 then
@@ -40,7 +40,7 @@ local function AppendTo(Stream: Stream, From: Stream)
 			buffer.copy(Stream, Body // 8, From, From8, bit32.rshift(Rest + 7, 3))
 		end
 	end
-	buffer.writeu32(Stream, 0, Body + Rest)
+	buffer.writeu32(Stream, HEADER_CURSOR, Body + Rest)
 	if Bytes > 0 then
 		Top -= Bytes
 		if Bytes > 48 then
@@ -60,21 +60,16 @@ local function AppendTo(Stream: Stream, From: Stream)
 				Index += 1
 			end
 		end
-		buffer.writeu32(Stream, 8, Top)
-		buffer.writeu32(Stream, 4, Top * 8 - GAP)
+		buffer.writeu32(Stream, HEADER_TOP, Top)
+		buffer.writeu32(Stream, HEADER_LIMIT, Top * 8 - GAP)
 	end
-	local Count = buffer.readu32(From, 12)
+	local Count = buffer.readu32(From, HEADER_INSTANCES)
 	if Count > 0 then
-		local Base = buffer.readu32(Stream, 12)
-		local List = STREAM_INSTANCES[Stream]
-		if List == nil then
-			List = table.create(64)
-			STREAM_INSTANCES[Stream] = List
-		end
-		table.move(STREAM_INSTANCES[From], 1, Count, Base + 1, List)
-		buffer.writeu32(Stream, 12, Base + Count)
+		local Base = buffer.readu32(Stream, HEADER_INSTANCES)
+		table.move(STREAM_INSTANCES[From], 1, Count, Base + 1, StreamInstances(Stream))
+		buffer.writeu32(Stream, HEADER_INSTANCES, Base + Count)
 	end
-	if Mark > 0 and buffer.readu32(Stream, 16) == 0 then
-		buffer.writeu32(Stream, 16, Cursor - HEADER_BITS + Lead + 1)
+	if Mark > 0 and buffer.readu32(Stream, HEADER_MARK) == 0 then
+		buffer.writeu32(Stream, HEADER_MARK, Cursor - HEADER_BITS + Lead + 1)
 	end
 end

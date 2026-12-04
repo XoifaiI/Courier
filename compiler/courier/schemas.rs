@@ -26,7 +26,7 @@ pub(crate) struct Source {
 impl Source {
     /// The schema as the compiler and editor functions take it.
     pub(crate) fn file(&self) -> SourceFile<'_> {
-        SourceFile::new(&self.name, &self.text)
+        SourceFile { name: &self.name, text: &self.text }
     }
 }
 

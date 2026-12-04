@@ -41,15 +41,65 @@ use super::keyword::{DeclarationKind, Keyword};
 use super::lexer::{SpannedToken, Token, tokenize_file};
 use super::names::{is_luau_keyword, is_reserved_declaration};
 use super::types::{
-    Bounds, CALL_ID, COLD_WEIGHT, DEFAULT_WEIGHT, Declaration, Enum, EnumId, Event, Field, Function, HOT_WEIGHT,
-    ListForm, MAX_SIZE, MAX_SORTED_SPAN, MAX_WEIGHT, Role, Schema, Side, Struct, StructId, Type, TypeId, UNION_TAG,
-    Union, UnionId, Variant, reply_event_name, result_union_name,
+    Bounds, CALL_ID, COLD_WEIGHT, DEFAULT_WEIGHT, Declaration, Delivery, Enum, EnumId, Event, Field, Function,
+    FunctionId, HOT_WEIGHT, ListForm, MAX_BOUND, MAX_DEGREES, MAX_SORTED_SPAN, MAX_WEIGHT, MIN_DEGREES, Role, Schema,
+    Side, Struct, StructId, Type, TypeId, UNION_TAG, Union, UnionId, Variant, reply_event_name, result_union_name,
 };
-use super::{SchemaError, Span};
-use crate::error::Error;
+use super::{SchemaError, SchemaFailure, Span};
+
+/// One file of a unit: its name, which error messages show, and its text.
+#[derive(Debug, Clone, Copy)]
+pub struct SourceFile<'s> {
+    pub name: &'s str,
+    pub text: &'s str,
+}
+
+/// Parses one schema on its own. Its spans name file 0.
+pub fn parse(source: &str) -> Result<Schema<'_>, SchemaFailure> {
+    parse_unit(&[SourceFile { name: "", text: source }])
+}
+
+/// Parses a unit, its files read as one text in the order given. Spans name a file by its index
+/// in `files`.
+///
+/// # Errors
+///
+/// The first mistake found.
+pub fn parse_unit<'s>(files: &[SourceFile<'s>]) -> Result<Schema<'s>, SchemaFailure> {
+    let tokens = tokenize_unit(files)?;
+    let file_names = files.iter().map(|file| file.name.to_string()).collect();
+    let mut parser = Parser::new(tokens, file_names);
+    parser.parse_schema()?;
+    parser.checks.run(&parser.schema)?;
+    let mut schema = parser.schema;
+    schema.desugar();
+    Ok(schema)
+}
+
+/// The tokens of every file in order, with one `End` at the very end.
+fn tokenize_unit<'s>(files: &[SourceFile<'s>]) -> Parsed<Vec<SpannedToken<'s>>> {
+    let mut tokens = Vec::new();
+    for (index, file) in files.iter().enumerate() {
+        let mut file_tokens = tokenize_file(file.text, index as u32)?;
+        let is_last = index + 1 == files.len();
+        if !is_last {
+            file_tokens.pop();
+        }
+        tokens.extend(file_tokens);
+    }
+    // Only when there are no files at all.
+    if tokens.is_empty() {
+        tokens.push(SpannedToken { token: Token::End, span: Span { file: 0, line: 1, column: 1 }, length: 0 });
+    }
+    Ok(tokens)
+}
 
 /// The result of one parsing step. The error carries where it was found.
-type Parsed<T> = Result<T, (Span, SchemaError)>;
+type Parsed<T> = Result<T, SchemaFailure>;
+
+/// The largest whole number a Luau number holds exactly, 2^53. An int's ends lie within it, so
+/// the span between them fits an `i64`.
+const MAX_EXACT_INT: f64 = 9_007_199_254_740_992.0;
 
 /// `min..max, step`: the range a float, vector or cframe holds and the step it is sent in.
 struct QuantizedRange {
@@ -65,14 +115,12 @@ struct Attribute {
     arguments: Vec<f64>,
 }
 
-/// Where a list of fields appears. Only an event's own fields may be views: a struct's,
+/// Whether the fields being read may be views. Only an event's own fields may be: a struct's,
 /// union's or function's Luau type is the same for its sender and its receiver.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum FieldsOf {
-    Struct,
-    Variant,
-    Event,
-    Function,
+enum Views {
+    Allowed,
+    Refused,
 }
 
 /// The state of parsing one unit: the tokens, the place reached, and what has been declared.
@@ -99,60 +147,6 @@ struct EventAttributes {
     weight: f64,
     /// Where `@delta` was written, if it was.
     delta: Option<Span>,
-}
-
-/// One file of a unit: its name, which error messages show, and its text.
-#[derive(Debug, Clone, Copy)]
-pub struct SourceFile<'s> {
-    pub name: &'s str,
-    pub text: &'s str,
-}
-
-impl<'s> SourceFile<'s> {
-    pub const fn new(name: &'s str, text: &'s str) -> SourceFile<'s> {
-        SourceFile { name, text }
-    }
-}
-
-/// Parses one schema on its own. Its spans name file 0.
-pub fn parse(source: &str) -> Result<Schema<'_>, Error> {
-    parse_unit(&[SourceFile::new("", source)])
-}
-
-/// Parses a unit, its files read as one text in the order given. Spans name a file by its index
-/// in `files`.
-///
-/// # Errors
-///
-/// The first mistake found, as `Error::Schema`.
-pub fn parse_unit<'s>(files: &[SourceFile<'s>]) -> Result<Schema<'s>, Error> {
-    let schema_error = |(span, error)| Error::Schema(span, error);
-    let tokens = tokenize_unit(files).map_err(schema_error)?;
-    let file_names = files.iter().map(|file| file.name.to_string()).collect();
-    let mut parser = Parser::new(tokens, file_names);
-    parser.parse_schema().map_err(schema_error)?;
-    parser.checks.run(&parser.schema).map_err(schema_error)?;
-    let mut schema = parser.schema;
-    schema.desugar();
-    Ok(schema)
-}
-
-/// The tokens of every file in order, with one `End` at the very end.
-fn tokenize_unit<'s>(files: &[SourceFile<'s>]) -> Parsed<Vec<SpannedToken<'s>>> {
-    let mut tokens = Vec::new();
-    for (index, file) in files.iter().enumerate() {
-        let mut file_tokens = tokenize_file(file.text, index as u32)?;
-        let is_last = index + 1 == files.len();
-        if !is_last {
-            file_tokens.pop();
-        }
-        tokens.extend(file_tokens);
-    }
-    // Only when there are no files at all.
-    if tokens.is_empty() {
-        tokens.push(SpannedToken { token: Token::End, span: Span { file: 0, line: 1, column: 1 }, length: 0 });
-    }
-    Ok(tokens)
 }
 
 /// Finds each enum, struct and union declared in `tokens`, and the id it will get, without
@@ -197,7 +191,7 @@ fn next_id(count: &mut u32) -> u32 {
 
 /// An error saying `wanted` was expected where `found` is.
 fn expected<T>(found: SpannedToken, wanted: impl Into<String>) -> Parsed<T> {
-    Err((found.span, SchemaError::Expected { expected: wanted.into(), found: found.token.describe() }))
+    Err(SchemaError::Expected { expected: wanted.into(), found: found.token.describe() }.at(found.span))
 }
 
 /// The keywords quoted and joined as a choice, for an error: `"a", "b" or "c"`.
@@ -210,42 +204,9 @@ fn one_of(keywords: &[Keyword]) -> String {
     }
 }
 
-/// The largest whole number a Luau number holds exactly, 2^53. An int's ends lie within it, so
-/// the span between them fits an `i64`.
-const MAX_EXACT_INT: f64 = 9_007_199_254_740_992.0;
-
+/// Whether `number` has no fraction.
 fn is_whole(number: f64) -> bool {
     number.fract() == 0.0
-}
-
-/// Whether values of this type can be told apart by `==` in Luau, as a map's keys and a
-/// `@distinct` list's items are: a bool, a number, an enum or a string. A float qualifies although
-/// NaN is not equal to itself: a reader refuses a NaN map key, which no table can hold
-/// (`message::maps`), and a distinct list's repeat check passes a NaN item over (`message::sorted`,
-/// `message::write`).
-fn is_key_type(ty: &Type) -> bool {
-    match ty {
-        Type::Bool
-        | Type::Int { .. }
-        | Type::Float { .. }
-        | Type::Real { .. }
-        | Type::Enum(_)
-        | Type::String(_)
-        | Type::Ascii(_) => true,
-        Type::Vector { .. }
-        | Type::RealVector
-        | Type::Rotation { .. }
-        | Type::Unit { .. }
-        | Type::CFrame { .. }
-        | Type::Struct(_)
-        | Type::Union(_)
-        | Type::Optional(_)
-        | Type::Array { .. }
-        | Type::Map { .. }
-        | Type::Buffer(_)
-        | Type::Instance { .. }
-        | Type::Handle => false,
-    }
 }
 
 impl<'s> Parser<'s> {
@@ -328,7 +289,7 @@ impl<'s> Parser<'s> {
     /// Claims a name for a declaration. Types, events and functions share one set of names.
     fn declare(&mut self, name: Cow<'s, str>, span: Span) -> Parsed<()> {
         if is_reserved_declaration(&name) {
-            return Err((span, SchemaError::ReservedName(name.into_owned())));
+            return Err(SchemaError::ReservedName(name.into_owned()).at(span));
         }
         if let Some(first) = self.declared_names.get(&name) {
             let location = if first.file == span.file {
@@ -336,10 +297,17 @@ impl<'s> Parser<'s> {
             } else {
                 format!("line {} of {}", first.line, self.file_names[first.file as usize])
             };
-            return Err((span, SchemaError::AlreadyDeclared { name: name.into_owned(), at: location }));
+            return Err(SchemaError::AlreadyDeclared { name: name.into_owned(), at: location }.at(span));
         }
         self.declared_names.insert(name, span);
         Ok(())
+    }
+
+    /// Lists `declaration`, which was just added to the schema under `name`. The scan before
+    /// parsing (`declared_type_names`) already gave it this id.
+    fn declared(&mut self, name: &str, declaration: Declaration) {
+        debug_assert_eq!(self.type_names[name], declaration, "the scan and the parser count declarations alike");
+        self.schema.declarations.push(declaration);
     }
 
     /// The declarations of the whole unit, up to its `End`.
@@ -362,61 +330,58 @@ impl<'s> Parser<'s> {
 
     fn enum_declaration(&mut self) -> Parsed<()> {
         let (name, span) = self.expect_name("an enum name")?;
-        let id = EnumId(self.schema.enums.len() as u32);
         self.declare(Cow::Borrowed(name), span)?;
         let mut values: Vec<Cow<'s, str>> = Vec::new();
         self.braced_list(|parser| {
             let (value, span) = parser.expect_name("an enum value")?;
             if values.iter().any(|existing| existing == value) {
-                return Err((span, SchemaError::Repeated { kind: "enum value", name: value.to_string() }));
+                return Err(SchemaError::Repeated { kind: "enum value", name: value.to_string() }.at(span));
             }
             values.push(Cow::Borrowed(value));
             Ok(())
         })?;
         if values.is_empty() {
-            return Err((span, SchemaError::EmptyEnum));
+            return Err(SchemaError::EmptyEnum.at(span));
         }
-        self.schema.enums.push(Enum { name: Cow::Borrowed(name), values });
-        self.schema.declarations.push(Declaration::Enum(id));
+        let id = EnumId::push(&mut self.schema.enums, Enum { name: Cow::Borrowed(name), values });
+        self.declared(name, Declaration::Enum(id));
         Ok(())
     }
 
     fn struct_declaration(&mut self) -> Parsed<()> {
         let (name, span) = self.expect_name("a struct name")?;
-        let id = StructId(self.schema.structs.len() as u32);
         self.declare(Cow::Borrowed(name), span)?;
-        let fields = self.fields(FieldsOf::Struct)?;
+        let fields = self.fields(Views::Refused)?;
         if fields.is_empty() {
-            return Err((span, SchemaError::EmptyStruct));
+            return Err(SchemaError::EmptyStruct.at(span));
         }
-        self.schema.structs.push(Struct { name: Cow::Borrowed(name), fields });
-        self.schema.declarations.push(Declaration::Struct(id));
+        let id = StructId::push(&mut self.schema.structs, Struct { name: Cow::Borrowed(name), fields });
+        self.declared(name, Declaration::Struct(id));
         self.checks.declared(Declaration::Struct(id), span);
         Ok(())
     }
 
     fn union_declaration(&mut self) -> Parsed<()> {
         let (name, span) = self.expect_name("a union name")?;
-        let id = UnionId(self.schema.unions.len() as u32);
         self.declare(Cow::Borrowed(name), span)?;
         let mut variants: Vec<Variant<'s>> = Vec::new();
         self.braced_list(|parser| {
             let (variant, span) = parser.expect_name("a variant name")?;
             if variants.iter().any(|existing| existing.name == variant) {
-                return Err((span, SchemaError::Repeated { kind: "variant", name: variant.to_string() }));
+                return Err(SchemaError::Repeated { kind: "variant", name: variant.to_string() }.at(span));
             }
-            let fields = if parser.at("{") { parser.fields(FieldsOf::Variant)? } else { Vec::new() };
+            let fields = if parser.at("{") { parser.fields(Views::Refused)? } else { Vec::new() };
             if fields.iter().any(|field| field.name == UNION_TAG) {
-                return Err((span, SchemaError::VariantTag));
+                return Err(SchemaError::VariantTag.at(span));
             }
             variants.push(Variant { name: Cow::Borrowed(variant), fields });
             Ok(())
         })?;
         if variants.is_empty() {
-            return Err((span, SchemaError::EmptyUnion));
+            return Err(SchemaError::EmptyUnion.at(span));
         }
-        self.schema.unions.push(Union { name: Cow::Borrowed(name), variants });
-        self.schema.declarations.push(Declaration::Union(id));
+        let id = UnionId::push(&mut self.schema.unions, Union { name: Cow::Borrowed(name), variants });
+        self.declared(name, Declaration::Union(id));
         self.checks.declared(Declaration::Union(id), span);
         Ok(())
     }
@@ -435,17 +400,17 @@ impl<'s> Parser<'s> {
         if let Some(delta) = delta
             && !reliable
         {
-            return Err((delta, SchemaError::DeltaUnreliable));
+            return Err(SchemaError::DeltaUnreliable.at(delta));
         }
-        let fields = self.fields(FieldsOf::Event)?;
+        let fields = self.fields(Views::Allowed)?;
+        let delivery = if reliable { Delivery::Reliable { delta: delta.is_some() } } else { Delivery::Unreliable };
         self.schema.events.push(Event {
             name: Cow::Borrowed(name),
             from,
-            reliable,
+            delivery,
             role: Role::Message,
             fields,
             weight,
-            delta: delta.is_some(),
         });
         if let Some(span) = delta {
             self.checks.delta_event(index, span);
@@ -463,54 +428,55 @@ impl<'s> Parser<'s> {
         let from = self.sending_side()?;
         let EventAttributes { weight, delta } = self.event_attributes()?;
         if let Some(delta) = delta {
-            return Err((delta, SchemaError::DeltaFunction));
+            return Err(SchemaError::DeltaFunction.at(delta));
         }
-        let arguments = self.fields(FieldsOf::Function)?;
+        let arguments = self.fields(Views::Refused)?;
         self.expect_symbol("->")?;
-        let results = self.fields(FieldsOf::Function)?;
+        let results = self.fields(Views::Refused)?;
         // A field named `CallId` would clash with the call id that `desugar` adds to the request and
         // reply, and a result named `Kind` with the union tag of the result union's `Ok` variant.
         if arguments.iter().chain(&results).any(|field| field.name == CALL_ID) {
-            return Err((span, SchemaError::CallIdField));
+            return Err(SchemaError::CallIdField.at(span));
         }
         if results.iter().any(|field| field.name == UNION_TAG) {
-            return Err((span, SchemaError::ResultTag));
+            return Err(SchemaError::ResultTag.at(span));
         }
-        self.schema.functions.push(Function { name: Cow::Borrowed(name), from, weight, arguments, results });
+        FunctionId::push(
+            &mut self.schema.functions,
+            Function { name: Cow::Borrowed(name), from, weight, arguments, results },
+        );
         Ok(())
     }
 
     /// What an event's or function's attributes say: its weight, from at most one of `@hot`,
     /// `@cold` and `@weight(N)`, and where `@delta` is written, if it is.
     fn event_attributes(&mut self) -> Parsed<EventAttributes> {
-        let mut found = EventAttributes { weight: DEFAULT_WEIGHT, delta: None };
-        let mut weighed = false;
+        let mut delta = None;
+        let mut weight = None;
         for attribute in self.attributes(AttributePlace::Event)? {
-            let weight = match attribute.name {
+            let written = match attribute.name {
                 AttributeName::Delta => {
-                    found.delta = Some(attribute.span);
+                    delta = Some(attribute.span);
                     continue;
                 }
                 AttributeName::Hot => HOT_WEIGHT,
                 AttributeName::Cold => COLD_WEIGHT,
                 AttributeName::Weight => {
-                    let weight = attribute.arguments[0];
-                    if !(weight > 0.0 && weight <= MAX_WEIGHT) {
-                        return Err((attribute.span, SchemaError::Weight(weight)));
+                    let given = attribute.arguments[0];
+                    if !(given > 0.0 && given <= MAX_WEIGHT) {
+                        return Err(SchemaError::Weight(given).at(attribute.span));
                     }
-                    weight
+                    given
                 }
                 AttributeName::Sorted | AttributeName::Distinct | AttributeName::Soa | AttributeName::View => {
                     unreachable!("only an event's attributes are read here")
                 }
             };
-            if weighed {
-                return Err((attribute.span, SchemaError::WeightTwice));
+            if weight.replace(written).is_some() {
+                return Err(SchemaError::WeightTwice.at(attribute.span));
             }
-            weighed = true;
-            found.weight = weight;
         }
-        Ok(found)
+        Ok(EventAttributes { weight: weight.unwrap_or(DEFAULT_WEIGHT), delta })
     }
 
     /// `"from" Side`.
@@ -526,26 +492,20 @@ impl<'s> Parser<'s> {
     }
 
     /// `{ Name: Type, ... }`, which may be empty.
-    fn fields(&mut self, of: FieldsOf) -> Parsed<Vec<Field<'s>>> {
+    fn fields(&mut self, views: Views) -> Parsed<Vec<Field<'s>>> {
         let mut fields: Vec<Field<'s>> = Vec::new();
         self.braced_list(|parser| {
             let (name, span) = parser.expect_name("a field name")?;
             if fields.iter().any(|field| field.name == name) {
-                return Err((span, SchemaError::Repeated { kind: "field", name: name.to_string() }));
+                return Err(SchemaError::Repeated { kind: "field", name: name.to_string() }.at(span));
             }
             if is_luau_keyword(name) {
-                return Err((span, SchemaError::KeywordField(name.to_string())));
+                return Err(SchemaError::KeywordField(name.to_string()).at(span));
             }
             parser.expect_symbol(":")?;
             let ty = parser.ty()?;
             let attributes = parser.attributes(AttributePlace::Field)?;
-            let view = attributes.iter().find(|attribute| attribute.name == AttributeName::View);
-            if let Some(view) = view
-                && of != FieldsOf::Event
-            {
-                return Err((view.span, SchemaError::ViewPlace));
-            }
-            let ty = parser.field_attributes(ty, &attributes)?;
+            let ty = parser.field_attributes(ty, &attributes, views)?;
             fields.push(Field { name: Cow::Borrowed(name), ty });
             Ok(())
         })?;
@@ -561,10 +521,10 @@ impl<'s> Parser<'s> {
             let (text, _) = self.expect_name("an attribute name")?;
             let name = match AttributeName::from_text(text) {
                 Some(name) if name.place() == place => name,
-                _ => return Err((span, SchemaError::UnknownAttribute { name: text.to_string(), place })),
+                _ => return Err(SchemaError::UnknownAttribute { name: text.to_string(), place }.at(span)),
             };
             if attributes.iter().any(|attribute| attribute.name == name) {
-                return Err((span, SchemaError::Repeated { kind: "attribute", name: format!("@{name}") }));
+                return Err(SchemaError::Repeated { kind: "attribute", name: format!("@{name}") }.at(span));
             }
             let mut arguments = Vec::new();
             if self.eat("(") {
@@ -577,7 +537,7 @@ impl<'s> Parser<'s> {
                 self.expect_symbol(")")?;
             }
             if arguments.len() != name.arguments() {
-                return Err((span, SchemaError::AttributeArguments { name: name.text(), expected: name.arguments() }));
+                return Err(SchemaError::AttributeArguments { name: name.text(), expected: name.arguments() }.at(span));
             }
             attributes.push(Attribute { name, span, arguments });
         }
@@ -586,14 +546,20 @@ impl<'s> Parser<'s> {
 
     /// A field's type with its attributes applied. `@sorted`, `@distinct`, `@soa` and `@view`
     /// are facts about the field's list, or the list inside its optional.
-    fn field_attributes(&mut self, ty: TypeId, attributes: &[Attribute]) -> Parsed<TypeId> {
+    fn field_attributes(&mut self, ty: TypeId, attributes: &[Attribute], views: Views) -> Parsed<TypeId> {
         let Some(first) = attributes.first() else { return Ok(ty) };
+        let view = attributes.iter().find(|attribute| attribute.name == AttributeName::View);
+        if let Some(view) = view
+            && views == Views::Refused
+        {
+            return Err(SchemaError::ViewPlace.at(view.span));
+        }
         let (list, optional) = match *self.schema.ty(ty) {
             Type::Optional(inner) => (inner, true),
             _ => (ty, false),
         };
         let Type::Array { element, bounds, mut form } = *self.schema.ty(list) else {
-            return Err((first.span, SchemaError::ListAttribute(first.name.text())));
+            return Err(SchemaError::ListAttribute(first.name.text()).at(first.span));
         };
         for attribute in attributes {
             debug_assert!(attribute.arguments.is_empty(), "a field's attributes take no numbers");
@@ -605,19 +571,19 @@ impl<'s> Parser<'s> {
                     let fits =
                         matches!(*self.schema.ty(element), Type::Int { min, max, .. } if max - min <= MAX_SORTED_SPAN);
                     if !fits {
-                        return Err((attribute.span, SchemaError::SortedElements));
+                        return Err(SchemaError::SortedElements.at(attribute.span));
                     }
                     form.sorted = true;
                 }
                 AttributeName::Distinct => {
-                    if !is_key_type(self.schema.ty(element)) {
-                        return Err((attribute.span, SchemaError::DistinctElements));
+                    if !self.schema.ty(element).is_key() {
+                        return Err(SchemaError::DistinctElements.at(attribute.span));
                     }
                     form.distinct = true;
                 }
                 AttributeName::Soa => {
                     let Type::Struct(id) = *self.schema.ty(element) else {
-                        return Err((attribute.span, SchemaError::ColumnElements));
+                        return Err(SchemaError::ColumnElements.at(attribute.span));
                     };
                     self.checks.column_struct(id, attribute.span);
                     form.columns = true;
@@ -625,9 +591,10 @@ impl<'s> Parser<'s> {
                 AttributeName::View => form.view = true,
             }
         }
-        if form.view && (form.sorted || form.distinct || form.columns) {
-            let view = attributes.iter().find(|attribute| attribute.name == AttributeName::View);
-            return Err((view.map_or(first.span, |view| view.span), SchemaError::ViewWith));
+        if let Some(view) = view
+            && (form.sorted || form.distinct || form.columns)
+        {
+            return Err(SchemaError::ViewWith.at(view.span));
         }
         let list = self.schema.intern(Type::Array { element, bounds, form });
         Ok(if optional { self.schema.intern(Type::Optional(list)) } else { list })
@@ -642,12 +609,12 @@ impl<'s> Parser<'s> {
             let is_optional = matches!(self.schema.ty(ty), Type::Optional(_));
             if self.eat("?") {
                 if is_optional {
-                    return Err((span, SchemaError::OptionalTwice));
+                    return Err(SchemaError::OptionalTwice.at(span));
                 }
                 ty = self.schema.intern(Type::Optional(ty));
             } else if self.eat("[") {
                 if is_optional {
-                    return Err((span, SchemaError::OptionalElements));
+                    return Err(SchemaError::OptionalElements.at(span));
                 }
                 let bounds = self.bounds("]")?;
                 self.expect_symbol("]")?;
@@ -690,16 +657,24 @@ impl<'s> Parser<'s> {
         Ok(ty)
     }
 
+    /// `inner` between parentheses.
+    fn parenthesized<T>(&mut self, inner: impl FnOnce(&mut Self) -> Parsed<T>) -> Parsed<T> {
+        self.expect_symbol("(")?;
+        let value = inner(self)?;
+        self.expect_symbol(")")?;
+        Ok(value)
+    }
+
     /// `(min..max)`, after `int`.
     fn int_type(&mut self, span: Span) -> Parsed<Type<'s>> {
-        self.expect_symbol("(")?;
-        let min = self.expect_number()?;
-        self.expect_symbol("..")?;
-        let max = self.expect_number()?;
-        self.expect_symbol(")")?;
+        let (min, max) = self.parenthesized(|parser| {
+            let min = parser.expect_number()?;
+            parser.expect_symbol("..")?;
+            Ok((min, parser.expect_number()?))
+        })?;
         let exact = |end: f64| is_whole(end) && end.abs() <= MAX_EXACT_INT;
         if !exact(min) || !exact(max) || min >= max {
-            return Err((span, SchemaError::IntRange { min, max }));
+            return Err(SchemaError::IntRange { min, max }.at(span));
         }
         Ok(Type::Int { min: min as i64, max: max as i64, wraps: false })
     }
@@ -713,43 +688,37 @@ impl<'s> Parser<'s> {
         let step = self.expect_number()?;
         // A step wider than `max - min` leaves no value above `min` that is within `max`.
         if !(min.is_finite() && max.is_finite() && min < max && step > 0.0 && step <= max - min) {
-            return Err((span, SchemaError::QuantizedRange { kind: kind.text(), min, max, step }));
+            return Err(SchemaError::QuantizedRange { kind: kind.text(), min, max, step }.at(span));
         }
         Ok(QuantizedRange { min, max, step })
     }
 
     /// `(min..max, step)`, after `float` or `vector`.
     fn parenthesized_quantized_range(&mut self, kind: BuiltInType, span: Span) -> Parsed<QuantizedRange> {
-        self.expect_symbol("(")?;
-        let range = self.quantized_range(kind, span)?;
-        self.expect_symbol(")")?;
-        Ok(range)
+        self.parenthesized(|parser| parser.quantized_range(kind, span))
     }
 
-    /// Reads the largest error, in degrees, a rotation or unit vector may be sent with.
-    fn error_degrees(&mut self, span: Span) -> Parsed<f64> {
+    /// A number of degrees, the largest error a rotation or unit vector may be sent with.
+    fn degrees(&mut self, span: Span) -> Parsed<f64> {
         let degrees = self.expect_number()?;
-        if !(0.001..=45.0).contains(&degrees) {
-            return Err((span, SchemaError::Degrees(degrees)));
+        if !(MIN_DEGREES..=MAX_DEGREES).contains(&degrees) {
+            return Err(SchemaError::Degrees(degrees).at(span));
         }
         Ok(degrees)
     }
 
     /// `(degrees)`, after `rotation` or `unit`.
     fn parenthesized_degrees(&mut self, span: Span) -> Parsed<f64> {
-        self.expect_symbol("(")?;
-        let degrees = self.error_degrees(span)?;
-        self.expect_symbol(")")?;
-        Ok(degrees)
+        self.parenthesized(|parser| parser.degrees(span))
     }
 
     /// `(min..max, step, degrees)`, after `cframe`.
     fn cframe_type(&mut self, span: Span) -> Parsed<Type<'s>> {
-        self.expect_symbol("(")?;
-        let QuantizedRange { min, max, step } = self.quantized_range(BuiltInType::CFrame, span)?;
-        self.expect_symbol(",")?;
-        let degrees = self.error_degrees(span)?;
-        self.expect_symbol(")")?;
+        let (QuantizedRange { min, max, step }, degrees) = self.parenthesized(|parser| {
+            let range = parser.quantized_range(BuiltInType::CFrame, span)?;
+            parser.expect_symbol(",")?;
+            Ok((range, parser.degrees(span)?))
+        })?;
         Ok(Type::CFrame { min, max, step, degrees })
     }
 
@@ -758,7 +727,7 @@ impl<'s> Parser<'s> {
     fn bounds(&mut self, closing: &str) -> Parsed<Bounds> {
         let span = self.peek().span;
         if self.at(closing) {
-            return Ok(Bounds::UNBOUNDED);
+            return Ok(Bounds::Unbounded);
         }
         let (min, max) = if self.eat("..") {
             (0.0, self.expect_number()?)
@@ -766,16 +735,16 @@ impl<'s> Parser<'s> {
             let first = self.expect_number()?;
             if self.eat("..") { (first, self.expect_number()?) } else { (first, first) }
         };
-        if !is_whole(min) || !is_whole(max) || min < 0.0 || min > max || max > f64::from(MAX_SIZE) {
-            return Err((span, SchemaError::Size { min, max }));
+        if !is_whole(min) || !is_whole(max) || min < 0.0 || min > max || max > f64::from(MAX_BOUND) {
+            return Err(SchemaError::Size { min, max }.at(span));
         }
-        Ok(Bounds { min: min as u32, max: Some(max as u32) })
+        Ok(Bounds::Within { min: min as u32, max: max as u32 })
     }
 
     /// The `(Bounds)` that may follow `string`, `ascii` or `buffer`.
     fn optional_size(&mut self) -> Parsed<Bounds> {
         if !self.eat("(") {
-            return Ok(Bounds::UNBOUNDED);
+            return Ok(Bounds::Unbounded);
         }
         let bounds = self.bounds(")")?;
         self.expect_symbol(")")?;
@@ -796,15 +765,15 @@ impl<'s> Parser<'s> {
     fn map_type(&mut self, span: Span) -> Parsed<Type<'s>> {
         self.expect_symbol("(")?;
         let key = self.ty()?;
-        if !is_key_type(self.schema.ty(key)) {
-            return Err((span, SchemaError::MapKey));
+        if !self.schema.ty(key).is_key() {
+            return Err(SchemaError::MapKey.at(span));
         }
         self.expect_symbol(",")?;
         let value = self.ty()?;
         if matches!(self.schema.ty(value), Type::Optional(_)) {
-            return Err((span, SchemaError::OptionalMapValues));
+            return Err(SchemaError::OptionalMapValues.at(span));
         }
-        let bounds = if self.eat(",") { self.bounds(")")? } else { Bounds::UNBOUNDED };
+        let bounds = if self.eat(",") { self.bounds(")")? } else { Bounds::Unbounded };
         self.expect_symbol(")")?;
         Ok(Type::Map { key, value, bounds })
     }
@@ -812,13 +781,13 @@ impl<'s> Parser<'s> {
     /// A sized integer such as `u8` or `i32`, or a declared enum, struct or union.
     fn named_type(&self, name: &str, span: Span) -> Parsed<Type<'s>> {
         if let Some(sized) = SizedInt::parse(name) {
-            return sized.to_type().map_err(|error| (span, error));
+            return sized.to_type().map_err(|error| error.at(span));
         }
         match self.type_names.get(name) {
             Some(Declaration::Enum(id)) => Ok(Type::Enum(*id)),
             Some(Declaration::Struct(id)) => Ok(Type::Struct(*id)),
             Some(Declaration::Union(id)) => Ok(Type::Union(*id)),
-            None => Err((span, SchemaError::UnknownType(name.to_string()))),
+            None => Err(SchemaError::UnknownType(name.to_string()).at(span)),
         }
     }
 }
@@ -829,8 +798,8 @@ mod tests {
 
     fn error(source: &str) -> SchemaError {
         match parse(source) {
-            Err(Error::Schema(_, error)) => error,
-            other => panic!("expected a schema error, got {other:?}"),
+            Err(failure) => failure.error,
+            Ok(schema) => panic!("expected a schema error, got {schema:?}"),
         }
     }
 
@@ -852,56 +821,28 @@ mod tests {
 
     #[test]
     fn attributes_are_refused_where_their_facts_cannot_hold() {
-        let cases = [
-            ("event E from Client { A: string[] @sorted }", "sorted"),
-            (
-                "struct S { X: u8 }
-event E from Client { A: S[] @distinct }",
-                "distinct",
-            ),
-            ("event E from Client { A: u8[] @soa }", "soa"),
-            (
-                "event E from Client { A: S[] @soa }
-struct S { X: u8? }",
-                "soa",
-            ),
-            ("event E from Client { A: u8 @sorted }", "list"),
-            ("struct S { A: u8[] @view }", "view place"),
-            ("function F from Client { A: u8[] @view } -> { B: u8 }", "view place"),
-            ("event E from Client { A: u8[] @sorted @view }", "view with"),
-            ("event E from Client { A: u8[] @hot }", "unknown"),
-            ("event E from Client { A: u8[] @sorted @sorted }", "repeated"),
-            ("event E from Client @hot @cold { A: u8 }", "twice"),
-            ("event E from Client @weight(0) { A: u8 }", "weight"),
-            ("event E from Client @weight { A: u8 }", "arguments"),
-            ("event E from Client unreliable @delta { A: u8 }", "delta unreliable"),
-            ("function F from Client @delta { A: u8 } -> { B: u8 }", "delta function"),
-            (
-                "event E from Client @delta { A: bool, B: S, C: u8[] @sorted, D: S[] }
-struct S { X: u8 }",
-                "delta fields",
-            ),
-        ];
-        for (source, kind) in cases {
-            let error = error(source);
-            let expected = match kind {
-                "sorted" => matches!(error, SchemaError::SortedElements),
-                "distinct" => matches!(error, SchemaError::DistinctElements),
-                "soa" => matches!(error, SchemaError::ColumnElements),
-                "list" => matches!(error, SchemaError::ListAttribute(_)),
-                "view place" => matches!(error, SchemaError::ViewPlace),
-                "view with" => matches!(error, SchemaError::ViewWith),
-                "unknown" => matches!(error, SchemaError::UnknownAttribute { .. }),
-                "repeated" => matches!(error, SchemaError::Repeated { .. }),
-                "twice" => matches!(error, SchemaError::WeightTwice),
-                "weight" => matches!(error, SchemaError::Weight(_)),
-                "delta unreliable" => matches!(error, SchemaError::DeltaUnreliable),
-                "delta function" => matches!(error, SchemaError::DeltaFunction),
-                "delta fields" => matches!(error, SchemaError::DeltaFields),
-                _ => matches!(error, SchemaError::AttributeArguments { .. }),
-            };
-            assert!(expected, "{source}: {error:?}");
-        }
+        assert!(matches!(error("event E from Client { A: string[] @sorted }"), SchemaError::SortedElements));
+        let distinct = "struct S { X: u8 }
+event E from Client { A: S[] @distinct }";
+        assert!(matches!(error(distinct), SchemaError::DistinctElements));
+        assert!(matches!(error("event E from Client { A: u8[] @soa }"), SchemaError::ColumnElements));
+        let optional_column = "event E from Client { A: S[] @soa }
+struct S { X: u8? }";
+        assert!(matches!(error(optional_column), SchemaError::ColumnElements));
+        assert!(matches!(error("event E from Client { A: u8 @sorted }"), SchemaError::ListAttribute(_)));
+        assert!(matches!(error("struct S { A: u8[] @view }"), SchemaError::ViewPlace));
+        assert!(matches!(error("function F from Client { A: u8[] @view } -> { B: u8 }"), SchemaError::ViewPlace));
+        assert!(matches!(error("event E from Client { A: u8[] @sorted @view }"), SchemaError::ViewWith));
+        assert!(matches!(error("event E from Client { A: u8[] @hot }"), SchemaError::UnknownAttribute { .. }));
+        assert!(matches!(error("event E from Client { A: u8[] @sorted @sorted }"), SchemaError::Repeated { .. }));
+        assert!(matches!(error("event E from Client @hot @cold { A: u8 }"), SchemaError::WeightTwice));
+        assert!(matches!(error("event E from Client @weight(0) { A: u8 }"), SchemaError::Weight(_)));
+        assert!(matches!(error("event E from Client @weight { A: u8 }"), SchemaError::AttributeArguments { .. }));
+        assert!(matches!(error("event E from Client unreliable @delta { A: u8 }"), SchemaError::DeltaUnreliable));
+        assert!(matches!(error("function F from Client @delta { A: u8 } -> { B: u8 }"), SchemaError::DeltaFunction));
+        let delta_fields = "event E from Client @delta { A: bool, B: S, C: u8[] @sorted, D: S[] }
+struct S { X: u8 }";
+        assert!(matches!(error(delta_fields), SchemaError::DeltaFields));
         let schema = parse(
             "event E from Client { A: S[..4]? @soa }
 struct S { X: u8, Y: T }
@@ -911,7 +852,7 @@ struct T { Z: u8? }",
         let Type::Optional(list) = *schema.ty(schema.events[0].fields[0].ty) else { panic!("an optional list") };
         assert!(matches!(schema.ty(list), Type::Array { form: ListForm { columns: true, .. }, .. }));
         let schema = parse("event E from Server @cold @delta { A: bool? }").expect("an optional bool is kept");
-        assert!(schema.events[0].delta && schema.events[0].weight == COLD_WEIGHT);
+        assert!(schema.events[0].is_delta() && schema.events[0].weight == COLD_WEIGHT);
     }
 
     #[test]
@@ -927,22 +868,22 @@ struct T { Z: u8? }",
     #[test]
     fn a_unit_reads_its_files_as_one() {
         let files = [
-            SourceFile::new("A.courier", "event Hit from Server { W: Weapon, S: Spot }"),
-            SourceFile::new("B.courier", "struct Spot { X: u8 }"),
+            SourceFile { name: "A.courier", text: "event Hit from Server { W: Weapon, S: Spot }" },
+            SourceFile { name: "B.courier", text: "struct Spot { X: u8 }" },
         ];
-        let schema = parse_unit(&files).map(|schema| schema.structs.len());
-        assert!(matches!(schema, Err(Error::Schema(Span { file: 0, .. }, SchemaError::UnknownType(_)))));
+        let failure = parse_unit(&files).expect_err("Weapon is declared nowhere");
+        assert!(matches!(failure, SchemaFailure { span: Span { file: 0, .. }, error: SchemaError::UnknownType(_) }));
         let files = [
-            SourceFile::new("A.courier", "event Hit from Server { W: Weapon, S: Spot }"),
-            SourceFile::new("B.courier", "struct Spot { X: u8 }\nenum Weapon { Sword, Bow }"),
+            SourceFile { name: "A.courier", text: "event Hit from Server { W: Weapon, S: Spot }" },
+            SourceFile { name: "B.courier", text: "struct Spot { X: u8 }\nenum Weapon { Sword, Bow }" },
         ];
         let schema = parse_unit(&files).expect("valid unit");
         assert_eq!((schema.enums[0].name.as_ref(), schema.structs[0].name.as_ref()), ("Weapon", "Spot"));
         let files = [
-            SourceFile::new("A.courier", "event Hit from Server {}"),
-            SourceFile::new("B.courier", "\nevent Hit from Client {}"),
+            SourceFile { name: "A.courier", text: "event Hit from Server {}" },
+            SourceFile { name: "B.courier", text: "\nevent Hit from Client {}" },
         ];
-        let Err(Error::Schema(span, SchemaError::AlreadyDeclared { at, .. })) = parse_unit(&files) else {
+        let Err(SchemaFailure { span, error: SchemaError::AlreadyDeclared { at, .. } }) = parse_unit(&files) else {
             panic!("a repeated name")
         };
         assert_eq!((span.file, span.line, at.as_str()), (1, 2, "line 1 of A.courier"));
@@ -964,7 +905,7 @@ struct T { Z: u8? }",
             .expect("valid schema");
         let fields = &schema.events[0].fields;
         let Type::Map { bounds, .. } = schema.ty(fields[0].ty) else { panic!("a map") };
-        assert_eq!(bounds.max, Some(500));
+        assert_eq!(bounds.max(), Some(500));
         assert_eq!(schema.ty(fields[1].ty), &Type::Real { wide: false });
         assert_eq!(schema.ty(fields[2].ty), &Type::Real { wide: true });
         assert_eq!(schema.ty(fields[3].ty), &Type::RealVector);

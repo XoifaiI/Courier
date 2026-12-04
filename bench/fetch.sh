@@ -20,6 +20,7 @@ PAKNET_VERSION=v0.9.0
 PACK_VERSION=v0.12.1
 VOIDSENTRY_VERSION=V1.2.0
 WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
 mkdir -p vendor
 
 Clone() {
@@ -117,6 +118,5 @@ rm vendor/netraycompile/Schema.idl vendor/netraycompile/CompileInfo.txt
 cp "$WORK/netray/LICENSE" vendor/netraycompile.LICENSE
 
 ../compiler/target/release/courier.exe --runtime 'game:GetService("ReplicatedStorage"):WaitForChild("Courier")' schemas/Bench.courier vendor/net
-rm -rf "$WORK"
 
 bash codec.sh

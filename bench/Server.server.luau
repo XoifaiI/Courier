@@ -8,11 +8,6 @@
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local Config = require(ReplicatedStorage.Bench.Config)
+local Runs = require(ReplicatedStorage.Bench.Runs)
 
-local RUNS = {
-	Throughput = require(ReplicatedStorage.Bench.Runs.Throughput),
-	Attack = require(ReplicatedStorage.Bench.Runs.Attack),
-	Codec = require(ReplicatedStorage.Bench.Runs.Codec),
-}
-
-RUNS[Config.Run].Server()
+Runs.Load(Config.Run).Server()

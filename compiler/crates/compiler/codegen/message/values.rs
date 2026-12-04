@@ -5,8 +5,8 @@ use std::borrow::Cow;
 use super::read::{ReadContext, Reader};
 use super::segments::Target;
 use super::whole::{Direct, is_raw_int};
-use super::write::{Context, WriteLocals, Writer, number};
-use crate::codegen::declarations::{enum_names, index_table_name, is_matched_in_turn};
+use super::write::{Context, WriteLocals, Writer, local_number};
+use crate::codegen::declarations::{compares_names_in_turn, enum_names, index_table_name};
 use crate::codegen::pieces::Piece;
 use crate::layout::{Codec, Layout, Leaf, LeafKind, NodeId, PathId, bits_for, mask};
 use crate::luau::builtins::{BAND, MAX, MIN, ROUND};
@@ -68,7 +68,9 @@ pub(super) fn is_stored_early(schema: &Schema, kind: LeafKind) -> bool {
         | LeafKind::Changed
         | LeafKind::ByItem
         | LeafKind::Tag { .. } => true,
-        LeafKind::Value(Codec::Enum { id, optional: false }) => is_matched_in_turn(schema.enumeration(id).values.len()),
+        LeafKind::Value(Codec::Enum { id, optional: false }) => {
+            compares_names_in_turn(schema.enumeration(id).values.len())
+        }
         LeafKind::Value(Codec::Int { .. } | Codec::Float { .. } | Codec::F32 | Codec::F64 { .. })
         | LeafKind::Count { .. }
         | LeafKind::Rotation { .. }
@@ -192,7 +194,7 @@ impl<'a> Writer<'_, '_, 'a> {
                 | LeafKind::Unit { .. }
                 | LeafKind::Group { .. } => unreachable!("is_stored_early leaves these to the head"),
             };
-            out.push(number(locals.leaves[slot], value));
+            out.push(local_number(locals.leaves[slot], value));
         }
         out
     }
@@ -308,10 +310,10 @@ impl<'a> Writer<'_, '_, 'a> {
             // An enum matched by comparing names is stored early, so this one is looked up.
             Codec::Enum { id, optional: false } => bind(self.enum_index(context, id, value, 0, leaf.path)),
             Codec::F32 | Codec::F64 { high: false } if stores.raw => bind(value),
-            Codec::F32 => bind(self.emitter.call(Piece::F32Bits, [value])),
+            Codec::F32 => bind(self.emitter.call(Piece::FloatToBits32, [value])),
             Codec::F64 { high: false } => {
                 let targets = [Target::leaf(locals, slot), Target::leaf(locals, slot + 1)];
-                self.unpack(&targets, self.emitter.call(Piece::F64Bits, [value]), locals, stores.predeclared)
+                self.unpack(&targets, self.emitter.call(Piece::FloatToBits64, [value]), locals, stores.predeclared)
             }
         }
     }
@@ -354,7 +356,7 @@ impl<'a> Writer<'_, '_, 'a> {
     fn enum_index(&self, context: Context, id: EnumId, value: ExprId, offset: u32, path: PathId) -> ExprId {
         let declared = self.emitter.schema.enumeration(id);
         let message = format!("Courier: {} is not a name of enum {}", self.place(context, path), declared.name);
-        if !is_matched_in_turn(declared.values.len()) {
+        if !compares_names_in_turn(declared.values.len()) {
             return self.look_up(index_table_name(self.emitter.ast, &declared.name), value, offset, message);
         }
         let names: Vec<&str> = declared.values.iter().map(|name| name.as_ref()).collect();
@@ -416,7 +418,7 @@ impl<'a> Reader<'_, '_, 'a> {
                 ast.cast(value, format!("{}?", self.emitter.schema.enumeration(id).name))
             }
             LeafKind::Value(Codec::F32) if self.direct(context, leaf).is_some() => stored,
-            LeafKind::Value(Codec::F32) => self.emitter.call(Piece::BitsF32, [stored]),
+            LeafKind::Value(Codec::F32) => self.emitter.call(Piece::BitsToFloat32, [stored]),
             LeafKind::Tag { .. }
             | LeafKind::Rotation { .. }
             | LeafKind::Unit { .. }

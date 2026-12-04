@@ -3,11 +3,11 @@
 
 use super::BITS_PAST_CURSOR;
 use super::HeadCheck;
+use super::distinct::can_be_nan;
 use super::packed::ItemPart;
 use super::read::{ReadContext, ReadLocals, Reader};
-use super::sorted::is_float_key;
-use super::write::{Context, Writer, number};
-use crate::codegen::emitter::Binding;
+use super::write::{Context, Writer, local_number};
+use crate::codegen::emitter::{Binding, WordLocal};
 use crate::codegen::pieces::Piece;
 use crate::layout::{Count, NodeId, PathId};
 use crate::luau::builtins::{BAND, COUNTLZ, MIN, READU32, RSHIFT, TABLE_CLONE};
@@ -52,7 +52,7 @@ impl<'a> Writer<'_, '_, 'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let total = count_local.unwrap_or_else(|| emitter.temp('C'));
         let mut out = vec![
-            number(total, ast.number(0)),
+            local_number(total, ast.number(0)),
             Stmt::ForIn {
                 names: vec![Name::Fixed("_")],
                 values: vec![ast.fixed("next"), emitter.read(path)],
@@ -94,11 +94,6 @@ impl<'a> Writer<'_, '_, 'a> {
         body.extend(self.write_node(value, value_context, HeadCheck::Needed));
         vec![Stmt::ForIn { names: vec![key_local, value_local], values, body }]
     }
-}
-
-/// Entries whose heads were hoisted and checked together need no check of their own.
-fn head_check(head_end: Option<Name>) -> HeadCheck {
-    if head_end.is_some() { HeadCheck::Done } else { HeadCheck::Needed }
 }
 
 impl<'a> Reader<'_, '_, 'a> {
@@ -152,7 +147,7 @@ impl<'a> Reader<'_, '_, 'a> {
         let mut body = vec![
             local(Name::Fixed("Byte"), self.cursor_byte()),
             local(Name::Fixed("Shift"), ast.invoke(BAND, [self.cursor(), ast.number(7)])),
-            local(Name::Temp('W', 0), first_word),
+            local(WordLocal::Shifted.name(0), first_word),
         ];
         for (leaf, name) in key_leaves {
             body.extend(self.leaf_assign(context, &leaf, name));
@@ -167,8 +162,8 @@ impl<'a> Reader<'_, '_, 'a> {
         self.read_tails(context, key, &key_locals, 0, out);
         self.read_tails(context, value, &value_locals, 0, out);
         let shape = |node: NodeId, locals: &ReadLocals<'a>| {
-            let leaves = self.names(&locals.leaves);
-            let tails = self.names(&locals.tails);
+            let leaves = self.name_exprs(&locals.leaves);
+            let tails = self.name_exprs(&locals.tails);
             self.shape_value(emitter.layout.node(node).shape, &leaves, &tails, &[], None)
         };
         Some(MapEntry { key: shape(key, &key_locals), value: shape(value, &value_locals) })
@@ -187,35 +182,30 @@ impl<'a> Reader<'_, '_, 'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let MapEntry { key, value } = entry_nodes;
         let entry_bits = emitter.layout.node(key).min_bits + emitter.layout.node(value).min_bits;
-        out.push(when(ast.gt(ast.mul(total, ast.number(entry_bits)), self.room()), vec![self.refuse()]));
+        out.push(when(ast.gt(ast.mul(total, ast.number(entry_bits)), self.bits_left()), vec![self.refuse()]));
         let create = || vec![local(map, ast.cast(self.map_table(count, total), "any"))];
         let reading = self.create_table_and_plan_reads(context, &[key, value], total, create, out);
         let mut body = Vec::new();
         let key_local = emitter.temp('K');
         let paired =
-            if reading.head_end.is_some() { self.read_pair(reading.context, entry_nodes, &mut body) } else { None };
+            if reading.heads.is_fixed() { self.read_pair(reading.context, entry_nodes, &mut body) } else { None };
         let read_value = match paired {
             Some(read) => {
                 body.push(local(key_local, read.key));
                 read.value
             }
             None => {
-                let read_key = self.node_read(reading.context, key, head_check(reading.head_end), None, &mut body);
+                let read_key = self.node_read(reading.context, key, reading.heads.check(), None, &mut body);
                 body.push(local(key_local, read_key));
-                self.node_read(reading.context, value, head_check(reading.head_end), None, &mut body)
+                self.node_read(reading.context, value, reading.heads.check(), None, &mut body)
             }
         };
-        if self.checks_values() && is_float_key(emitter.layout, key) {
+        if self.checks_values() && can_be_nan(emitter.layout, key) {
             // A NaN key, which no table can hold.
             body.push(when(ast.ne(ast.name(key_local), ast.name(key_local)), vec![self.refuse()]));
         }
         let target = ast.index(ast.name(map), ast.name(key_local));
-        if self.is_bare_instance(value) {
-            // An instance that did not arrive leaves no entry.
-            body.push(when(read_value, vec![assign(target, read_value)]));
-        } else {
-            body.push(assign(target, read_value));
-        }
+        body.extend(self.store_if_arrived(value, read_value, vec![assign(target, read_value)]));
         out.push(Stmt::For { variable: emitter.temp('I'), from: ast.number(1), to: total, body });
         out.extend(self.check_strings_end_at_heads(&reading));
     }

@@ -4,7 +4,8 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use courier_compiler::codegen::{File, Mode, Options, Runtime};
+use courier_compiler::codegen::{File, Generated, Options, Runtime};
+use courier_compiler::schema::SchemaFailure;
 
 use crate::command::Target;
 use crate::error::Error;
@@ -14,9 +15,9 @@ use crate::schemas::{Source, file_name, file_names, tidy_path, units};
 /// module folder.
 const BUNDLED_RUNTIME: [(&str, &str); 4] = [
     ("Courier/init.luau", include_str!("../../src/init.luau")),
+    ("Courier/Event.luau", include_str!("../../src/Event.luau")),
     ("Courier/Future.luau", include_str!("../../src/Future.luau")),
-    ("Courier/Result.luau", include_str!("../../src/Result.luau")),
-    ("Courier/Types.luau", include_str!("../../src/Types.luau")),
+    ("Courier/Runner.luau", include_str!("../../src/Runner.luau")),
 ];
 
 /// A line in every init.luau Courier writes. An init.luau without it was written by someone
@@ -82,19 +83,11 @@ fn read_sources(schemas: &[PathBuf]) -> Result<Vec<Source>, Error> {
     Ok(sources)
 }
 
-/// A schema that does not parse, named by its file, with the line it fails on when the error has
-/// one.
-fn schema_error(schemas: &[PathBuf], sources: &[Source], problem: courier_compiler::Error) -> Error {
-    let (path, excerpt) = match &problem {
-        courier_compiler::Error::Schema(span, _) => {
-            let file = span.file as usize;
-            (&schemas[file], excerpt(&sources[file].text, span.line, span.column))
-        }
-        courier_compiler::Error::Layout { .. }
-        | courier_compiler::Error::TooManyLocals { .. }
-        | courier_compiler::Error::FunctionTooLarge { .. } => (&schemas[0], String::new()),
-    };
-    Error::Schema { schema: tidy_path(path).display().to_string(), problem, excerpt }
+/// A schema that does not parse, named by its file, with the line it fails on.
+fn schema_error(schemas: &[PathBuf], sources: &[Source], problem: SchemaFailure) -> Error {
+    let file = problem.span.file as usize;
+    let excerpt = excerpt(&sources[file].text, problem.span.line, problem.span.column);
+    Error::Schema { schema: tidy_path(&schemas[file]).display().to_string(), problem, excerpt }
 }
 
 /// Compiles one unit's schemas into `output`: a module folder, or with `Mode::Codec` one file.
@@ -105,9 +98,9 @@ pub(crate) fn compile(options: &Options, schemas: &[PathBuf], output: &Path) -> 
         courier_compiler::schema::parse_unit(&files).map_err(|problem| schema_error(schemas, &sources, problem))?;
     let generated = courier_compiler::compile_schema(&schema, options)
         .map_err(|problem| Error::Compile { folder: tidy_path(output).display().to_string(), problem })?;
-    match options.mode {
-        Mode::Codec => write_if_changed(output, &generated[0].text),
-        Mode::Api => write_module(output, &generated, &options.runtime),
+    match generated {
+        Generated::Codec(text) => write_if_changed(output, &text),
+        Generated::Module(files) => write_module(output, &files, &options.runtime),
     }
 }
 
@@ -125,6 +118,7 @@ pub(crate) fn compile_and_report(options: &Options, schemas: &[PathBuf], output:
     }
 }
 
+/// Compiles every unit `target` names, printing what happened to each.
 pub(crate) fn compile_all(options: &Options, target: &Target) -> Result<ExitCode, Error> {
     let units = units(target)?;
     if units.is_empty() {

@@ -4,11 +4,12 @@
 //! its fields, or the item itself when it is not a struct. Every item takes the same bits, so
 //! item `Index` starts `(Index - 1)` items' bits after the first, and nothing is read until
 //! asked for. The view holds a copy of its own bytes, so it can be kept past its handler. A reader
-//! that checks values (`checks_values`) reads each view through once, to refuse a bad item
-//! before the handler runs.
+//! that checks values (`checks_values`) reads each view through once, to refuse a bad item before
+//! the handler runs; inside `Read`, a bad item raises an error instead.
 
 use super::HeadCheck;
 use super::read::{ReadContext, ReadLocals, Reader};
+use crate::codegen::luau_types::{VIEW_COUNT, VIEW_INDEX, VIEW_READ};
 use crate::codegen::pieces::Piece;
 use crate::layout::{NodeId, Shape};
 use crate::luau::builtins::{BAND, BUFFER_COPY, BUFFER_CREATE, ERROR, RSHIFT};
@@ -50,7 +51,7 @@ impl<'a> Reader<'_, '_, 'a> {
         let copied = [ast.name(bytes), ast.number(0), self.source(), ast.name(first_byte), ast.name(length)];
         out.push(ast.run(ast.invoke(BUFFER_COPY, copied)));
 
-        let index = ast.fixed("Index");
+        let index = ast.fixed(VIEW_INDEX);
         let whole = ast.eq(ast.floor_div(index, ast.number(1)), index);
         let within = ast.binary(BinOp::And, ast.le(ast.number(1), index), ast.le(index, total));
         let message = ast.string("Courier: a view's index must be a whole number from 1 to its Count");
@@ -67,10 +68,10 @@ impl<'a> Reader<'_, '_, 'a> {
             ),
         ];
         let locals = ReadLocals::new(emitter, element);
-        // A frame from a client was read through above, so inside `Read` a check that would refuse
-        // the frame raises an error instead.
+        // Inside `Read` a check that would refuse the frame raises an error instead: a damaged view
+        // reaches a client only from a damaged server.
         let vectors = self.in_view(|| self.read_into(item_context, element, &locals, HeadCheck::Done, &mut body));
-        let (leaves, tails) = (self.names(&locals.leaves), self.names(&locals.tails));
+        let (leaves, tails) = (self.name_exprs(&locals.leaves), self.name_exprs(&locals.tails));
         let values = match emitter.layout.shape(emitter.layout.node(element).shape) {
             Shape::Struct(_) => self.field_values(element, &leaves, &tails, &vectors),
             _ => vec![self.shape_value(emitter.layout.node(element).shape, &leaves, &tails, &vectors, None)],
@@ -78,12 +79,12 @@ impl<'a> Reader<'_, '_, 'a> {
         body.push(Stmt::Return(values));
         let read = ast.function(
             Compile::Native,
-            vec![TypedName::new(Name::Fixed("Index"), "number")],
+            vec![TypedName::new(Name::Fixed(VIEW_INDEX), "number")],
             Some("...any".into()),
             body,
         );
         let entries =
-            [Entry { key: Some("Count".into()), value: total }, Entry { key: Some("Read".into()), value: read }];
+            [Entry { key: Some(VIEW_COUNT.into()), value: total }, Entry { key: Some(VIEW_READ.into()), value: read }];
         out.push(local(list, ast.cast(ast.table(entries, TableStyle::OneLine), "any")));
     }
 }

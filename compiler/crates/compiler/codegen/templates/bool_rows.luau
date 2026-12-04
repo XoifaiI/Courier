@@ -1,8 +1,8 @@
-local BOOL_ROWS: { { boolean } }? = table.create(256) :: any
+local BOOL_ROWS: { { boolean } }? = nil
 do
-	local Rows = BOOL_ROWS :: { { boolean } }
+	local Rows = table.create(256) :: { { boolean } }
 	for Byte = 0, 255 do
-		local Row: { boolean } = table.create(8) :: any
+		local Row = table.create(8, false)
 		for Bit = 0, 7 do
 			Row[Bit + 1] = bit32.btest(Byte, bit32.lshift(1, Bit))
 		end
@@ -44,7 +44,7 @@ do
 		Bits = math.min(Bits, Between - Before)
 		ByRow = math.min(ByRow, After - Between)
 	end
-	if Bits <= ByRow then
-		BOOL_ROWS = nil
+	if ByRow < Bits then
+		BOOL_ROWS = Rows
 	end
 end

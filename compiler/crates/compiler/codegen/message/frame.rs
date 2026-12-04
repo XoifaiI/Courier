@@ -15,9 +15,10 @@ use super::head::FirstWord;
 use super::read::{ReadContext, Reader, reader_name};
 use super::segments::is_wide;
 use super::values::{Limit, LimitRun};
-use super::write::number;
+use super::write::local_number;
 use crate::codegen::declarations::handler_names;
-use crate::codegen::luau_types::sender_type;
+use crate::codegen::emitter::WordLocal;
+use crate::codegen::luau_types::SENDER_TYPE;
 use crate::codegen::options::{Mode, Storage};
 use crate::codegen::pieces::{Piece, read_pad};
 use crate::layout::{Channel, Codec, EventLayout, IdCode, LeafKind, LeafSlot, Remote, mask};
@@ -30,14 +31,6 @@ use crate::luau::{
 };
 use crate::schema::{DEFAULT_WEIGHT, Role, Side};
 
-/// The largest frame whose scratch buffer a reader keeps for the next frame. A larger frame's
-/// is dropped, and the next frame makes one of its own size: a single frame of 2 MB would
-/// otherwise keep 2 MB alive. The buffer doubles as it grows, so a kept one is at most twice
-/// this. The frame's length is tested, not the buffer's.
-///
-/// Measured: `buffer.len` added 12 ns to every frame.
-const KEPT_SCRATCH_FRAME: u32 = 65536;
-
 /// The largest `READ_PAD` a server writes as zero words rather than with `buffer.fill`. Clients
 /// keep the fill.
 ///
@@ -46,7 +39,7 @@ const KEPT_SCRATCH_FRAME: u32 = 65536;
 const MAX_STRAIGHT_PAD: u32 = 64;
 
 /// What a channel's generated function and table are called.
-pub struct ChannelNames {
+pub(crate) struct ChannelNames {
     /// The function that reads the frames sent over the channel's remote, which the runtime and
     /// a codec's user call by this name.
     pub reader: &'static str,
@@ -56,7 +49,7 @@ pub struct ChannelNames {
 
 impl ChannelNames {
     /// The names of `channel`'s reader and id table.
-    pub fn of(channel: &Channel) -> ChannelNames {
+    pub(crate) fn of(channel: &Channel) -> ChannelNames {
         let (reader, ids) = match (channel.from, channel.remote) {
             (Side::Client, Remote::Reliable) => ("ReadReliableOnServer", "RELIABLE_ON_SERVER_IDS"),
             (Side::Client, Remote::Unreliable) => ("ReadUnreliableOnServer", "UNRELIABLE_ON_SERVER_IDS"),
@@ -72,7 +65,7 @@ impl ChannelNames {
 /// them as named parameters rather than `Deliver`'s varargs.
 ///
 /// Measured: 13 ns a message less natively, 16 interpreted.
-pub fn deliver_function(values: usize) -> (&'static str, &'static str) {
+pub(crate) fn deliver_function(values: usize) -> (&'static str, &'static str) {
     match values {
         1 => ("DELIVER1", "Deliver1"),
         2 => ("DELIVER2", "Deliver2"),
@@ -206,7 +199,7 @@ impl<'a> Reader<'_, '_, 'a> {
                 let low = *values.last().expect("a double's low word comes first");
                 let high = emitter.temp('V');
                 checks.push(local(high, self.extract(context, leaf)));
-                values.push(self.emitter.call(Piece::BitsF64, [low, ast.name(high)]));
+                values.push(self.emitter.call(Piece::BitsToFloat64, [low, ast.name(high)]));
                 continue;
             }
             if !self.checks_values() {
@@ -255,7 +248,7 @@ impl<'a> Reader<'_, '_, 'a> {
         let mut out = Vec::new();
         let mut arguments = vec![self.source(), self.cursor(), ast.fixed("ByteCursor")];
         if self.takes_first_word(event) {
-            arguments.push(ast.name(Name::Temp('W', 0)));
+            arguments.push(ast.name(WordLocal::Shifted.name(0)));
         }
         let mut targets = vec![self.cursor(), ast.fixed("ByteCursor")];
         if self.has_instances(event.node) {
@@ -322,12 +315,12 @@ impl<'a> Reader<'_, '_, 'a> {
         // The window `A0`, `W0`, `Byte`, `Shift` is the loop's first word: an inline event's head
         // reads from it, and a reader that takes its first word (`W0`) is handed it. A lone event
         // that needs neither skips the window.
-        let shifted = ast.invoke(RSHIFT, [ast.name(Name::Temp('A', 0)), ast.fixed("Shift")]);
+        let shifted = ast.invoke(RSHIFT, [ast.name(WordLocal::Raw.name(0)), ast.fixed("Shift")]);
         let window = vec![
             local(Name::Fixed("Byte"), self.cursor_byte()),
             local(Name::Fixed("Shift"), ast.invoke(BAND, [self.cursor(), ast.number(7)])),
-            local(Name::Temp('A', 0), ast.invoke(READU32, [self.source(), ast.fixed("Byte")])),
-            local(Name::Temp('W', 0), shifted),
+            local(WordLocal::Raw.name(0), ast.invoke(READU32, [self.source(), ast.fixed("Byte")])),
+            local(WordLocal::Shifted.name(0), shifted),
         ];
         let mut body = Vec::new();
         let first = if ids.sends_ids() {
@@ -358,12 +351,12 @@ impl<'a> Reader<'_, '_, 'a> {
     fn tag(&self, channel: &Channel) -> Stmt<'a> {
         let ast = self.emitter.ast;
         let ids = &channel.ids;
-        let window = ast.name(Name::Temp('W', 0));
+        let window = ast.name(WordLocal::Shifted.name(0));
         if ids.is_even() {
             return local(Name::Fixed("Tag"), ast.invoke(BAND, [window, ast.hex(mask(ids.first_bits()))]));
         }
         let at = ast.add(ast.invoke(BAND, [window, ast.hex(mask(ids.bits()))]), ast.number(1));
-        number(Name::Fixed("Tag"), ast.index(ast.fixed("Ids"), at))
+        local_number(Name::Fixed("Tag"), ast.index(ast.fixed("Ids"), at))
     }
 
     /// Copies the frame into the scratch buffer `Source`. The scratch buffer is padded past
@@ -464,7 +457,7 @@ impl<'a> Reader<'_, '_, 'a> {
             local(Name::Fixed("Valid"), ast.boolean(true)),
             self.frame_loop(channel),
             when(
-                ast.le(ast.fixed("Length"), ast.number(KEPT_SCRATCH_FRAME)),
+                ast.le(ast.fixed("Length"), self.emitter.piece(Piece::KeptScratchFrame)),
                 vec![assign(self.emitter.piece(Piece::ReadScratch), self.source())],
             ),
             Stmt::Return(vec![ast.fixed("Valid")]),
@@ -472,7 +465,7 @@ impl<'a> Reader<'_, '_, 'a> {
 
         let mut parameters = vec![TypedName::new(Name::Fixed("Frame"), "buffer")];
         if channel.from == Side::Client {
-            parameters.push(TypedName::new(Name::Fixed("Sender"), sender_type(self.mode)));
+            parameters.push(TypedName::new(Name::Fixed("Sender"), SENDER_TYPE));
         }
         parameters.push(TypedName::new(Name::Fixed("Received"), "{ any }?"));
         let function = Function::new(Compile::Native, parameters, Some("boolean".into()), body);
@@ -481,7 +474,7 @@ impl<'a> Reader<'_, '_, 'a> {
 
     /// Every event reader of a channel, then the frame reader. `into_field` turns a reader
     /// into a store in the readers table, when the module keeps them in one.
-    pub fn readers(&self, channel: &Channel, into_field: impl Fn(Stmt<'a>, ExprId) -> Stmt<'a>) -> Block<'a> {
+    pub(crate) fn readers(&self, channel: &Channel, into_field: impl Fn(Stmt<'a>, ExprId) -> Stmt<'a>) -> Block<'a> {
         if channel.events.is_empty() {
             return vec![self.empty_channel_reader(channel), Stmt::Blank];
         }

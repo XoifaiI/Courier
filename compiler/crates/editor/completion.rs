@@ -4,13 +4,13 @@ use std::fmt;
 
 use courier_compiler::Span;
 use courier_compiler::schema::{
-    AttributeName, AttributePlace, BuiltInType, DeclarationKind, Keyword, Schema, Side, SizedInt, SourceFile,
-    SpannedToken, Token, parse_unit, tokenize,
+    AttributeName, AttributePlace, BuiltInType, DeclarationKind, Keyword, Side, SizedInt, SourceFile, SpannedToken,
+    Token, parse_unit, tokenize,
 };
 use lsp_types::{CompletionItem, CompletionItemKind, InsertTextFormat, Position};
 
-use crate::declarations::{Declaration, declarations};
-use crate::sizes::{declaration_size, intern_declared_types};
+use crate::declarations::{DeclaredName, declarations};
+use crate::sizes::{SizedSchema, declaration_size};
 use crate::source::{span_at, token_width, tokenize_unit};
 
 /// The characters that make the editor ask for completion unprompted.
@@ -157,7 +157,7 @@ fn expected_at(tokens: &[SpannedToken], cursor: Span) -> Expected {
     }
 }
 
-fn snippet(label: &str, kind: CompletionItemKind, text: &str, detail: Option<String>) -> CompletionItem {
+fn snippet_item(label: &str, kind: CompletionItemKind, text: &str, detail: Option<String>) -> CompletionItem {
     CompletionItem {
         label: label.to_string(),
         kind: Some(kind),
@@ -172,7 +172,7 @@ fn declaration_items() -> Vec<CompletionItem> {
     let mut items = Vec::new();
     for kind in OFFERED_DECLARATIONS {
         let summary = declaration_summary(kind).to_string();
-        items.push(snippet(
+        items.push(snippet_item(
             kind.keyword().text(),
             CompletionItemKind::KEYWORD,
             &declaration_snippet(kind),
@@ -185,7 +185,7 @@ fn declaration_items() -> Vec<CompletionItem> {
 /// A built-in type for completion: labelled with its name and `label_tail`, inserting its name and
 /// `arguments`.
 fn built_in_type_item(name: impl fmt::Display, label_tail: &str, arguments: &str) -> CompletionItem {
-    snippet(&format!("{name}{label_tail}"), CompletionItemKind::KEYWORD, &format!("{name}{arguments}"), None)
+    snippet_item(&format!("{name}{label_tail}"), CompletionItemKind::KEYWORD, &format!("{name}{arguments}"), None)
 }
 
 /// The snippet completion inserts after a built-in type's name: its arguments, if it takes any.
@@ -230,7 +230,7 @@ fn built_in_type_items() -> Vec<CompletionItem> {
 
 /// The detail completion shows for a declared type, such as `struct: 24 bits`: its keyword, and
 /// its size.
-fn declaration_detail(schema: &Schema, declaration: Declaration) -> Option<String> {
+fn declaration_detail(schema: &SizedSchema, declaration: DeclaredName) -> Option<String> {
     let size = declaration_size(schema, declaration.name)?;
     Some(format!("{}: {size}", declaration.kind.keyword()))
 }
@@ -239,10 +239,7 @@ fn declaration_detail(schema: &Schema, declaration: Declaration) -> Option<Strin
 /// when the unit parses.
 fn type_items(files: &[SourceFile]) -> Vec<CompletionItem> {
     let mut items = built_in_type_items();
-    let mut schema = parse_unit(files).ok();
-    if let Some(schema) = &mut schema {
-        intern_declared_types(schema);
-    }
+    let schema = parse_unit(files).ok().map(SizedSchema::new);
     for tokens in tokenize_unit(files) {
         for declaration in declarations(&tokens) {
             let kind = match declaration.kind {
@@ -262,20 +259,6 @@ fn type_items(files: &[SourceFile]) -> Vec<CompletionItem> {
     items
 }
 
-/// What completion says an attribute does.
-fn attribute_detail(attribute: AttributeName) -> &'static str {
-    match attribute {
-        AttributeName::Sorted => "items go up; sent as the gaps between them",
-        AttributeName::Distinct => "no two items are equal",
-        AttributeName::Soa => "held as a list per field, read with no table per item",
-        AttributeName::View => "read an item at a time with Read(Index)",
-        AttributeName::Delta => "sends only the fields that changed, and of a list only its changed items",
-        AttributeName::Hot => "sent often: a short id",
-        AttributeName::Cold => "sent rarely: a long id",
-        AttributeName::Weight => "how often it is sent, compared with an event that has no weight",
-    }
-}
-
 /// The snippet completion inserts for an attribute: its name, then a placeholder for each number
 /// it takes, in parentheses.
 fn attribute_snippet(attribute: AttributeName) -> String {
@@ -288,15 +271,13 @@ fn attribute_snippet(attribute: AttributeName) -> String {
 
 /// The attributes that may be written at `place`, each with what it says.
 fn attribute_items(place: AttributePlace) -> Vec<CompletionItem> {
-    let mut items = Vec::new();
-    for attribute in AttributeName::ALL {
-        if attribute.place() != place {
-            continue;
-        }
-        let detail = attribute_detail(attribute).to_string();
-        items.push(snippet(attribute.text(), CompletionItemKind::KEYWORD, &attribute_snippet(attribute), Some(detail)));
-    }
-    items
+    let attributes = AttributeName::ALL.into_iter().filter(|attribute| attribute.place() == place);
+    attributes
+        .map(|attribute| {
+            let detail = Some(attribute.summary().to_string());
+            snippet_item(attribute.text(), CompletionItemKind::KEYWORD, &attribute_snippet(attribute), detail)
+        })
+        .collect()
 }
 
 /// Completion for what can be typed at `position`.
@@ -304,7 +285,7 @@ pub fn completions_unit(files: &[SourceFile], current: usize, position: Position
     let Some(text) = files.get(current).map(|file| file.text) else { return Vec::new() };
     let Ok(tokens) = tokenize(text) else { return Vec::new() };
     let keyword_item = |keyword: Keyword, detail: &str| {
-        snippet(keyword.text(), CompletionItemKind::KEYWORD, keyword.text(), Some(detail.to_string()))
+        snippet_item(keyword.text(), CompletionItemKind::KEYWORD, keyword.text(), Some(detail.to_string()))
     };
     match expected_at(&tokens, span_at(text, position)) {
         Expected::Declaration => declaration_items(),
@@ -318,7 +299,7 @@ pub fn completions_unit(files: &[SourceFile], current: usize, position: Position
         }
         Expected::Results => {
             let detail = Some("the results the call waits for".to_string());
-            vec![snippet("->", CompletionItemKind::OPERATOR, "-> { $0 }", detail)]
+            vec![snippet_item("->", CompletionItemKind::OPERATOR, "-> { $0 }", detail)]
         }
         Expected::Type => type_items(files),
         Expected::Attribute(place) => attribute_items(place),
@@ -337,7 +318,7 @@ mod tests {
     #[test]
     fn completion_offers_what_fits_where_the_cursor_is() {
         let complete = |text: &str, character: u32| {
-            completions_unit(&[SourceFile::new("A.courier", text)], 0, Position::new(0, character))
+            completions_unit(&[SourceFile { name: "A.courier", text }], 0, Position::new(0, character))
         };
         assert!(labels(&complete("", 0)).contains(&"event"));
         assert!(labels(&complete("event Hit ", 10)).contains(&"from"));
@@ -356,12 +337,16 @@ mod tests {
 
     #[test]
     fn a_declared_type_shows_its_size_and_an_attribute_inserts_its_arguments() {
-        let files = [SourceFile::new("A.courier", "struct Point { X: u8, Y: u8 }\nevent Hit from Server { A: u8 }")];
+        let files =
+            [SourceFile { name: "A.courier", text: "struct Point { X: u8, Y: u8 }\nevent Hit from Server { A: u8 }" }];
         let types = completions_unit(&files, 0, Position::new(1, 27));
         let point = types.iter().find(|item| item.label == "Point").expect("the struct is offered");
         assert_eq!(point.detail.as_deref(), Some("struct: 16 bits"));
-        let attributes =
-            completions_unit(&[SourceFile::new("A.courier", "event Hit from Server @")], 0, Position::new(0, 23));
+        let attributes = completions_unit(
+            &[SourceFile { name: "A.courier", text: "event Hit from Server @" }],
+            0,
+            Position::new(0, 23),
+        );
         let inserts: Vec<Option<&str>> = attributes.iter().map(|item| item.insert_text.as_deref()).collect();
         assert_eq!(inserts, [Some("delta"), Some("hot"), Some("cold"), Some("weight($1)")]);
     }
@@ -369,7 +354,7 @@ mod tests {
     #[test]
     fn after_a_functions_arguments_only_the_arrow_fits() {
         let complete = |text: &str, character: u32| {
-            completions_unit(&[SourceFile::new("A.courier", text)], 0, Position::new(0, character))
+            completions_unit(&[SourceFile { name: "A.courier", text }], 0, Position::new(0, character))
         };
         assert_eq!(labels(&complete("function Ask from Client { Q: u8 } ", 35)), ["->"]);
         assert_eq!(labels(&complete("function Ask from Client @hot { Q: u8 } ", 40)), ["->"]);

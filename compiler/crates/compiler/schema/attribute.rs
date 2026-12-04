@@ -76,6 +76,20 @@ impl AttributeName {
         }
     }
 
+    /// What the attribute says, in one line, for completion to show.
+    pub fn summary(self) -> &'static str {
+        match self {
+            AttributeName::Sorted => "items go up; sent as the gaps between them",
+            AttributeName::Distinct => "no two items are equal",
+            AttributeName::Soa => "held as a list per field, read with no table per item",
+            AttributeName::View => "read an item at a time with Read(Index)",
+            AttributeName::Delta => "sends only the fields that changed, and of a list only its changed items",
+            AttributeName::Hot => "sent often: a short id",
+            AttributeName::Cold => "sent rarely: a long id",
+            AttributeName::Weight => "how often it is sent, compared with an event that has no weight",
+        }
+    }
+
     /// Where the attribute may be written.
     pub fn place(self) -> AttributePlace {
         match self {

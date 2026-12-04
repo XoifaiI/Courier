@@ -2,27 +2,27 @@
 --!optimize 2
 
 --[=[
-	Future: a call whose results you can wait on, and the reused thread Courier runs handlers on.
-	Deliver hands a received message to its handler. Given the event's record, it calls the
-	record's Handle, which runs the event's middleware first
+	Future: a call whose results you can wait on
 
-	Wait gives the results. After a failure or a Pending timeout it gives one nil, and after a
-	cancel or a timeout of Wait itself it gives nothing. Happened is true when the call finished
-	without an error. Cancelled is true for a cancelled or failed Future, and gives the error if
-	there was one. A Future whose callback returns another Future ends when that one does, the
-	same way, unless it is cancelled first. Pending gives a Future and the Done that ends it; its
-	OnCancel runs if it is cancelled or times out before Done
+	A Future is Pending until it ends as Succeeded, Failed or Cancelled, and every change of
+	Status goes through Conclude. Wait gives the results of a Succeeded Future and nothing for any
+	other: a Failed one, a cancelled one, or a Wait that timed out. Happened is true when the call
+	succeeded. Cancelled is true for a cancelled or failed Future, and gives the reason if it
+	failed. Data gives the results of an ended Future. A Future whose callback returns another
+	Future ends when that one does, the same way, unless it is cancelled first. Pending gives a
+	Future and the Done that ends it; its OnCancel runs if it is cancelled or times out before
+	Done
 
-	Handlers run on an idle thread. One that yields keeps its thread; one that returns hands it
-	back, and a handler run from inside another hands back a second, which waits among the
-	spares, at most MAX_SPARE_THREADS of them. A handler's error is raised from a new thread, so
-	Roblox reports it and the code that ran the handler carries on. Deliver resumes the idle thread
-	itself rather than calling Spawn. Measured: 73 ns a message against 85 ns through Spawn.
-	Deliver1 to Deliver3 are Deliver for messages of one to three values, which take them as named
-	parameters rather than varargs. Measured: 13 ns a message less natively and 16 interpreted
+	A Future's status is set, its thread cleared and its OnCancel run before the threads waiting
+	on it are resumed, so a waiter sees an ended Future
 
-	Return type: New, Pending, Spawn, Deliver to Deliver3, IsFuture, FromWeakFuture, and Completed,
-	Cancelled and Errored for Futures that have already ended
+	The callback of New runs on a Runner thread and reaches its Future through a weak reference,
+	so a Future nobody holds is not kept alive by its callback. A Future copied without its
+	metatable, as a value passed between VMs is, is still a Future: IsFuture is the one test for
+	it, and FromCopy gives such a copy its metatable back
+
+	Return type: New, Pending, IsFuture, FromCopy, and Completed, Cancelled and Errored for
+	Futures that have already ended
 	Example usage:
 		local Done = Future.New(function()
 			return 1
@@ -30,24 +30,19 @@
 		print(Done:Wait(5))
 --]=]
 
-local Types = require("./Types")
+local Runner = require("./Runner")
 
-type Event = Types.Event
-type Future<T...> = Types.Future<T...>
-type Packed = Types.Packed
+local Spawn = Runner.Spawn
 
-local Pack = table.pack :: (...any) -> Packed
+type Packed = { n: number, [number]: any }
 
-local HASNT_HAPPENED = "Future hasn't happened yet"
-local ALREADY_HAPPENED = "Future already happened or was cancelled"
-local TIMED_OUT = "Future timed out"
+export type Status = "Pending" | "Succeeded" | "Failed" | "Cancelled"
 
-local Future = {}
-Future.__index = Future
-
-type Private<T...> = {
-	Result: Packed?,
-	WasCancelled: boolean,
+type FutureData = {
+	__future: boolean,
+	Status: Status,
+	Values: Packed?,
+	Reason: any,
 
 	Waiting: { thread },
 	Timeouts: { thread },
@@ -56,256 +51,139 @@ type Private<T...> = {
 	OnCancel: (() -> ())?,
 }
 
-type FutureReference<T...> = setmetatable<{ Inst: Future<T...> }, { __mode: "v" }>
-type TimeoutReference<T...> = setmetatable<{ Inst: Future<T...>, Caller: thread }, { __mode: "v" }>
+type FutureImpl<T...> = {
+	__index: FutureImpl<T...>,
 
-local MAX_SPARE_THREADS = 16
+	Wait: (self: FutureData, Timeout: number?) -> T...,
+	Cancel: (self: FutureData) -> (),
 
-local FreeThread: thread? = nil
-local SpareThreads: { thread } = {}
+	Data: (self: FutureData) -> T...,
+	Happened: (self: FutureData) -> boolean,
+	Cancelled: (self: FutureData) -> (boolean, any),
+}
 
-local function RunHandler(Handler: (...any) -> (), ...: any)
-	local Acquired = FreeThread
-	FreeThread = nil
-	Handler(...)
-	local Returned = FreeThread
-	FreeThread = Acquired
-	if Returned and #SpareThreads < MAX_SPARE_THREADS then
-		table.insert(SpareThreads, Returned)
-	end
+export type Future<T...> = setmetatable<FutureData, FutureImpl<T...>>
+
+type FutureReference = setmetatable<{ read Inst: FutureData }, { __mode: "v" }>
+type TimeoutReference = setmetatable<{ read Inst: FutureData, read Caller: thread }, { __mode: "v" }>
+
+local HASNT_HAPPENED = "Future hasn't happened yet"
+local ALREADY_HAPPENED = "Future already happened or was cancelled"
+local TIMED_OUT = "Future timed out"
+
+local Pack = table.pack :: (...any) -> Packed
+local NO_VALUES = table.freeze({}) :: { any }
+
+local Future = {} :: FutureImpl<...any>
+Future.__index = Future
+
+local function TryRemove(List: { thread }, Value: thread): boolean
+	local Position = table.find(List, Value)
+	return Position ~= nil and table.remove(List, Position) ~= nil
 end
 
-local function Runner()
-	while true do
-		RunHandler(coroutine.yield())
+local function Unpack(self: FutureData): ...any
+	local Values = self.Values
+	if Values == nil then
+		return table.unpack(NO_VALUES)
 	end
+	return table.unpack(Values, 1, Values.n)
 end
 
-local function NewRunner(): thread
-	local Spare = table.remove(SpareThreads)
-	if Spare then
-		return Spare
-	end
-	local Created = coroutine.create(Runner)
-	coroutine.resume(Created)
-	return Created
+local function Conclude(self: FutureData, Status: Status, Values: Packed?, Reason: any)
+	self.Status = Status
+	self.Values = Values
+	self.Reason = Reason
+	self.Thread = nil
 end
 
-local function FreeRunner(): thread
-	local Thread = FreeThread
-	if Thread then
-		return Thread
-	end
-	local Created = NewRunner()
-	FreeThread = Created
-	return Created
-end
-
-local RaiseOnThread: (Message: string, Level: number) -> never = error
-
-local function Raise(Thread: thread, Problem: string?)
-	task.spawn(RaiseOnThread, debug.traceback(Thread, Problem), 0)
-end
-
-local function Spawn(Handler: (...any) -> (), ...: any): thread
-	local Thread = FreeRunner()
-	local Resumed, Problem = coroutine.resume(Thread, Handler, ...)
-	if not Resumed then
-		Raise(Thread, Problem)
-	end
-	return Thread
-end
-
-local function Deliver(Record: Event?, Handler: (...any) -> (), Sender: Player?, ...: any)
-	if Record then
-		Record:Handle(Handler, Sender, ...)
-		return
-	end
-	local Thread = FreeRunner()
-	local Resumed, Problem
-	if Sender then
-		Resumed, Problem = coroutine.resume(Thread, Handler, Sender, ...)
-	else
-		Resumed, Problem = coroutine.resume(Thread, Handler, ...)
-	end
-	if not Resumed then
-		Raise(Thread, Problem)
-	end
-end
-
-local function Deliver1(Record: Event?, Handler: (...any) -> (), Sender: Player?, A: any)
-	if Record then
-		Record:Handle(Handler, Sender, A)
-		return
-	end
-	local Thread = FreeRunner()
-	local Resumed, Problem
-	if Sender then
-		Resumed, Problem = coroutine.resume(Thread, Handler, Sender, A)
-	else
-		Resumed, Problem = coroutine.resume(Thread, Handler, A)
-	end
-	if not Resumed then
-		Raise(Thread, Problem)
-	end
-end
-
-local function Deliver2(Record: Event?, Handler: (...any) -> (), Sender: Player?, A: any, B: any)
-	if Record then
-		Record:Handle(Handler, Sender, A, B)
-		return
-	end
-	local Thread = FreeRunner()
-	local Resumed, Problem
-	if Sender then
-		Resumed, Problem = coroutine.resume(Thread, Handler, Sender, A, B)
-	else
-		Resumed, Problem = coroutine.resume(Thread, Handler, A, B)
-	end
-	if not Resumed then
-		Raise(Thread, Problem)
-	end
-end
-
-local function Deliver3(Record: Event?, Handler: (...any) -> (), Sender: Player?, A: any, B: any, C: any)
-	if Record then
-		Record:Handle(Handler, Sender, A, B, C)
-		return
-	end
-	local Thread = FreeRunner()
-	local Resumed, Problem
-	if Sender then
-		Resumed, Problem = coroutine.resume(Thread, Handler, Sender, A, B, C)
-	else
-		Resumed, Problem = coroutine.resume(Thread, Handler, A, B, C)
-	end
-	if not Resumed then
-		Raise(Thread, Problem)
-	end
-end
-
-local function TryRemove(Table: any, Value: any): boolean
-	local Position = table.find(Table, Value)
-	return Position ~= nil and table.remove(Table, Position) ~= nil
-end
-
-local function ToPrivate<T...>(self: Future<T...>): Private<T...>
-	return self :: Private<T...>
-end
-
-local function FromWeakFuture<T...>(Object: any): Future<T...>?
-	if type(Object) == "table" and Object.__future then
-		local Private = ToPrivate(Object)
-		Private.Waiting = Private.Waiting or {}
-		Private.Timeouts = Private.Timeouts or {}
-
-		return setmetatable(Object, Future)
-	end
-
-	return nil
-end
-
-local function Unpack<T...>(self: Private<T...> | Future<T...>): T...
-	local Data = (self :: Private<T...>).Result
-	if Data and Data[1] == true then
-		return table.unpack(Data, 2, Data.n)
-	end
-	return nil :: any
-end
-
-local function Finish<T...>(self: Private<T...>, ...)
+local function Wake(self: FutureData, ...: any)
 	for _, TimeoutThread in self.Timeouts do
-		if coroutine.status(TimeoutThread) ~= "suspended" then
-			continue
+		if coroutine.status(TimeoutThread) == "suspended" then
+			task.cancel(TimeoutThread)
 		end
-
-		task.cancel(TimeoutThread)
 	end
-
-	local Waiting = self.Waiting
-	self.Waiting = {}
 	table.clear(self.Timeouts)
 
-	for _, WaitingThread in Waiting do
-		if coroutine.status(WaitingThread) ~= "suspended" then
-			continue
+	for _, WaitingThread in self.Waiting do
+		if coroutine.status(WaitingThread) == "suspended" then
+			task.spawn(WaitingThread, ...)
 		end
-
-		task.spawn(WaitingThread, ...)
 	end
+	table.clear(self.Waiting)
 end
 
-local function FutureIsHappening<T...>(self: Future<T...>): boolean
-	local Private = ToPrivate(self)
-
-	return Private.Result == nil and not Private.WasCancelled
+local function IsFuture(Value: unknown): boolean
+	return type(Value) == "table" and rawget(Value :: { [string]: unknown }, "__future") == true
 end
 
-local function ReturnedFuture(Result: Packed): Future<...any>?
-	if Result[1] ~= true then
+local function FromCopy(Value: unknown): Future<...any>?
+	if not IsFuture(Value) then
 		return nil
 	end
-	return FromWeakFuture(Result[2])
+	local Copy = Value :: FutureData
+	if getmetatable(Copy :: any) ~= Future then
+		Copy.Waiting = {}
+		Copy.Timeouts = {}
+		setmetatable(Copy :: any, Future)
+	end
+	return Copy :: any
 end
 
-local function Adopt<T...>(self: Private<T...>, Inner: Private<T...>)
-	self.Result = Inner.Result
-	self.WasCancelled = Inner.WasCancelled
-	self.Thread = nil
-
-	Finish(self, Unpack(self))
+local function Adopt(self: FutureData, Inner: FutureData)
+	Conclude(self, Inner.Status, Inner.Values, Inner.Reason)
+	Wake(self, Unpack(self))
 end
 
-local function Follow<T...>(self: Private<T...>, Inner: Future<T...>)
+local function Follow(self: FutureData, Inner: Future<...any>)
 	Inner:Wait()
-	if self.Result ~= nil or self.WasCancelled then
+	if self.Status ~= "Pending" then
 		return
 	end
-
-	Adopt(self, ToPrivate(Inner))
+	Adopt(self, Inner)
 end
 
-local function Settle<T...>(self: Private<T...>, ...: any)
-	if self.Result ~= nil or self.WasCancelled then
+local function Settle(self: FutureData, Success: boolean, ...: any)
+	if self.Status ~= "Pending" then
+		return
+	end
+	if not Success then
+		Conclude(self, "Failed", nil, (...))
+		Wake(self)
 		return
 	end
 
-	local Result = Pack(...)
-	local Inner = ReturnedFuture(Result)
-	if Inner and FutureIsHappening(Inner) then
+	local Values = Pack(...)
+	local Inner = FromCopy(Values[1])
+	if Inner == nil then
+		Conclude(self, "Succeeded", Values)
+		Wake(self, ...)
+	elseif Inner.Status == "Pending" then
 		self.Thread = Spawn(Follow, self, Inner)
-		return
+	else
+		Adopt(self, Inner)
 	end
-	if Inner then
-		Adopt(self, ToPrivate(Inner))
-		return
-	end
-
-	self.Result = Result
-	self.Thread = nil
-	Finish(self, Unpack(self))
 end
 
-local function FutureTask<Args..., Ret...>(Callback: (Args...) -> Ret..., Reference: FutureReference<Ret...>, ...: Args...)
+local function FutureTask<Args..., Ret...>(Callback: (Args...) -> Ret..., Reference: FutureReference, ...: Args...)
 	local Inst = Reference.Inst
 	if not Inst then
 		return
 	end
 
-	local Private = ToPrivate(Inst)
-	Private.Thread = coroutine.running()
-	Settle(Private, pcall(Callback, ...))
+	Inst.Thread = coroutine.running()
+	Settle(Inst, pcall(Callback, ...))
 end
 
-local function TimeoutTask<T...>(Reference: TimeoutReference<T...>)
-	local self = coroutine.running()
+local function TimeoutTask(Reference: TimeoutReference)
+	local Timer = coroutine.running()
 
 	local Inst = Reference.Inst
 	if not Inst then
 		return
 	end
 
-	if not FutureIsHappening(Inst) then
+	if Inst.Status ~= "Pending" then
 		return
 	end
 
@@ -318,57 +196,63 @@ local function TimeoutTask<T...>(Reference: TimeoutReference<T...>)
 		return
 	end
 
-	local Private = ToPrivate(Inst)
-	if not TryRemove(Private.Waiting, Caller) then
+	if not TryRemove(Inst.Waiting, Caller) then
 		return
 	end
 
-	if not TryRemove(Private.Timeouts, self) then
+	if not TryRemove(Inst.Timeouts, Timer) then
 		return
 	end
 
-	if #Private.Timeouts == 0 and #Private.Waiting == 0 then
-		Inst:Cancel()
+	if #Inst.Timeouts == 0 and #Inst.Waiting == 0 then
+		Future.Cancel(Inst)
 	end
 
 	task.spawn(Caller)
 end
 
-local function NewBody<T...>(): (Private<T...>, Future<T...>)
-	local Body = { __future = true, WasCancelled = false, Waiting = {}, Timeouts = {} } :: Private<T...>
-	return Body, setmetatable(Body :: any, Future) :: any
+local function Create<T...>(Status: Status, Values: Packed?, Reason: any): Future<T...>
+	local Body: FutureData = {
+		__future = true,
+		Status = Status,
+		Values = Values,
+		Reason = Reason,
+		Waiting = {},
+		Timeouts = {},
+	}
+	return setmetatable(Body :: any, Future) :: any
 end
 
 local function New<Args..., Ret...>(Callback: (Args...) -> Ret..., ...: Args...): Future<Ret...>
-	local _, NewFuture = NewBody()
-
-	local WeakReference: FutureReference<Ret...> = setmetatable({
-		Inst = NewFuture,
-		Caller = nil,
-	}, { __mode = "v" })
+	local NewFuture: Future<Ret...> = Create("Pending")
+	local WeakReference: FutureReference = setmetatable({ Inst = NewFuture }, { __mode = "v" })
 	Spawn(FutureTask, Callback, WeakReference, ...)
-
 	return NewFuture
 end
 
 local function Pending<T...>(Timeout: number?, OnCancel: (() -> ())?): (Future<T...>, (Success: boolean, ...any) -> ())
-	local Body, NewFuture = NewBody()
+	local NewFuture: Future<T...> = Create("Pending")
+	local Body: FutureData = NewFuture
 	Body.OnCancel = OnCancel
 	local Timer: thread? = nil
 
-	local function Done(...: any)
+	local function Done(Success: boolean, ...: any)
 		if Timer and coroutine.status(Timer) == "suspended" then
 			task.cancel(Timer)
 		end
-		Settle(Body, ...)
+		Settle(Body, Success, ...)
 	end
 
 	if Timeout then
 		Timer = task.delay(Timeout, function()
+			if Body.Status ~= "Pending" then
+				return
+			end
+			Conclude(Body, "Failed", nil, TIMED_OUT)
 			if OnCancel then
 				OnCancel()
 			end
-			Settle(Body, false, TIMED_OUT)
+			Wake(Body)
 		end)
 		Body.Thread = Timer
 	end
@@ -376,141 +260,75 @@ local function Pending<T...>(Timeout: number?, OnCancel: (() -> ())?): (Future<T
 	return NewFuture, Done
 end
 
-function Future.Wait<T...>(self: Future<T...>, Timeout: number?): T...
-	if not FutureIsHappening(self) then
+local function Completed<T...>(...: T...): Future<T...>
+	return Create("Succeeded", Pack(...))
+end
+
+local function Cancelled<T...>(): Future<T...>
+	return Create("Cancelled")
+end
+
+local function Errored<T...>(ErrorMessage: string): Future<T...>
+	return Create("Failed", nil, ErrorMessage)
+end
+
+function Future.Wait(self: FutureData, Timeout: number?): ...any
+	if self.Status ~= "Pending" then
 		return Unpack(self)
 	end
 
-	local Private, Caller = ToPrivate(self), coroutine.running()
-	table.insert(Private.Waiting, Caller)
+	local Caller = coroutine.running()
+	table.insert(self.Waiting, Caller)
 
 	if Timeout then
-		local WeakReference: TimeoutReference<T...> = setmetatable({
-			Inst = self,
-			Caller = Caller,
-		}, { __mode = "v" })
-
-		table.insert(Private.Timeouts, task.delay(Timeout, TimeoutTask, WeakReference))
+		local WeakReference: TimeoutReference = setmetatable({ Inst = self, Caller = Caller }, { __mode = "v" })
+		table.insert(self.Timeouts, task.delay(Timeout, TimeoutTask, WeakReference))
 	end
 
 	return coroutine.yield()
 end
 
-function Future.Cancel<T...>(self: Future<T...>): ()
-	assert(FutureIsHappening(self), ALREADY_HAPPENED)
-	local Private = ToPrivate(self)
-	Private.WasCancelled = true
+function Future.Cancel(self: FutureData)
+	assert(self.Status == "Pending", ALREADY_HAPPENED)
+	local Thread = self.Thread
+	Conclude(self, "Cancelled", nil, nil)
 
-	Finish(Private)
-
-	local Thread = Private.Thread
-	Private.Thread = nil
 	if Thread and Thread ~= coroutine.running() and coroutine.status(Thread) == "suspended" then
 		task.cancel(Thread)
 	end
 
-	local OnCancel = Private.OnCancel
+	local OnCancel = self.OnCancel
 	if OnCancel then
 		OnCancel()
 	end
+	Wake(self)
 end
 
-function Future.Happened<T...>(self: Future<T...>): boolean
-	if FutureIsHappening(self) then
-		return false
-	end
-
-	local Private = ToPrivate(self)
-	if Private.WasCancelled then
-		return false
-	end
-
-	local Data = Private.Result
-	if Data then
-		local Success = Data[1]
-		if type(Success) == "boolean" then
-			return Success
-		end
-	end
-
-	return true
+function Future.Happened(self: FutureData): boolean
+	return self.Status == "Succeeded"
 end
 
-function Future.Cancelled<T...>(self: Future<T...>): (boolean, any)
-	local Private = ToPrivate(self)
-
-	local Data = Private.Result
-	if Data and Data[1] == false then
-		return true, Data[2]
+function Future.Cancelled(self: FutureData): (boolean, any)
+	local Status = self.Status
+	if Status == "Failed" then
+		return true, self.Reason
 	end
-
-	if Private.WasCancelled then
-		return true
-	end
-
-	return false
+	return Status == "Cancelled"
 end
 
-function Future.Data<T...>(self: Future<T...>): T...
-	assert(not FutureIsHappening(self), HASNT_HAPPENED)
+function Future.Data(self: FutureData): ...any
+	assert(self.Status ~= "Pending", HASNT_HAPPENED)
 	return Unpack(self)
-end
-
-local function IsFuture(Value: any): boolean
-	return if Value ~= nil then getmetatable(Value) == Future else false
-end
-
-local function NewCompleted<T...>(...: T...): Future<T...>
-	local Body = {
-		__future = true,
-
-		Result = Pack(true, ...),
-		WasCancelled = false,
-		Waiting = {},
-		Timeouts = {},
-	} :: Private<T...>
-
-	return setmetatable(Body :: any, Future) :: any
-end
-
-local function NewCancelled<T...>(): Future<T...>
-	local Body = {
-		__future = true,
-
-		WasCancelled = true,
-		Waiting = {},
-		Timeouts = {},
-	} :: Private<T...>
-
-	return setmetatable(Body :: any, Future) :: any
-end
-
-local function NewErrored<T...>(ErrorMessage: string): Future<T...>
-	local Body = {
-		__future = true,
-
-		WasCancelled = true,
-		Waiting = {},
-		Timeouts = {},
-		Result = table.pack(false, ErrorMessage),
-	} :: Private<T...>
-
-	return setmetatable(Body :: any, Future) :: any
 end
 
 table.freeze(Future)
 return table.freeze({
 	New = New,
 	Pending = Pending,
-	Spawn = Spawn,
-	Deliver = Deliver,
-	Deliver1 = Deliver1,
-	Deliver2 = Deliver2,
-	Deliver3 = Deliver3,
 	IsFuture = IsFuture,
-	FromWeakFuture = FromWeakFuture,
+	FromCopy = FromCopy,
 
-	Completed = NewCompleted,
-	Cancelled = NewCancelled,
-	Errored = NewErrored,
+	Completed = Completed,
+	Cancelled = Cancelled,
+	Errored = Errored,
 })

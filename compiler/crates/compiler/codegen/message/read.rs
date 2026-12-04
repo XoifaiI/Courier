@@ -1,7 +1,8 @@
 //! The reader of one event: a Luau function that reads a message from a frame and calls the
 //! event's handler. A reader refuses a bad frame by returning a cursor of -1, so the frame never
 //! reaches a handler. `checks_values` says which readers check the values in a frame. A view
-//! (`view.rs`) is read apart: a bad item in its `Read` raises an error instead of refusing.
+//! (`view.rs`) is read apart: the receiver's `Read` raises an error on a bad item instead of
+//! refusing the frame.
 //!
 //! Bits are read from the front of the frame at `Cursor`, and string bytes from the back at
 //! `ByteCursor`. Each kind of tail is read by the module named for it; `frame.rs` holds the
@@ -11,15 +12,17 @@ use std::cell::Cell;
 use std::ops::Range;
 
 use super::aligned::{align_cursor, aligned_cursor, aligned_run, continues_run, is_sized, run_bits};
+use super::arrays::ListRead;
 use super::delta::delta_fields;
 use super::head::{FirstWord, GIVEN_FIRST_WORD};
 use super::maps::MapEntry;
 use super::segments::{HeadSize, reach, read_segments};
+use super::unions::variant_tag;
 use super::values::{LeafRead, LimitRun};
-use super::whole::Direct;
+use super::whole::{Direct, DirectLeaf, axis_of};
 use super::{BITS_PAST_CURSOR, HeadCheck};
 use crate::codegen::emitter::Emitter;
-use crate::codegen::luau_types::sender_type;
+use crate::codegen::luau_types::SENDER_TYPE;
 use crate::codegen::options::{Mode, Storage};
 use crate::codegen::pieces::Piece;
 use crate::layout::{Codec, EventLayout, LeafKind, LeafSlot, NodeId, Shape, ShapeId, Tail};
@@ -32,7 +35,7 @@ use crate::schema::{RESULT_OK, Role, Side, UNION_TAG};
 
 /// What the readers of one side's frames generate their code from, and the state they keep
 /// while they do.
-pub struct Reader<'f, 'e, 'a> {
+pub(crate) struct Reader<'f, 'e, 'a> {
     pub(super) emitter: &'f Emitter<'e, 'a>,
     /// The side that sent the frames.
     pub(super) from: Side,
@@ -104,18 +107,13 @@ impl<'a> ReadLocals<'a> {
     }
 }
 
-/// Which axis a leaf is of a vector read directly, if it is one.
-fn axis_of(vectors: &[[LeafSlot; 3]], slot: usize) -> Option<usize> {
-    vectors.iter().find_map(|axes| axes.iter().position(|axis| axis.index() == slot))
-}
-
 /// The name of `event`'s reader: `ReadHit`.
 pub(super) fn reader_name<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout) -> Name<'a> {
     emitter.ast.symbol("reader", format!("Read{}", emitter.schema.events[event.event].name))
 }
 
 impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
-    pub fn new(emitter: &'f Emitter<'e, 'a>, from: Side, mode: Mode, storage: Storage) -> Reader<'f, 'e, 'a> {
+    pub(crate) fn new(emitter: &'f Emitter<'e, 'a>, from: Side, mode: Mode, storage: Storage) -> Reader<'f, 'e, 'a> {
         Reader {
             emitter,
             from,
@@ -149,7 +147,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
     }
 
     /// The bits left between the cursor and the strings.
-    pub(super) fn room(&self) -> ExprId {
+    pub(super) fn bits_left(&self) -> ExprId {
         self.emitter.ast.sub(self.bit_limit(), self.cursor())
     }
 
@@ -179,13 +177,13 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
 
     /// Makes the code `make` makes read an item of a view.
     pub(super) fn in_view<T>(&self, make: impl FnOnce() -> T) -> T {
-        self.viewing.set(true);
+        let outer = self.viewing.replace(true);
         let made = make();
-        self.viewing.set(false);
+        self.viewing.set(outer);
         made
     }
 
-    pub(super) fn names(&self, names: &[Name<'a>]) -> Vec<ExprId> {
+    pub(super) fn name_exprs(&self, names: &[Name<'a>]) -> Vec<ExprId> {
         names.iter().map(|name| self.emitter.ast.name(*name)).collect()
     }
 
@@ -263,7 +261,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         let locals = ReadLocals::new(self.emitter, node);
         let vectors = self.read_into(context, node, &locals, check, out);
         let shape = self.emitter.layout.node(node).shape;
-        self.shape_value(shape, &self.names(&locals.leaves), &self.names(&locals.tails), &vectors, tag)
+        self.shape_value(shape, &self.name_exprs(&locals.leaves), &self.name_exprs(&locals.tails), &vectors, tag)
     }
 
     /// Reads a node's leaves and tails into its locals. Returns the vectors read whole.
@@ -408,41 +406,46 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
             if !words.contains(&leaf.word()) {
                 continue;
             }
-            let read = match axis_of(vectors, slot) {
+            let axis = axis_of(vectors, slot);
+            let is_double_high = matches!(leaf.kind, LeafKind::Value(Codec::F64 { high: true }));
+            let read = match (axis, self.direct_leaf(context, leaf)) {
+                (Some(_), _) => None,
                 // A double read whole is read at its high word, whose local holds its value.
-                None if self.direct(context, leaf) == Some(Direct::F64) => None,
-                None if self.direct(context, leaf) == Some(Direct::F64High) => {
-                    Some(self.leaf_read(context, &leaves[slot - 1], *name))
-                }
-                None if leaf.is_placed() && !matches!(leaf.kind, LeafKind::Value(Codec::F64 { high: true })) => {
-                    Some(self.leaf_read(context, leaf, *name))
-                }
-                _ => None,
+                (None, Some(DirectLeaf::Call(Direct::F64))) => None,
+                (None, Some(DirectLeaf::HighWord)) => Some(self.leaf_read(context, &leaves[slot - 1], *name)),
+                (None, _) if leaf.is_placed() && !is_double_high => Some(self.leaf_read(context, leaf, *name)),
+                (None, _) => None,
             };
-            if let Some(LeafRead { statements, check: Some(limit) }) = read {
-                if !run.joins(limit) {
+            match read {
+                Some(LeafRead { statements, check: Some(limit) }) => {
+                    if !run.joins(limit) {
+                        end_run(&mut body, &mut run, &mut run_reads);
+                    }
+                    run.push(limit);
+                    run_reads.extend(statements);
+                }
+                Some(LeafRead { statements, check: None }) => {
                     end_run(&mut body, &mut run, &mut run_reads);
+                    add(&mut body, statements);
                 }
-                run.push(limit);
-                run_reads.extend(statements);
-                continue;
-            }
-            end_run(&mut body, &mut run, &mut run_reads);
-            if let Some(LeafRead { statements, .. }) = read {
-                add(&mut body, statements);
-                continue;
-            }
-            match axis_of(vectors, slot) {
-                Some(0) => body.push(self.vector_assign(leaf, *name)),
-                Some(_) => {}
-                None if matches!(leaf.kind, LeafKind::Value(Codec::F64 { high: true })) => {
-                    // The low word is already in the previous leaf's local.
-                    let low = ast.name(locals.leaves[slot - 1]);
-                    let high = emitter.temp('S');
-                    body.push(local(high, self.extract(context, leaf)));
-                    body.push(assign(ast.name(*name), self.emitter.call(Piece::BitsF64, [low, ast.name(high)])));
+                None => {
+                    end_run(&mut body, &mut run, &mut run_reads);
+                    match axis {
+                        Some(0) => body.push(self.vector_assign(leaf, *name)),
+                        Some(_) => {}
+                        None if is_double_high => {
+                            // The low word is already in the previous leaf's local.
+                            let low = ast.name(locals.leaves[slot - 1]);
+                            let high = emitter.temp('S');
+                            body.push(local(high, self.extract(context, leaf)));
+                            body.push(assign(
+                                ast.name(*name),
+                                self.emitter.call(Piece::BitsToFloat64, [low, ast.name(high)]),
+                            ));
+                        }
+                        None => {}
+                    }
                 }
-                None => {}
             }
         }
         end_run(&mut body, &mut run, &mut run_reads);
@@ -493,11 +496,11 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
                     let mut body = Vec::new();
                     let read = self.node_read(context, *inner, HeadCheck::Needed, None, &mut body);
                     body.push(assign(ast.name(value), read));
-                    let present = ast.name(locals.leaves[present.index()]);
+                    let present_flag = ast.name(locals.leaves[present.index()]);
                     if *delta {
-                        out.push(when_else(present, body, self.kept_value(*path, value)));
+                        out.push(when_else(present_flag, body, self.kept_value(*path, value)));
                     } else {
-                        out.push(when(present, body));
+                        out.push(when(present_flag, body));
                     }
                 }
                 Tail::Map { count, key, value: entry, .. } => {
@@ -525,8 +528,8 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
                 }
                 Tail::Instance { kind, .. } => self.read_instance(*kind, value, out),
                 Tail::Union { union, tag, variants, optional, .. } => {
-                    let tag = locals.leaves[tag.index()];
-                    out.extend(self.read_union(context, *union, tag, variants, *optional, value));
+                    let tag_local = locals.leaves[tag.index()];
+                    out.extend(self.read_union(context, *union, tag_local, variants, *optional, value));
                 }
             }
         }
@@ -535,7 +538,9 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
     /// Reads the `total` items of a list that is neither a view nor sorted into the local
     /// `list`, chunked or one by one, from the next byte if it is padded.
     fn read_items(&self, context: ReadContext<'a>, tail: &Tail, total: ExprId, list: Name<'a>, out: &mut Block<'a>) {
-        let &Tail::Array { count, element, chunk, padded, .. } = tail else { panic!("a list's items") };
+        let &Tail::Array { count, element, chunk, padded, form, .. } = tail else {
+            panic!("read_items takes a Tail::Array")
+        };
         if let Some(chunk) = chunk {
             out.extend(self.read_chunked(context, element, chunk, count, total, list));
             return;
@@ -544,7 +549,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
             out.push(align_cursor(self.emitter.ast));
         }
         let start = if padded { Start::Byte } else { Start::Bit };
-        self.read_array(ReadContext { start, ..context }, tail, total, list, out);
+        self.read_array(ReadContext { start, ..context }, count, form, ListRead { element, total, list }, out);
     }
 
     /// Whether the frame loop hands an event's reader the first word of its head, shifted down
@@ -571,8 +576,8 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
                 body.extend(self.delta_start(event_name, &delta));
                 let context = ReadContext::default();
                 let vectors = self.read_into(context, event.node, &locals, HeadCheck::Needed, &mut body);
-                let leaves = self.names(&locals.leaves);
-                let values = self.field_values(event.node, &leaves, &self.names(&locals.tails), &vectors);
+                let leaves = self.name_exprs(&locals.leaves);
+                let values = self.field_values(event.node, &leaves, &self.name_exprs(&locals.tails), &vectors);
                 body.extend(self.delta_end(event_name, &delta, &locals.tails));
                 body.extend(self.deliver(event, values, CallStyle::OneLine));
             }
@@ -595,7 +600,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
             parameters.push(TypedName::new(Name::Fixed("InstanceCursor"), "number"));
         }
         if self.from == Side::Client {
-            parameters.push(TypedName::new(Name::Fixed("Sender"), sender_type(self.mode)));
+            parameters.push(TypedName::new(Name::Fixed("Sender"), SENDER_TYPE));
         }
         let name = reader_name(emitter, event);
         let function = Function::new(Compile::Native, parameters, Some("(number, number, number)".into()), body);
@@ -611,34 +616,31 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let context = ReadContext::default();
         let vectors = self.read_head_of(context, event.node, locals, HeadCheck::Needed, true, out);
-        let fields = self.field_values(event.node, &self.names(&locals.leaves), &self.names(&locals.tails), &vectors);
+        let fields =
+            self.field_values(event.node, &self.name_exprs(&locals.leaves), &self.name_exprs(&locals.tails), &vectors);
         let call_id = fields[0];
         let [Tail::Union { union, tag, ref variants, optional: false, .. }] = *emitter.layout.tails(event.node) else {
             panic!("a reply's one tail is its result union");
         };
         let tag = ast.name(locals.leaves[tag.index()]);
         let declared = emitter.schema.union(union);
-        let branches = emitter
-            .layout
-            .variant_nodes(variants)
-            .iter()
-            .zip(&declared.variants)
-            .enumerate()
-            .map(|(position, (variant, declared))| {
-                let mut body = Vec::new();
-                let inner = ReadLocals::new(emitter, *variant);
-                let vectors = self.read_into(context, *variant, &inner, HeadCheck::Needed, &mut body);
-                let mut values = vec![call_id, ast.boolean(declared.name == RESULT_OK)];
-                values.extend(self.field_values(
-                    *variant,
-                    &self.names(&inner.leaves),
-                    &self.names(&inner.tails),
-                    &vectors,
-                ));
-                body.extend(self.deliver(event, values, CallStyle::OneLine));
-                Branch { condition: ast.eq(tag, ast.number(position as u32)), body }
-            })
-            .collect();
+        let mut branches = Vec::new();
+        for (position, (variant, declared_variant)) in
+            emitter.layout.variant_nodes(variants).iter().zip(&declared.variants).enumerate()
+        {
+            let mut body = Vec::new();
+            let inner = ReadLocals::new(emitter, *variant);
+            let vectors = self.read_into(context, *variant, &inner, HeadCheck::Needed, &mut body);
+            let mut values = vec![call_id, ast.boolean(declared_variant.name == RESULT_OK)];
+            values.extend(self.field_values(
+                *variant,
+                &self.name_exprs(&inner.leaves),
+                &self.name_exprs(&inner.tails),
+                &vectors,
+            ));
+            body.extend(self.deliver(event, values, CallStyle::OneLine));
+            branches.push(Branch { condition: ast.eq(tag, ast.number(variant_tag(false, position))), body });
+        }
         out.push(Stmt::If { branches, otherwise: None });
     }
 

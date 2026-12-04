@@ -9,18 +9,16 @@
 	OnServerEvent handlers. What the server sends to clients is dropped.
 
 	codec.sh puts a line after each copied module's pragmas that takes game, Instance and _G from
-	Current, so Enter the world and side before requiring a copy. Each side gets its own game, so
-	RunService answers for the side that loaded; ReplicatedStorage and Players are shared. Every
-	module gets an empty _G, so a library's guard against being loaded twice sees nothing.
+	Current, so a copy is required through Load, which sets the world and side. Each side gets its
+	own game, so RunService answers for the side that loaded; ReplicatedStorage and Players are
+	shared. Every module gets an empty _G, so a library's guard against being loaded twice sees
+	nothing.
 
 	Return type: the FakeGame module
 	Example usage:
 		local World = FakeGame.New()
-		FakeGame.Enter(World, "Server")
-		local Server = require(Copies.Server)
-		FakeGame.Enter(World, "Client")
-		local Client = require(Copies.Client)
-		FakeGame.Leave()
+		local Server = FakeGame.Load(World, "Server", Copies.Server)
+		local Client = FakeGame.Load(World, "Client", Copies.Client)
 		Client.Hit.Fire(Value)
 		FakeGame.Flush(World)
 		FakeGame.Receive(World)
@@ -52,7 +50,6 @@ export type World = {
 	Games: { [Side]: FakeInstance },
 	Player: FakeInstance,
 	LastFrame: Frame?,
-	FramesSent: number,
 }
 
 type FakeInstance = {
@@ -72,9 +69,11 @@ local SIGNALS_OF: { [string]: { string } } = {
 	Players = { "PlayerAdded", "PlayerRemoving" },
 }
 
-local FakeGame = {
-	Entered = nil :: { World: World, Side: Side }?,
-}
+local SIDES: { Side } = { "Client", "Server" }
+
+local Entered: { World: World, Side: Side }? = nil
+
+local FakeGame = {}
 
 local Signals = {}
 Signals.__index = Signals
@@ -124,7 +123,8 @@ local function NewInstance(World: World, ClassName: string, Side: Side?): FakeIn
 		Attributes = {},
 		Archivable = true,
 	}
-	for _, Name in SIGNALS_OF[ClassName] or {} do
+	local Signals: { string } = SIGNALS_OF[ClassName] or {}
+	for _, Name in Signals do
 		Made[Name] = NewSignal()
 	end
 	setmetatable(Made :: any, Instances)
@@ -208,7 +208,6 @@ end
 
 function Instances.FireServer(self: FakeInstance, ...: any)
 	self.World.LastFrame = { Remote = self, Arguments = table.pack(...) }
-	self.World.FramesSent += 1
 end
 
 function Instances.FireClient(_: FakeInstance, _: FakeInstance, ...: any) end
@@ -222,7 +221,6 @@ function FakeGame.New(): World
 		Games = {},
 		Player = nil :: any,
 		LastFrame = nil,
-		FramesSent = 0,
 	}
 	local Players = NewInstance(World, "Players")
 	Players.MaxPlayers = 1
@@ -236,7 +234,7 @@ function FakeGame.New(): World
 	Players.LocalPlayer = Player
 	World.Player = Player
 
-	for _, Side: Side in { "Client", "Server" } :: { Side } do
+	for _, Side in SIDES do
 		local Game = NewInstance(World, "DataModel", Side)
 		Game.RunService = NewInstance(World, "RunService", Side)
 		World.Games[Side] = Game
@@ -244,18 +242,19 @@ function FakeGame.New(): World
 	return World
 end
 
-function FakeGame.Enter(World: World, Side: Side)
-	FakeGame.Entered = { World = World, Side = Side }
+function FakeGame.Load(World: World, Side: Side, Module: ModuleScript): any
+	Entered = { World = World, Side = Side }
+	local Ok, Loaded = pcall(require, Module)
+	Entered = nil
+	if not Ok then
+		error(Loaded, 0)
+	end
+	return Loaded
 end
 
-function FakeGame.Leave()
-	FakeGame.Entered = nil
-end
-
-function FakeGame.Current(): (any, any, any)
-	local Entered = FakeGame.Entered
+function FakeGame.Current(): (FakeInstance, { new: (ClassName: string) -> FakeInstance }, { [string]: any })
 	if Entered == nil then
-		error("FakeGame: a codec copy was required outside FakeGame.Enter, so it has no world to run in", 2)
+		error("FakeGame: a codec copy was required outside FakeGame.Load, so it has no world to run in", 2)
 	end
 	local World = Entered.World
 	local InstanceLibrary = {

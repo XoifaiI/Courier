@@ -1,13 +1,13 @@
 //! The typed API games call: Fire, On, Invoke and the rest for every event and function.
 
-use super::declarations::handler_names;
+use super::declarations::{alias, handler_names};
 use super::emitter::Emitter;
 use super::luau_types::{
-    Perspective, Typed, arguments, call_type, fields_typed, handler_type, luau_type, parameters, returns,
+    Perspective, Typed, arguments, call_type, function_type, handler_type, luau_type, parameters, returns, typed_fields,
 };
 use super::message::{deliver_function, writer, writer_name};
-use super::options::{ApiFile, Mode, Storage};
-use super::pieces::Piece;
+use super::options::{ApiFile, Mode, Storage, Target};
+use super::pieces::{Piece, stream_position};
 use crate::layout::{EventLayout, Remote};
 use crate::luau::builtins::ERROR;
 use crate::luau::{
@@ -80,9 +80,7 @@ impl<'a> Method<'a> {
     fn field_type(&self) -> String {
         // A function type that returns nothing is written `-> ()`.
         let returns = self.returns.as_deref().unwrap_or("()");
-        let parameters: Vec<String> =
-            self.parameters.iter().map(|typed| format!("{}: {}", typed.name, typed.ty)).collect();
-        format!("{}: ({}) -> {returns}", self.key, parameters.join(", "))
+        format!("{}: {}", self.key, function_type(&self.parameters, returns))
     }
 }
 
@@ -191,11 +189,7 @@ impl<'a> Api<'_, '_, 'a> {
 
     /// The remote's index in a player's or the client's streams.
     fn stream_index(&self, remote: Remote) -> ExprId {
-        let index = match remote {
-            Remote::Reliable => 1,
-            Remote::Unreliable => 2,
-        };
-        self.emitter.ast.number(index)
+        self.emitter.ast.number(stream_position(remote))
     }
 
     /// The client's stream for `remote`, which the runtime makes when the module binds.
@@ -347,15 +341,13 @@ impl<'a> Api<'_, '_, 'a> {
     /// unless there are few players.
     fn fire_many(&self, event: &EventLayout, audience: Audience) -> Block<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
-        let mut body = Vec::new();
-        if emitter.layout.tails(event.node).is_empty() || emitter.schema.events[event.event].delta {
-            body.push(self.each_player(audience, self.write_to_streams(event)));
-            return body;
-        }
         let each_write = self.each_player(audience, self.write_to_streams(event));
-        body.push(when(self.is_few(audience), vec![each_write, Stmt::Return(Vec::new())]));
-        let kind = self.stream_index(self.remote(event));
-        let first = ast.index(ast.index(ast.fixed("STREAM_LIST"), ast.number(1)), kind);
+        if emitter.layout.tails(event.node).is_empty() || emitter.schema.events[event.event].is_delta() {
+            return vec![each_write];
+        }
+        let mut body = vec![when(self.is_few(audience), vec![each_write, Stmt::Return(Vec::new())])];
+        let remote_index = self.stream_index(self.remote(event));
+        let first = ast.index(ast.index(ast.fixed("STREAM_LIST"), ast.number(1)), remote_index);
         body.push(local(Name::Fixed("Scratch"), self.emitter.call(Piece::Broadcast, [first])));
         body.push(self.write_call(event, ast.fixed("Scratch"), self.names(&emitter.schema.events[event.event].fields)));
         let stream = self.player_stream(ast.fixed("Streams"), self.remote(event));
@@ -367,17 +359,17 @@ impl<'a> Api<'_, '_, 'a> {
     /// `Fire` to one player, `FireAll`, `FireExcept` and `FireList`. On a client each only
     /// raises, so its body is left empty.
     fn server_fires(&self, event: &EventLayout, typed: Vec<Typed<'a>>) -> Vec<Method<'a>> {
-        let sends = self.side == Side::Server;
+        let is_server = self.side == Side::Server;
         let with = |first: Typed<'a>| {
             let mut all = vec![first];
             all.extend(typed.iter().cloned());
             all
         };
         let many = |audience: Audience, parameters| {
-            let body = if sends { self.fire_many(event, audience) } else { Vec::new() };
+            let body = if is_server { self.fire_many(event, audience) } else { Vec::new() };
             Method::new(audience.method(), parameters, None, body).native()
         };
-        let one = if sends { self.fire_one(event) } else { Vec::new() };
+        let one = if is_server { self.fire_one(event) } else { Vec::new() };
         let label = self.event_name(event);
         [
             Method::new("Fire", with(Typed::new("Recipient", "Player")), None, one),
@@ -394,7 +386,7 @@ impl<'a> Api<'_, '_, 'a> {
     fn fires(&self, event: &EventLayout) -> Vec<Method<'a>> {
         let emitter = self.emitter;
         let declared = &emitter.schema.events[event.event];
-        let typed = fields_typed(emitter.schema, &declared.fields, Perspective::Sender);
+        let typed = typed_fields(emitter.schema, &declared.fields, Perspective::Sender);
         if declared.from == Side::Server {
             return self.server_fires(event, typed);
         }
@@ -455,7 +447,7 @@ impl<'a> Api<'_, '_, 'a> {
         let declared = &emitter.schema.events[request.event];
         let label: &str = &emitter.schema.function(function).name;
         let argument_fields = arguments(declared);
-        let typed = fields_typed(emitter.schema, argument_fields, Perspective::Sender);
+        let typed = typed_fields(emitter.schema, argument_fields, Perspective::Sender);
         let future = format!(
             "Future<{}>",
             returns(emitter.schema, &emitter.schema.function(function).results, Perspective::Receiver)
@@ -492,7 +484,7 @@ impl<'a> Api<'_, '_, 'a> {
 }
 
 /// The `Calls` type, one call per handled event, and in `init.luau` the `Call<Name>` type.
-pub fn middleware_types<'a>(emitter: &Emitter<'_, 'a>, file: ApiFile) -> Vec<Stmt<'a>> {
+pub(crate) fn middleware_types<'a>(emitter: &Emitter<'_, 'a>, file: ApiFile) -> Vec<Stmt<'a>> {
     let calls: Vec<String> =
         received(emitter).map(|event| call_type(emitter.schema, &emitter.schema.events[event.event])).collect();
     if calls.is_empty() {
@@ -514,7 +506,7 @@ pub fn middleware_types<'a>(emitter: &Emitter<'_, 'a>, file: ApiFile) -> Vec<Stm
 
 /// The events `side` handles: those the other side sends, except replies.
 fn received_on<'e, 'a>(emitter: &'e Emitter<'_, 'a>, side: Side) -> impl Iterator<Item = &'e EventLayout> {
-    received(emitter).filter(move |event| emitter.schema.events[event.event].from != side)
+    received(emitter).filter(move |event| Target::Api(side).reads(emitter.schema.events[event.event].from))
 }
 
 /// The names of the events `side` receives, which `API.AddMiddleware` adds to. The table holds
@@ -529,7 +521,7 @@ fn received_here<'a>(emitter: &Emitter<'_, 'a>, side: Side) -> ExprId {
 
 /// The runtime values `side`'s API uses, as locals, and the `EVENTS` records of the functions
 /// it answers.
-pub fn bindings<'a>(emitter: &Emitter<'_, 'a>, side: Side) -> Block<'a> {
+pub(crate) fn bindings<'a>(emitter: &Emitter<'_, 'a>, side: Side) -> Block<'a> {
     let ast = emitter.ast;
     let from_runtime =
         |name: &'static str, field: &'static str| local(Name::Fixed(name), ast.field(ast.fixed("Courier"), field));
@@ -578,13 +570,13 @@ pub fn bindings<'a>(emitter: &Emitter<'_, 'a>, side: Side) -> Block<'a> {
 }
 
 /// The `API` table: its type, and the statements that build it.
-pub struct ApiTable<'a> {
+pub(crate) struct ApiTable<'a> {
     pub alias: Stmt<'a>,
     pub statements: Block<'a>,
 }
 
 /// The `Api` type, the same on both sides, and the statements that build `side`'s `API` table.
-pub fn api<'a>(emitter: &Emitter<'_, 'a>, side: Side) -> ApiTable<'a> {
+pub(crate) fn api<'a>(emitter: &Emitter<'_, 'a>, side: Side) -> ApiTable<'a> {
     let api = Api { emitter, side };
     let mut entries = Vec::new();
     let mut types = Vec::new();
@@ -611,12 +603,12 @@ pub fn api<'a>(emitter: &Emitter<'_, 'a>, side: Side) -> ApiTable<'a> {
             ty: "(Middleware: (Call: Calls) -> ()) -> () -> ()".into(),
         });
     }
-    let alias = Stmt::TypeAlias { name: "Api".into(), generics: "", body: TypeBody::Fields(types) };
+    let api_alias = alias("Api", "", TypeBody::Fields(types));
     let mut statements = vec![typed_local(
         Name::Fixed("API"),
         "Api",
         emitter.ast.cast(emitter.ast.table(Vec::new(), TableStyle::OneLine), "any"),
     )];
     statements.extend(entries);
-    ApiTable { alias, statements }
+    ApiTable { alias: api_alias, statements }
 }

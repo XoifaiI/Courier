@@ -76,7 +76,7 @@ impl<'a> Writer<'_, '_, 'a> {
         if matches!(count, Count::Coded { .. }) {
             out.extend(self.write_coded_count(count, count_local));
         } else {
-            out.push(self.room(None));
+            out.push(self.check_cursor());
         }
         if kind == BytesKind::Ascii {
             let packed =

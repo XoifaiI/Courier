@@ -15,22 +15,22 @@ local function PackCFrame(Value: CFrame, Steps: number): (number, number, number
 		local S = math.sqrt(1 + R22 - R00 - R11) * 2
 		W, X, Y, Z = (R10 - R01) / S, (R02 + R20) / S, (R12 + R21) / S, 0.25 * S
 	end
-	local Index, A, B, C, Largest = 0, Y, Z, W, X
+	local LargestIndex, A, B, C, Largest = 0, Y, Z, W, X
 	if math.abs(Y) > math.abs(Largest) then
-		Index, A, B, C, Largest = 1, X, Z, W, Y
+		LargestIndex, A, B, C, Largest = 1, X, Z, W, Y
 	end
 	if math.abs(Z) > math.abs(Largest) then
-		Index, A, B, C, Largest = 2, X, Y, W, Z
+		LargestIndex, A, B, C, Largest = 2, X, Y, W, Z
 	end
 	if math.abs(W) > math.abs(Largest) then
-		Index, A, B, C, Largest = 3, X, Y, Z, W
+		LargestIndex, A, B, C, Largest = 3, X, Y, Z, W
 	end
 	local Scale = if Largest < 0 then -Steps / SQRT2 else Steps / SQRT2
 	local Offset = Steps * 0.5
 	return PX,
 		PY,
 		PZ,
-		Index,
+		LargestIndex,
 		math.round(math.min(math.max(0, A * Scale + Offset), Steps)),
 		math.round(math.min(math.max(0, B * Scale + Offset), Steps)),
 		math.round(math.min(math.max(0, C * Scale + Offset), Steps))

@@ -10,7 +10,7 @@
 use std::ops::Range;
 
 use super::values::{CFrameAxis, cframe_axes, is_stored_early};
-use super::write::Writer;
+use super::write::{Writer, local_number};
 use crate::layout::{Codec, Layout, LeafKind, NodeId, SEGMENT_WORDS, word_of};
 use crate::luau::limits::MAX_LOCALS;
 use crate::luau::{Block, ExprId, Name, Stmt, assign};
@@ -51,6 +51,11 @@ impl<'a> Target<'a> {
     }
 }
 
+/// Whether leaf `slot` is declared before the segments. A short slice means none is.
+fn is_predeclared(predeclared: &[bool], slot: usize) -> bool {
+    predeclared.get(slot).copied().unwrap_or(false)
+}
+
 /// The word holding the last bit of a leaf of `bits` bits at `position`.
 fn last_word(position: u32, bits: u32) -> u32 {
     word_of(position + bits.max(1) - 1)
@@ -58,7 +63,12 @@ fn last_word(position: u32, bits: u32) -> u32 {
 
 /// The segment holding the word a bit position falls in.
 fn segment_of(segments: &[Range<u32>], position: u32) -> usize {
-    segments.iter().position(|segment| segment.contains(&word_of(position))).unwrap_or(0)
+    segment_of_word(segments, word_of(position))
+}
+
+/// The segment holding `word`.
+fn segment_of_word(segments: &[Range<u32>], word: u32) -> usize {
+    segments.iter().position(|segment| segment.contains(&word)).expect("a leaf's word is in a segment")
 }
 
 /// Whether a node's head needs too many locals to be written or read in one segment: two per
@@ -68,11 +78,16 @@ pub(super) fn is_wide(layout: &Layout, node: NodeId) -> bool {
     2 * layout.node(node).words() as usize + layout.leaves(node).len() + groups > MAX_HEAD_LOCALS
 }
 
+/// The one segment of a head that is not split: all its words.
+fn one_segment(layout: &Layout, node: NodeId) -> Vec<Range<u32>> {
+    std::iter::once(0..layout.node(node).words()).collect()
+}
+
 /// The words of each segment a reader reads.
 pub(super) fn read_segments(layout: &Layout, node: NodeId) -> Vec<Range<u32>> {
     let words = layout.node(node).words();
     if !is_wide(layout, node) {
-        return std::iter::once(0..words).collect();
+        return one_segment(layout, node);
     }
     (0..words).step_by(SEGMENT_WORDS as usize).map(|start| start..(start + SEGMENT_WORDS).min(words)).collect()
 }
@@ -139,7 +154,7 @@ fn first_uses(layout: &Layout, node: NodeId, segments: &[Range<u32>]) -> Vec<usi
 }
 
 /// The segment that stores each leaf: the first segment any leaf of its atom is needed in.
-fn owners(atoms: &[usize], used: &[usize]) -> Vec<usize> {
+fn first_owner_segments(atoms: &[usize], used: &[usize]) -> Vec<usize> {
     let mut first = vec![usize::MAX; atoms.len()];
     for (slot, &atom) in atoms.iter().enumerate() {
         first[atom] = first[atom].min(used[slot]);
@@ -182,7 +197,8 @@ impl<'a> Writer<'_, '_, 'a> {
     fn predeclared(&self, node: NodeId, segments: &[Range<u32>], owners: &[usize], used: &[usize]) -> Vec<bool> {
         let layout = self.emitter.layout;
         let leaves = layout.leaves(node);
-        let last_segment = |slot: usize| segment_of(segments, leaves[slot].position() + leaves[slot].bits().max(1) - 1);
+        let last_segment =
+            |slot: usize| segment_of_word(segments, last_word(leaves[slot].position(), leaves[slot].bits()));
         let mut predeclared: Vec<bool> = (0..leaves.len())
             .map(|slot| {
                 if leaves[slot].is_placed() {
@@ -213,7 +229,7 @@ impl<'a> Writer<'_, '_, 'a> {
         let leaves = layout.leaves(node);
         if !is_wide(layout, node) {
             return Segments {
-                words: std::iter::once(0..layout.node(node).words()).collect(),
+                words: one_segment(layout, node),
                 owners: vec![0; leaves.len()],
                 predeclared: vec![false; leaves.len()],
             };
@@ -221,17 +237,17 @@ impl<'a> Writer<'_, '_, 'a> {
         let atoms = self.atoms(node);
         let words = split_words(layout, node, &atoms);
         let used = first_uses(layout, node, &words);
-        let owners = owners(&atoms, &used);
+        let owners = first_owner_segments(&atoms, &used);
         let predeclared = self.predeclared(node, &words, &owners, &used);
         Segments { words, owners, predeclared }
     }
 
     /// Stores `value` in leaf `slot`'s local: declares it, or assigns it if it was predeclared.
     pub(super) fn bind(&self, slot: usize, locals: &[Name<'a>], value: ExprId, predeclared: &[bool]) -> Stmt<'a> {
-        if predeclared.get(slot).copied().unwrap_or(false) {
+        if is_predeclared(predeclared, slot) {
             return assign(self.emitter.ast.name(locals[slot]), value);
         }
-        super::write::number(locals[slot], value)
+        local_number(locals[slot], value)
     }
 
     /// Stores the results of one call in several locals. A target with a slot is that leaf's
@@ -248,7 +264,7 @@ impl<'a> Writer<'_, '_, 'a> {
         let mut stores = Vec::new();
         for &Target { name, slot } in targets {
             match slot {
-                Some(slot) if predeclared.get(slot).copied().unwrap_or(false) => {
+                Some(slot) if is_predeclared(predeclared, slot) => {
                     let temporary = self.emitter.temp('T');
                     names.push(temporary);
                     stores.push(self.bind(slot, locals, ast.name(temporary), predeclared));

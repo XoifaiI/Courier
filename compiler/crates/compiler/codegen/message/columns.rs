@@ -21,7 +21,7 @@ pub(super) struct Columns<'a> {
 #[derive(Clone, Copy)]
 struct Column<'a> {
     field: &'a str,
-    local: Name<'a>,
+    name: Name<'a>,
 }
 
 /// The fields of a list's struct element, in order.
@@ -38,7 +38,7 @@ impl<'a> Columns<'a> {
     pub(super) fn new(emitter: &Emitter<'_, 'a>, element: NodeId) -> Columns<'a> {
         let columns = element_fields(emitter, element)
             .iter()
-            .map(|field| Column { field: field.name, local: emitter.temp('C') })
+            .map(|field| Column { field: field.name, name: emitter.temp('C') })
             .collect();
         Columns { columns }
     }
@@ -66,7 +66,7 @@ impl<'a> Writer<'_, '_, 'a> {
         let columns = Columns::new(emitter, element);
         let mut out = vec![local(list, emitter.read(path))];
         let base = layout.node(element).base;
-        for &Column { field, local: column } in &columns.columns {
+        for &Column { field, name: column } in &columns.columns {
             out.push(local(column, ast.field(ast.name(list), field)));
             emitter.bind(layout.child(base, field), Binding::Column { column, position });
         }
@@ -75,7 +75,7 @@ impl<'a> Writer<'_, '_, 'a> {
         let length = |column: Name<'a>| ast.length(ast.name(column));
         let ragged = rest
             .iter()
-            .map(|column| ast.ne(length(column.local), length(first.local)))
+            .map(|column| ast.ne(length(column.name), length(first.name)))
             .reduce(|a, b| ast.binary(BinOp::Or, a, b));
         if let Some(ragged) = ragged {
             let names: Vec<&str> = columns.columns.iter().map(|column| column.field).collect();
@@ -103,7 +103,7 @@ impl<'a> Reader<'_, '_, 'a> {
     pub(super) fn create_columns(&self, columns: &Columns<'a>, total: ExprId) -> Block<'a> {
         let ast = self.emitter.ast;
         let create = || ast.cast(ast.invoke(TABLE_CREATE, [total]), "any");
-        columns.columns.iter().map(|column| local(column.local, create())).collect()
+        columns.columns.iter().map(|column| local(column.name, create())).collect()
     }
 
     /// Reads one item and stores each of its fields at `position` in its column.
@@ -119,20 +119,18 @@ impl<'a> Reader<'_, '_, 'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let locals = ReadLocals::new(emitter, element);
         let vectors = self.read_into(context, element, &locals, check, out);
-        let (leaves, tails) = (self.names(&locals.leaves), self.names(&locals.tails));
+        let (leaves, tails) = (self.name_exprs(&locals.leaves), self.name_exprs(&locals.tails));
         for (field, column) in element_fields(emitter, element).iter().zip(&columns.columns) {
             let value = self.shape_value(field.shape, &leaves, &tails, &vectors, None);
-            out.push(assign(ast.index(ast.name(column.local), ast.name(position)), value));
+            out.push(assign(ast.index(ast.name(column.name), ast.name(position)), value));
         }
     }
 
     /// `local list = { Field = Column, ... }`.
     pub(super) fn columns_table(&self, columns: &Columns<'a>, list: Name<'a>) -> Stmt<'a> {
         let ast = self.emitter.ast;
-        let entries = columns
-            .columns
-            .iter()
-            .map(|column| Entry { key: Some(column.field.into()), value: ast.name(column.local) });
+        let entries =
+            columns.columns.iter().map(|column| Entry { key: Some(column.field.into()), value: ast.name(column.name) });
         local(list, ast.cast(ast.table(entries, TableStyle::OneLine), "any"))
     }
 }

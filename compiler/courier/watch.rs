@@ -16,20 +16,28 @@ const RESCAN_INTERVAL: Duration = Duration::from_secs(2);
 /// How often `courier watch` checks the schemas of the folders it knows.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Each schema's path, and when it was last changed if that can be read.
-type Snapshot = Vec<(PathBuf, Option<SystemTime>)>;
+/// A schema's path, and when it was last changed if that can be read.
+#[derive(PartialEq)]
+struct SchemaState {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+}
 
-/// A folder `courier watch` compiles, and its schemas as they were when it last did.
+/// A folder `courier watch` compiles, and its schemas as they were when it last did; `None` until
+/// it has.
 struct WatchedFolder {
     output: PathBuf,
-    snapshot: Snapshot,
+    snapshot: Option<Vec<SchemaState>>,
 }
 
 /// The schemas as they are now.
-fn snapshot(schemas: &[PathBuf]) -> Snapshot {
+fn snapshot(schemas: &[PathBuf]) -> Vec<SchemaState> {
     schemas
         .iter()
-        .map(|path| (path.clone(), std::fs::metadata(path).and_then(|metadata| metadata.modified()).ok()))
+        .map(|path| SchemaState {
+            path: path.clone(),
+            modified: std::fs::metadata(path).and_then(|metadata| metadata.modified()).ok(),
+        })
         .collect()
 }
 
@@ -44,16 +52,16 @@ pub(crate) fn watch(options: &Options) -> ! {
             last_scan = Some(Instant::now());
             for folder in schema_folders() {
                 let output = tidy_path(&folder);
-                watched.entry(folder).or_insert(WatchedFolder { output, snapshot: Vec::new() });
+                watched.entry(folder).or_insert(WatchedFolder { output, snapshot: None });
             }
         }
         for (folder, watched_folder) in &mut watched {
             let schemas = schemas_in(folder);
             let current = snapshot(&schemas);
-            if current == watched_folder.snapshot {
+            if watched_folder.snapshot.as_ref() == Some(&current) {
                 continue;
             }
-            watched_folder.snapshot = current;
+            watched_folder.snapshot = Some(current);
             if schemas.is_empty() {
                 println!("{} holds no schema now; what it compiled to is left as it is", folder.display());
             } else {

@@ -1,7 +1,7 @@
 local function Finish(Stream: Stream): (buffer, { any }?)
-	local Bits = buffer.readu32(Stream, 0) - HEADER_BITS
-	local Top = buffer.readu32(Stream, 8)
-	local End = buffer.readu32(Stream, 20)
+	local Bits = buffer.readu32(Stream, HEADER_CURSOR) - HEADER_BITS
+	local Top = buffer.readu32(Stream, HEADER_TOP)
+	local End = buffer.readu32(Stream, HEADER_END)
 	local Tail = End - Top
 	local BitBytes = bit32.rshift(Bits + 7, 3)
 	local Frame = buffer.create(BitBytes + Tail)
@@ -13,15 +13,15 @@ local function Finish(Stream: Stream): (buffer, { any }?)
 	if Tail > 0 then
 		buffer.copy(Frame, BitBytes, Stream, Top, Tail)
 	end
-	buffer.writeu32(Stream, 0, HEADER_BITS)
-	buffer.writeu32(Stream, 4, (End - 4) * 8)
-	buffer.writeu32(Stream, 8, End)
-	buffer.writeu32(Stream, 16, 0)
-	local Count = buffer.readu32(Stream, 12)
+	buffer.writeu32(Stream, HEADER_CURSOR, HEADER_BITS)
+	buffer.writeu32(Stream, HEADER_LIMIT, (End - END_SLACK) * 8)
+	buffer.writeu32(Stream, HEADER_TOP, End)
+	buffer.writeu32(Stream, HEADER_MARK, 0)
+	local Count = buffer.readu32(Stream, HEADER_INSTANCES)
 	if Count == 0 then
 		return Frame, nil
 	end
-	buffer.writeu32(Stream, 12, 0)
+	buffer.writeu32(Stream, HEADER_INSTANCES, 0)
 	local Instances = STREAM_INSTANCES[Stream]
 	STREAM_INSTANCES[Stream] = nil
 	for Index = #Instances, Count + 1, -1 do

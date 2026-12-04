@@ -5,9 +5,15 @@ use super::options::Mode;
 use crate::luau::{Name, TypedName};
 use crate::schema::{Event, Field, Role, Schema, Side, Type, TypeId};
 
+/// The fields of a view (`@view`) that its receiver gets, and the name of `Read`'s parameter. A
+/// view's type is built here (`luau_type`) and its value in `message/view.rs`.
+pub(crate) const VIEW_COUNT: &str = "Count";
+pub(crate) const VIEW_READ: &str = "Read";
+pub(crate) const VIEW_INDEX: &str = "Index";
+
 /// Whose view of a value a Luau type describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Perspective {
+pub(crate) enum Perspective {
     /// What a sender passes.
     Sender,
     /// What a receiver gets: nil for an instance that did not arrive.
@@ -15,15 +21,23 @@ pub enum Perspective {
 }
 
 /// The Luau class of an instance: its schema's class, or any instance.
-pub fn instance_class(class: Option<&str>) -> &str {
+pub(crate) fn instance_class(class: Option<&str>) -> &str {
     class.unwrap_or("Instance")
 }
 
+/// The type of an item of a list or a value of a map. A list or map skips instances that did
+/// not arrive, so its instances are never nil.
+fn non_nil_type(schema: &Schema, ty: TypeId, perspective: Perspective) -> String {
+    match schema.ty(ty) {
+        Type::Instance { class } => instance_class(class.as_deref()).to_string(),
+        _ => luau_type(schema, ty, perspective),
+    }
+}
+
 /// The Luau type of a schema type, as `perspective` sees it.
-pub fn luau_type(schema: &Schema, ty: TypeId, perspective: Perspective) -> String {
+pub(crate) fn luau_type(schema: &Schema, ty: TypeId, perspective: Perspective) -> String {
     match schema.ty(ty) {
         Type::Bool => "boolean".to_string(),
-        Type::Ascii(_) => "string".to_string(),
         Type::Int { .. } | Type::Float { .. } | Type::Real { .. } => "number".to_string(),
         Type::Vector { .. } | Type::RealVector | Type::Unit { .. } => "Vector3".to_string(),
         Type::Rotation { .. } | Type::CFrame { .. } => "CFrame".to_string(),
@@ -49,7 +63,7 @@ pub fn luau_type(schema: &Schema, ty: TypeId, perspective: Perspective) -> Strin
                 }
                 _ => luau_type(schema, *element, perspective),
             };
-            format!("{{ Count: number, Read: (Index: number) -> {item} }}")
+            format!("{{ {VIEW_COUNT}: number, {VIEW_READ}: ({VIEW_INDEX}: number) -> {item} }}")
         }
         // A struct of lists, each of a field's values. Its fields hold no nil.
         Type::Array { element, form, .. } if form.columns => {
@@ -62,23 +76,11 @@ pub fn luau_type(schema: &Schema, ty: TypeId, perspective: Perspective) -> Strin
                 .collect();
             format!("{{ {} }}", columns.join(", "))
         }
-        // A list or map skips instances that did not arrive, so its instances are never nil.
-        Type::Array { element, .. } => {
-            if let Type::Instance { class } = schema.ty(*element) {
-                format!("{{ {} }}", instance_class(class.as_deref()))
-            } else {
-                format!("{{ {} }}", luau_type(schema, *element, perspective))
-            }
-        }
+        Type::Array { element, .. } => format!("{{ {} }}", non_nil_type(schema, *element, perspective)),
         Type::Map { key, value, .. } => {
-            let value = if let Type::Instance { class } = schema.ty(*value) {
-                instance_class(class.as_deref()).to_string()
-            } else {
-                luau_type(schema, *value, perspective)
-            };
-            format!("{{ [{}]: {value} }}", luau_type(schema, *key, perspective))
+            format!("{{ [{}]: {} }}", luau_type(schema, *key, perspective), non_nil_type(schema, *value, perspective))
         }
-        Type::String(_) => "string".to_string(),
+        Type::Ascii(_) | Type::String(_) => "string".to_string(),
         Type::Buffer(_) => "buffer".to_string(),
         Type::Instance { class } => {
             let class = instance_class(class.as_deref());
@@ -94,7 +96,7 @@ pub fn luau_type(schema: &Schema, ty: TypeId, perspective: Perspective) -> Strin
 /// A name with its Luau type: a parameter or a field. `name` labels it in a function type;
 /// `local` holds it in the function, and differs for a field whose name is taken.
 #[derive(Debug, Clone)]
-pub struct Typed<'a> {
+pub(crate) struct Typed<'a> {
     pub name: &'a str,
     pub local: Name<'a>,
     pub ty: String,
@@ -102,73 +104,68 @@ pub struct Typed<'a> {
 
 impl<'a> Typed<'a> {
     /// A parameter held in a local of its own name.
-    pub fn new(name: &'a str, ty: impl Into<String>) -> Typed<'a> {
+    pub(crate) fn new(name: &'a str, ty: impl Into<String>) -> Typed<'a> {
         Typed { name, local: Name::Fixed(name), ty: ty.into() }
     }
 
     /// A message's field, held in its field local.
-    pub fn field(name: &'a str, ty: impl Into<String>) -> Typed<'a> {
+    pub(crate) fn field(name: &'a str, ty: impl Into<String>) -> Typed<'a> {
         Typed { name, local: Name::Field(name), ty: ty.into() }
     }
 
     /// The function parameter that holds it.
-    pub fn parameter(&self) -> TypedName<'a> {
+    pub(crate) fn parameter(&self) -> TypedName<'a> {
         TypedName::new(self.local, self.ty.clone())
     }
 }
 
 /// Each field with its Luau type, as `perspective` sees it.
-pub fn fields_typed<'a>(schema: &Schema, fields: &'a [Field], perspective: Perspective) -> Vec<Typed<'a>> {
+pub(crate) fn typed_fields<'a>(schema: &Schema, fields: &'a [Field], perspective: Perspective) -> Vec<Typed<'a>> {
     fields.iter().map(|field| Typed::field(&field.name, luau_type(schema, field.ty, perspective))).collect()
 }
 
 /// The function parameters that hold `typed`.
-pub fn parameters<'a>(typed: &[Typed<'a>]) -> Vec<TypedName<'a>> {
+pub(crate) fn parameters<'a>(typed: &[Typed<'a>]) -> Vec<TypedName<'a>> {
     typed.iter().map(Typed::parameter).collect()
 }
 
 /// `(Name: Type, ...) -> results`.
-pub fn function_type(typed: &[Typed], results: &str) -> String {
+pub(crate) fn function_type(typed: &[Typed], results: &str) -> String {
     let labelled: Vec<String> = typed.iter().map(|each| format!("{}: {}", each.name, each.ty)).collect();
     format!("({}) -> {results}", labelled.join(", "))
 }
 
 /// The types of `fields` as a function returns them: `(Type, ...)`.
-pub fn returns(schema: &Schema, fields: &[Field], perspective: Perspective) -> String {
+pub(crate) fn returns(schema: &Schema, fields: &[Field], perspective: Perspective) -> String {
     let types: Vec<String> = fields.iter().map(|field| luau_type(schema, field.ty, perspective)).collect();
     format!("({})", types.join(", "))
 }
 
 /// The Luau type of the player who sent a message.
-pub fn sender_type(mode: Mode) -> &'static str {
-    match mode {
-        Mode::Codec => "any",
-        Mode::Api => "Player",
-    }
-}
+pub(crate) const SENDER_TYPE: &str = "Player";
 
 /// The fields a caller passes: a request's first field is its call id.
-pub fn arguments<'e, 's>(event: &'e Event<'s>) -> &'e [Field<'s>] {
+pub(crate) fn arguments<'e, 's>(event: &'e Event<'s>) -> &'e [Field<'s>] {
     match event.role {
         Role::Request(_) => &event.fields[1..],
-        Role::Message | Role::Reply(_) => &event.fields[..],
+        Role::Message | Role::Reply(_) => &event.fields,
     }
 }
 
 /// The type of an event's handler. `None` only for a reply in an API module: a codec has a
 /// handler for every event, replies included.
-pub fn handler_type(schema: &Schema, event: &Event, mode: Mode) -> Option<String> {
+pub(crate) fn handler_type(schema: &Schema, event: &Event, mode: Mode) -> Option<String> {
     let mut handler_parameters = Vec::new();
     if event.from == Side::Client {
-        handler_parameters.push(Typed::new("Sender", sender_type(mode)));
+        handler_parameters.push(Typed::new("Sender", SENDER_TYPE));
     }
     match (mode, event.role) {
         (Mode::Codec, _) | (Mode::Api, Role::Message) => {
-            handler_parameters.extend(fields_typed(schema, &event.fields, Perspective::Receiver));
+            handler_parameters.extend(typed_fields(schema, &event.fields, Perspective::Receiver));
             Some(function_type(&handler_parameters, "()"))
         }
         (Mode::Api, Role::Request(function)) => {
-            handler_parameters.extend(fields_typed(schema, arguments(event), Perspective::Receiver));
+            handler_parameters.extend(typed_fields(schema, arguments(event), Perspective::Receiver));
             let results = returns(schema, &schema.function(function).results, Perspective::Sender);
             Some(function_type(&handler_parameters, &results))
         }
@@ -177,7 +174,7 @@ pub fn handler_type(schema: &Schema, event: &Event, mode: Mode) -> Option<String
 }
 
 /// The type of a middleware's view of one call of an event.
-pub fn call_type(schema: &Schema, event: &Event) -> String {
+pub(crate) fn call_type(schema: &Schema, event: &Event) -> String {
     let fields: Vec<String> = arguments(event)
         .iter()
         .map(|field| format!("{}: {}", field.name, luau_type(schema, field.ty, Perspective::Receiver)))

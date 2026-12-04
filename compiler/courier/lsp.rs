@@ -12,8 +12,13 @@ use courier_editor::{
     references_unit, rename_unit, symbols,
 };
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, Response};
+use lsp_types::notification::{
+    DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument, LogMessage,
+    Notification as LspNotification, PublishDiagnostics, ShowMessage,
+};
 use lsp_types::request::{
-    Completion, DocumentSymbolRequest, GotoDefinition, HoverRequest, InlayHintRequest, References,
+    Completion, DocumentSymbolRequest, GotoDefinition, HoverRequest, InlayHintRequest, References, Rename,
+    Request as LspRequest,
 };
 use lsp_types::{
     CompletionOptions, CompletionResponse, DocumentSymbolResponse, HoverProviderCapability, LogMessageParams,
@@ -33,13 +38,13 @@ type Documents = HashMap<String, String>;
 
 /// A file with the other schemas of its folder, in file name order, as the editor functions take
 /// them. `uris` holds each file's URI, and `current` is the index of the file asked about.
-struct Unit {
+struct OpenUnit {
     files: Vec<Source>,
     uris: Vec<Uri>,
     current: usize,
 }
 
-impl Unit {
+impl OpenUnit {
     fn files(&self) -> Vec<SourceFile<'_>> {
         self.files.iter().map(Source::file).collect()
     }
@@ -125,8 +130,8 @@ fn uri_from_path(path: &Path) -> Option<Uri> {
 }
 
 /// The document at `uri` with nothing beside it.
-fn lone_unit(documents: &Documents, uri: &Uri) -> Unit {
-    Unit {
+fn lone_unit(documents: &Documents, uri: &Uri) -> OpenUnit {
+    OpenUnit {
         files: vec![Source { name: String::new(), text: documents.get(uri.as_str()).cloned().unwrap_or_default() }],
         uris: vec![uri.clone()],
         current: 0,
@@ -150,7 +155,7 @@ fn folder_schema_paths(path: &Path, folder: &Path, open_paths: impl Iterator<Ite
 /// The document at `uri` with the other schemas of its folder. An open schema is read as the
 /// editor holds it and the rest from disk; a file that cannot be read is empty. When the folder
 /// cannot be found, or a file in it has no URI, the document is read alone.
-fn unit_of(documents: &Documents, uri: &Uri) -> Unit {
+fn unit_of(documents: &Documents, uri: &Uri) -> OpenUnit {
     let Some(path) = path_from_uri(uri.as_str()) else { return lone_unit(documents, uri) };
     let Some(folder) = path.parent() else { return lone_unit(documents, uri) };
     // Each open document's path, to its URI as the editor sent it and its text.
@@ -173,7 +178,7 @@ fn unit_of(documents: &Documents, uri: &Uri) -> Unit {
         uris.push(candidate_uri);
     }
     match paths.iter().position(|candidate| *candidate == path) {
-        Some(current) if files.len() == paths.len() => Unit { files, uris, current },
+        Some(current) if files.len() == paths.len() => OpenUnit { files, uris, current },
         _ => lone_unit(documents, uri),
     }
 }
@@ -183,19 +188,19 @@ fn unit_of(documents: &Documents, uri: &Uri) -> Unit {
 fn update_documents(documents: &mut Documents, notification: Notification) -> Option<Uri> {
     let params = notification.params;
     match notification.method.as_str() {
-        "textDocument/didOpen" => {
+        DidOpenTextDocument::METHOD => {
             let opened: lsp_types::DidOpenTextDocumentParams = serde_json::from_value(params).ok()?;
             documents.insert(opened.text_document.uri.as_str().to_string(), opened.text_document.text);
             Some(opened.text_document.uri)
         }
-        "textDocument/didChange" => {
+        DidChangeTextDocument::METHOD => {
             // The server asks for full syncs, so the last change holds the whole text.
             let changed: lsp_types::DidChangeTextDocumentParams = serde_json::from_value(params).ok()?;
             let text = changed.content_changes.into_iter().next_back()?.text;
             documents.insert(changed.text_document.uri.as_str().to_string(), text);
             Some(changed.text_document.uri)
         }
-        "textDocument/didClose" => {
+        DidCloseTextDocument::METHOD => {
             let closed: lsp_types::DidCloseTextDocumentParams = serde_json::from_value(params).ok()?;
             documents.remove(closed.text_document.uri.as_str());
             Some(closed.text_document.uri)
@@ -216,10 +221,10 @@ fn compile_report(uri: &str) -> Option<Notification> {
     let (method, params) = match compile(&default_options(), &schemas, &folder) {
         Ok(()) => {
             let message = format!("compiled {} into {}", file_names(&schemas), folder.display());
-            ("window/logMessage", serde_json::to_value(LogMessageParams { typ: MessageType::INFO, message }).ok()?)
+            (LogMessage::METHOD, serde_json::to_value(LogMessageParams { typ: MessageType::INFO, message }).ok()?)
         }
         // `diagnose_unit` reports these as diagnostics.
-        Err(Error::Schema { .. } | Error::Compile { problem: courier_compiler::Error::Layout { .. }, .. }) => {
+        Err(Error::Schema { .. } | Error::Compile { problem: courier_compiler::Error::Layout(_), .. }) => {
             return None;
         }
         Err(
@@ -235,7 +240,7 @@ fn compile_report(uri: &str) -> Option<Notification> {
             | Error::Lsp(_)),
         ) => {
             let message = format!("Courier: {problem}");
-            ("window/showMessage", serde_json::to_value(ShowMessageParams { typ: MessageType::WARNING, message }).ok()?)
+            (ShowMessage::METHOD, serde_json::to_value(ShowMessageParams { typ: MessageType::WARNING, message }).ok()?)
         }
     };
     Some(Notification::new(method.into(), params))
@@ -262,7 +267,7 @@ fn sync_documents(
     let unit = unit_of(documents, &uri);
     for (diagnostics, uri) in diagnose_unit(&unit.files()).into_iter().zip(unit.uris) {
         let params = PublishDiagnosticsParams { uri, diagnostics, version: None };
-        let published = Notification::new("textDocument/publishDiagnostics".into(), params);
+        let published = Notification::new(PublishDiagnostics::METHOD.into(), params);
         connection.sender.send(Message::Notification(published))?;
     }
     Ok(())
@@ -280,34 +285,33 @@ fn reply<R: lsp_types::request::Request>(
 /// The response to `request`. A request whose parameters do not parse gets a null result, except
 /// rename, which says why it failed.
 fn answer(documents: &Documents, request: Request) -> Response {
-    let id = request.id.clone();
-    let params = request.params;
-    let result = match request.method.as_str() {
-        "textDocument/hover" => reply::<HoverRequest>(params, |params| {
+    let Request { id, method, params } = request;
+    let result = match method.as_str() {
+        HoverRequest::METHOD => reply::<HoverRequest>(params, |params| {
             let place = params.text_document_position_params;
             let unit = unit_of(documents, &place.text_document.uri);
             hover_unit(&unit.files(), unit.current, place.position)
         }),
-        "textDocument/definition" => reply::<GotoDefinition>(params, |params| {
+        GotoDefinition::METHOD => reply::<GotoDefinition>(params, |params| {
             let place = params.text_document_position_params;
             let unit = unit_of(documents, &place.text_document.uri);
             definition_unit(&unit.files(), &unit.uris, unit.current, place.position)
         }),
-        "textDocument/completion" => reply::<Completion>(params, |params| {
+        Completion::METHOD => reply::<Completion>(params, |params| {
             let place = params.text_document_position;
             let unit = unit_of(documents, &place.text_document.uri);
             Some(CompletionResponse::Array(completions_unit(&unit.files(), unit.current, place.position)))
         }),
-        "textDocument/inlayHint" => reply::<InlayHintRequest>(params, |params| {
+        InlayHintRequest::METHOD => reply::<InlayHintRequest>(params, |params| {
             let unit = unit_of(documents, &params.text_document.uri);
             Some(inlay_hints_unit(&unit.files(), unit.current))
         }),
-        "textDocument/references" => reply::<References>(params, |params| {
+        References::METHOD => reply::<References>(params, |params| {
             let place = params.text_document_position;
             let unit = unit_of(documents, &place.text_document.uri);
             Some(references_unit(&unit.files(), &unit.uris, unit.current, place.position))
         }),
-        "textDocument/rename" => {
+        Rename::METHOD => {
             let Ok(params) = serde_json::from_value::<lsp_types::RenameParams>(params) else {
                 return Response::new_err(id, ErrorCode::InvalidParams as i32, "bad rename request".into());
             };
@@ -315,15 +319,15 @@ fn answer(documents: &Documents, request: Request) -> Response {
             let unit = unit_of(documents, &place.text_document.uri);
             match rename_unit(&unit.files(), &unit.uris, unit.current, place.position, &params.new_name) {
                 Ok(edit) => serde_json::to_value(edit).ok(),
-                Err(problem) => return Response::new_err(id, ErrorCode::InvalidRequest as i32, problem),
+                Err(problem) => return Response::new_err(id, ErrorCode::RequestFailed as i32, problem),
             }
         }
-        "textDocument/documentSymbol" => reply::<DocumentSymbolRequest>(params, |params| {
+        DocumentSymbolRequest::METHOD => reply::<DocumentSymbolRequest>(params, |params| {
             let text = documents.get(params.text_document.uri.as_str())?;
             Some(DocumentSymbolResponse::Nested(symbols(text)))
         }),
         _ => {
-            let message = format!("{} is not supported", request.method);
+            let message = format!("{method} is not supported");
             return Response::new_err(id, ErrorCode::MethodNotFound as i32, message);
         }
     };
@@ -348,7 +352,7 @@ pub(crate) fn serve() -> Result<(), ServerError> {
                 connection.sender.send(Message::Response(answer(&documents, request)))?;
             }
             Message::Notification(notification) => {
-                if compile_on_save && notification.method == "textDocument/didSave" {
+                if compile_on_save && notification.method == DidSaveTextDocument::METHOD {
                     compile_saved(&connection, &notification)?;
                 }
                 sync_documents(&connection, &mut documents, notification)?;

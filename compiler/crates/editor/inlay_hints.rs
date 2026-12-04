@@ -8,7 +8,7 @@ use courier_compiler::schema::{
 use lsp_types::{InlayHint, InlayHintLabel};
 
 use crate::declarations::{FieldOwner, NameUse, field_type, name_use};
-use crate::sizes::{DOES_NOT_LAY_OUT, Size, bits_text, field_changed_flag_bits, message_layouts, message_min_bits};
+use crate::sizes::{DOES_NOT_LAY_OUT, Size, field_changed_flag_bits, message_layouts, message_min_bits};
 use crate::source::{lsp_position, token_width};
 
 /// The index of the last token of the field type that starts at `start`. The type ends before the
@@ -31,14 +31,6 @@ fn type_end(tokens: &[SpannedToken], start: usize) -> usize {
     last
 }
 
-/// `N bits`, or `N+ bits` when the size varies: the short form inlay hints use.
-fn short_size_text(size: Size) -> String {
-    match size {
-        Size::Exactly(bits) => bits_text(bits),
-        Size::AtLeast(bits) => format!("{bits}+ bits"),
-    }
-}
-
 /// The inlay hint after the type of the field `field` of `owner`: its bits in its message.
 fn field_hint(schema: &Schema, layout: &Layout, owner: FieldOwner, field: &str, ty: TypeId) -> String {
     if matches!(schema.ty(ty), Type::Instance { .. } | Type::Handle) {
@@ -46,17 +38,17 @@ fn field_hint(schema: &Schema, layout: &Layout, owner: FieldOwner, field: &str, 
     }
     if let Some(flag_bits) = field_changed_flag_bits(schema, layout, owner, field) {
         // Unchanged, the field is its flag alone.
-        return short_size_text(Size::AtLeast(flag_bits));
+        return Size::AtLeast(flag_bits).short_text();
     }
     match layout::measure(schema, ty) {
-        Ok(measured) => short_size_text(Size::new(measured.min_bits, measured.variable)),
+        Ok(measured) => Size::new(measured.min_bits, measured.variable).short_text(),
         Err(_) => DOES_NOT_LAY_OUT.to_string(),
     }
 }
 
 /// The inlay hint after an event or function name: each message's bits.
 fn message_hint(layout: &Layout, message: &EventLayout) -> String {
-    short_size_text(Size::new(message_min_bits(layout, message), layout::varies(layout, message.node)))
+    Size::new(message_min_bits(layout, message), layout::varies(layout, message.node)).short_text()
 }
 
 /// A hint placed just after `after`.
@@ -119,7 +111,7 @@ mod tests {
 
     /// The hints of a schema of one file, as their positions and labels.
     fn hints(source: &str) -> Vec<(Position, String)> {
-        let files = [SourceFile::new("A.courier", source)];
+        let files = [SourceFile { name: "A.courier", text: source }];
         let hints = inlay_hints_unit(&files, 0).into_iter();
         hints
             .map(|hint| match hint.label {
@@ -139,7 +131,7 @@ mod tests {
 
     #[test]
     fn a_fields_hint_sits_after_its_type_not_its_attributes() {
-        let files = [SourceFile::new("A.courier", "event Hit from Server { Tags: u8[..4] @sorted }")];
+        let files = [SourceFile { name: "A.courier", text: "event Hit from Server { Tags: u8[..4] @sorted }" }];
         let positions: Vec<Position> = inlay_hints_unit(&files, 0).into_iter().map(|hint| hint.position).collect();
         assert_eq!(positions[1], Position::new(0, 37), "just after the `]`");
     }
@@ -147,7 +139,7 @@ mod tests {
     #[test]
     fn a_fields_hint_sits_after_a_type_with_commas_in_its_brackets() {
         let source = "event Hit from Server { Ratio: float(0..1, 0.5), Names: map(string(..20), u8, ..4), Flag: bool }";
-        let files = [SourceFile::new("A.courier", source)];
+        let files = [SourceFile { name: "A.courier", text: source }];
         let positions: Vec<Position> = inlay_hints_unit(&files, 0).into_iter().map(|hint| hint.position).collect();
         let after =
             |text: &str| Position::new(0, (source.find(text).expect("the text is in the schema") + text.len()) as u32);
@@ -172,8 +164,8 @@ mod tests {
             let layout = layout::layout(&schema).expect("the schema lays out");
             let (_, message) = layout.events().next().expect("the schema declares one event");
             // The event holds its id and the one field: what it takes past its id is the field's.
-            let field_bits = layout.node(message.node).min_bits - message.code_bits;
-            let laid_out = short_size_text(Size::new(field_bits, layout::varies(&layout, message.node)));
+            let field_bits = layout.node(message.node).min_bits - layout.event_code(message).width;
+            let laid_out = Size::new(field_bits, layout::varies(&layout, message.node)).short_text();
             let [_, (_, field_hint)] = &hints(source)[..] else { panic!("a hint for the event and its field") };
             assert_eq!(*field_hint, laid_out, "{source}");
         }

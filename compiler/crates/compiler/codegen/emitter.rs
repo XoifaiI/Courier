@@ -13,13 +13,43 @@ use crate::layout::{Layout, PathId};
 use crate::luau::{Ast, Block, Branch, Expr, ExprId, Name, Stmt, local};
 use crate::schema::Schema;
 
-/// The letters of the head's word locals (`A0`, `W3`, `M1`, `O8`), which are named by the word
-/// they hold rather than numbered, so `Emitter::temp` never hands them out.
-const WORD_LETTERS: [char; 4] = ['A', 'M', 'O', 'W'];
+/// The kinds of local a head keeps its words in. They are named by the word or offset they
+/// hold (`A0`, `W3`, `M1`, `O8`) rather than numbered, so `Emitter::temp` never hands out their
+/// letters.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum WordLocal {
+    /// A word as read from the stream: `A<word>`.
+    Raw,
+    /// A word of the head moved down to the cursor's bit: `W<word>`.
+    Shifted,
+    /// A word being written, scaled to its place: `M<word, in turn>`.
+    Scaled,
+    /// The shift for the leaves at an offset in a word: `O<offset>`.
+    OffsetShift,
+}
+
+const WORD_LETTERS: [char; 4] =
+    [WordLocal::Raw.letter(), WordLocal::Scaled.letter(), WordLocal::OffsetShift.letter(), WordLocal::Shifted.letter()];
+
+impl WordLocal {
+    const fn letter(self) -> char {
+        match self {
+            WordLocal::Raw => 'A',
+            WordLocal::Shifted => 'W',
+            WordLocal::Scaled => 'M',
+            WordLocal::OffsetShift => 'O',
+        }
+    }
+
+    /// The local of this kind for `index`: a word number, or an offset for `OffsetShift`.
+    pub(crate) fn name<'a>(self, index: u32) -> Name<'a> {
+        Name::Temp(self.letter(), index)
+    }
+}
 
 /// Where a node's value comes from in the function being generated.
 #[derive(Debug, Clone, Copy)]
-pub enum Binding<'a> {
+pub(crate) enum Binding<'a> {
     /// The node is the function's parameters: each field is a parameter of its own name.
     Parameters,
     /// The node is the value of this local.
@@ -52,7 +82,7 @@ struct Scope {
 ///
 /// The state is in cells because generation builds nested expressions through shared
 /// references (`ast.add(ast.number(1), emitter.read(path))`), as the syntax tree does.
-pub struct Emitter<'e, 'a> {
+pub(crate) struct Emitter<'e, 'a> {
     pub schema: &'a Schema<'a>,
     pub layout: &'e Layout<'a>,
     pub ast: &'e Ast<'a>,
@@ -113,7 +143,7 @@ fn fill_slots<'a>(block: &mut Block<'a>, hoisted_locals: &mut [Block<'a>]) {
 }
 
 impl<'e, 'a> Emitter<'e, 'a> {
-    pub fn new(schema: &'a Schema<'a>, layout: &'e Layout<'a>, ast: &'e Ast<'a>) -> Emitter<'e, 'a> {
+    pub(crate) fn new(schema: &'a Schema<'a>, layout: &'e Layout<'a>, ast: &'e Ast<'a>) -> Emitter<'e, 'a> {
         Emitter {
             schema,
             layout,
@@ -129,7 +159,7 @@ impl<'e, 'a> Emitter<'e, 'a> {
 
     /// A new temporary name, numbered within the function. Temporaries never meet each other,
     /// whatever their letters, and never meet the head's word locals (`WORD_LETTERS`).
-    pub fn temp(&self, letter: char) -> Name<'a> {
+    pub(crate) fn temp(&self, letter: char) -> Name<'a> {
         assert!(!WORD_LETTERS.contains(&letter), "`{letter}` names the head's word locals, not a temporary");
         let next = self.temporaries.get() + 1;
         self.temporaries.set(next);
@@ -137,23 +167,23 @@ impl<'e, 'a> Emitter<'e, 'a> {
     }
 
     /// The runtime's `piece`, which the module declares from here on.
-    pub fn piece(&self, piece: Piece) -> ExprId {
+    pub(crate) fn piece(&self, piece: Piece) -> ExprId {
         self.pieces.set(self.pieces.get().with(piece));
         self.ast.fixed(piece.name())
     }
 
     /// A call of the runtime's function `piece`.
-    pub fn call(&self, piece: Piece, arguments: impl IntoIterator<Item = ExprId>) -> ExprId {
+    pub(crate) fn call(&self, piece: Piece, arguments: impl IntoIterator<Item = ExprId>) -> ExprId {
         self.ast.call(self.piece(piece), arguments)
     }
 
     /// The runtime pieces the module's code used so far.
-    pub fn used_pieces(&self) -> Pieces {
+    pub(crate) fn used_pieces(&self) -> Pieces {
         self.pieces.get()
     }
 
     /// Forgets the state of the function before, for the next one.
-    pub fn begin_function(&self) {
+    pub(crate) fn begin_function(&self) {
         self.temporaries.set(0);
         self.bindings.borrow_mut().clear();
         self.reads.borrow_mut().clear();
@@ -162,7 +192,7 @@ impl<'e, 'a> Emitter<'e, 'a> {
     }
 
     /// From now on the value at `path` comes from `binding`; a later binding of the same path wins.
-    pub fn bind(&self, path: PathId, binding: Binding<'a>) {
+    pub(crate) fn bind(&self, path: PathId, binding: Binding<'a>) {
         self.bindings.borrow_mut().push((path, binding));
     }
 
@@ -172,7 +202,7 @@ impl<'e, 'a> Emitter<'e, 'a> {
 
     /// The expression for the value at `path`: a bound local, a parameter, or a field of its
     /// parent's value.
-    pub fn read(&self, path: PathId) -> ExprId {
+    pub(crate) fn read(&self, path: PathId) -> ExprId {
         match self.binding(path) {
             Some(Binding::Local(name)) => return self.ast.name(name),
             Some(Binding::Value(value)) => return value,
@@ -204,7 +234,7 @@ impl<'e, 'a> Emitter<'e, 'a> {
 
     /// Emits a block that reads the node whose value is `base`. The block starts with a slot
     /// that `hoist` fills with the locals for field reads repeated inside it.
-    pub fn scope(&self, base: PathId, emit: impl FnOnce() -> Block<'a>) -> Block<'a> {
+    pub(crate) fn scope(&self, base: PathId, emit: impl FnOnce() -> Block<'a>) -> Block<'a> {
         let slot = self.scopes.borrow().len() as u32;
         let parent = self.current_scope.get();
         self.scopes.borrow_mut().push(Scope { parent, base });
@@ -256,7 +286,7 @@ impl<'e, 'a> Emitter<'e, 'a> {
 
     /// Replaces each field read made twice or more in one scope with a local declared at the
     /// top of that scope, shallow paths first so deeper ones can use them.
-    pub fn hoist(&self, body: &mut Block<'a>) {
+    pub(crate) fn hoist(&self, body: &mut Block<'a>) {
         let scope_count = self.scopes.borrow().len();
         let mut hoisted_locals: Vec<Block<'a>> = vec![Vec::new(); scope_count];
         let owners: Vec<u32> = self.reads.borrow().iter().map(|read| self.owner(read)).collect();

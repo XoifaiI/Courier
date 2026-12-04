@@ -17,29 +17,41 @@
 //! that trusts its frames checks no item; it checks only that the strings stopped where the
 //! heads end (`create_table_and_plan_reads`).
 
-use super::HeadCheck;
 use super::columns::Columns;
 use super::head::FirstWord;
 use super::packed::ItemPart;
 use super::read::{ReadContext, Reader, Start};
 use super::values::limit_exceeded;
-use super::whole::Direct;
+use super::whole::{Direct, DirectLeaf};
 use super::write::{Context, Writer};
+use super::{BITS_PAST_CURSOR, HeadCheck};
 use crate::codegen::emitter::Binding;
-use crate::layout::{BytesKind, Chunk, Codec, Count, Layout, Leaf, LeafKind, NodeId, PathId, Tail};
+use crate::layout::{BytesKind, Chunk, Codec, Count, Layout, LeafKind, NodeId, PathId, Tail};
 use crate::luau::builtins::{RSHIFT, TABLE_CREATE};
 use crate::luau::{BinOp, Block, Entry, ExprId, Name, Stmt, TableStyle, assign, increase, local, when};
-use crate::schema::Side;
+use crate::schema::{ListForm, Side};
 
 /// A client's list whose items take no bits and hold no instances could claim any count and
 /// cost nothing to send, so the server refuses one that claims more than this.
 const MAX_ZERO_BIT_ITEMS: u32 = 1024;
+
+/// The most items whose heads one word read at a time holds.
+const MAX_ITEMS_PER_WORD: u32 = 4;
 
 /// The most leaves of a fixed-size list read without a loop.
 const MAX_UNROLLED: u32 = 8;
 
 /// The most leaves one reader function unrolls in all, to keep it short.
 const MAX_UNROLLED_PER_READER: u32 = 32;
+
+/// The list a reader is reading: the node of its items, how many there are, and the local it
+/// is read into.
+#[derive(Clone, Copy)]
+pub(super) struct ListRead<'a> {
+    pub(super) element: NodeId,
+    pub(super) total: ExprId,
+    pub(super) list: Name<'a>,
+}
 
 /// The list a writer is writing, item by item.
 pub(super) struct Items<'a> {
@@ -139,7 +151,7 @@ impl<'a> Writer<'_, '_, 'a> {
             return HeadCheck::Needed;
         }
         if bits > 0 {
-            out.push(self.room(Some(ast.mul(total, ast.number(bits)))));
+            out.push(self.check_room(ast.mul(total, ast.number(bits))));
         }
         HeadCheck::Done
     }
@@ -175,7 +187,7 @@ impl<'a> Writer<'_, '_, 'a> {
             return out;
         }
         if let Some(writes) = self.whole_writes(element, context) {
-            if let [write @ (Direct::U8 | Direct::U16)] = writes[..] {
+            if let [DirectLeaf::Call(write @ (Direct::U8 | Direct::U16))] = writes[..] {
                 out.extend(self.write_by_word(element, write, &items, context));
             } else {
                 out.extend(self.write_whole(element, &writes, &items, context));
@@ -217,7 +229,7 @@ impl<'a> Reader<'_, '_, 'a> {
         let (layout, ast) = (self.emitter.layout, self.emitter.ast);
         let min_bits = layout.node(element).min_bits;
         if min_bits > 0 {
-            return Some(when(ast.gt(ast.mul(total, ast.number(min_bits)), self.room()), vec![self.refuse()]));
+            return Some(when(ast.gt(ast.mul(total, ast.number(min_bits)), self.bits_left()), vec![self.refuse()]));
         }
         if self.from == Side::Server {
             return None;
@@ -232,7 +244,7 @@ impl<'a> Reader<'_, '_, 'a> {
         };
         // The room check above needs items with bits. Here the strings already read may have
         // used up the room, which shows as a negative room.
-        let overran = ast.lt(self.room(), ast.number(0));
+        let overran = ast.lt(self.bits_left(), ast.number(0));
         Some(when(ast.binary(BinOp::Or, refused, overran), vec![self.refuse()]))
     }
 
@@ -287,15 +299,15 @@ impl<'a> Reader<'_, '_, 'a> {
         out: &mut Block<'a>,
     ) -> Block<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
-        let slot = if self.is_bare_instance(element) {
+        let store = if self.is_bare_instance(element) {
             let arrived = emitter.temp('K');
             out.push(local(arrived, ast.number(0)));
             let slot = ast.index(ast.name(list), ast.name(arrived));
-            return self.store_if_arrived(element, value, vec![increase(ast.name(arrived), ast.number(1)), assign(slot, value)]);
+            vec![increase(ast.name(arrived), ast.number(1)), assign(slot, value)]
         } else {
-            ast.index(ast.name(list), ast.name(position))
+            vec![assign(ast.index(ast.name(list), ast.name(position)), value)]
         };
-        vec![assign(slot, value)]
+        self.store_if_arrived(element, value, store)
     }
 
     /// If a fixed list is small enough to read without a loop, spends the reader's unroll
@@ -354,8 +366,8 @@ impl<'a> Reader<'_, '_, 'a> {
     }
 
     /// How many items' heads are read from one word: several when an item's head is a single
-    /// leaf and that many fit the `BITS_PAST_CURSOR` bits a word read at any bit offset holds.
-    /// Four at most.
+    /// leaf and that many fit the `BITS_PAST_CURSOR` bits a word read at any bit offset holds,
+    /// at most `MAX_ITEMS_PER_WORD`.
     fn items_per_word(&self, nodes: &[NodeId]) -> u32 {
         let layout = self.emitter.layout;
         let [node] = nodes else { return 1 };
@@ -363,7 +375,7 @@ impl<'a> Reader<'_, '_, 'a> {
         if leaf.bits() == 0 || layout.node(*node).bits != leaf.bits() {
             return 1;
         }
-        (25 / leaf.bits()).clamp(1, 4)
+        (BITS_PAST_CURSOR / leaf.bits()).clamp(1, MAX_ITEMS_PER_WORD)
     }
 
     /// Makes the table that a list's or a map's `total` items, each of `nodes` side by side,
@@ -453,25 +465,24 @@ impl<'a> Reader<'_, '_, 'a> {
         Some((Stmt::For { variable: word, from: ast.number(1), to: words, body }, read))
     }
 
-    /// Reads the list `array`, a `Tail::Array` of `total` items, into the local `list`. A
-    /// context starting on a byte says the list is padded.
+    /// Reads the `total` items of a list into the local `list`. A context starting on a byte
+    /// says the list is padded.
     pub(super) fn read_array(
         &self,
         context: ReadContext<'a>,
-        array: &Tail,
-        total: ExprId,
-        list: Name<'a>,
+        count: Count,
+        form: ListForm,
+        target: ListRead<'a>,
         out: &mut Block<'a>,
     ) {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
-        let layout = emitter.layout;
-        let Tail::Array { count, element, form, .. } = *array else { panic!("a list is read from its tail") };
+        let ListRead { element, total, list } = target;
         out.extend(self.refuse_too_many(element, total));
-        if layout.packs_bools(count, element) {
+        if emitter.layout.packs_bools(count, element) {
             self.read_bool_bytes(context, element, total, list, out);
             return;
         }
-        let columns = form.columns.then(|| Columns::new(emitter, element));
+        let columns = if form.columns { Some(Columns::new(emitter, element)) } else { None };
         if columns.is_none()
             && let Some(fixed) = self.try_unroll(count, element)
         {
@@ -479,59 +490,100 @@ impl<'a> Reader<'_, '_, 'a> {
             return;
         }
 
-        let create = || match &columns {
-            Some(columns) => self.create_columns(columns, total),
-            None => vec![local(list, ast.cast(ast.invoke(TABLE_CREATE, [total]), "any"))],
-        };
-        let has_tails = !layout.tails(element).is_empty();
         let position = emitter.temp('I');
-        let reading = if has_tails {
-            self.create_table_and_plan_reads(context, &[element], total, create, out)
-        } else {
-            // Items without strings are checked as they are read, after the list is allocated. A
-            // client can make the server allocate as much with a valid list.
-            // Measured: a first pass to refuse a bad item before `table.create` read a valid
-            // message of 270 ranged ints in 1630 ns against 1080.
-            out.extend(create());
-            let items = ReadContext { checked: false, ..context };
-            if context.start.is_aligned() {
-                self.index_items(items, element, position, out)
-            } else {
-                ItemReading { context: items, head_end: None, base: None, unchecked_bytes: None }
-            }
+        let reading = self.create_items(context, target, columns.as_ref(), position, out);
+        let body = self.read_item(&reading, element, columns.as_ref(), list, position, out);
+        let from = match self.read_leading_items(context, &reading, target, columns.is_some(), out) {
+            Some(done) => ast.add(done, ast.number(1)),
+            None => ast.number(1),
         };
-        let items = reading.context;
-        let check = if has_tails && reading.head_end.is_none() { HeadCheck::Needed } else { HeadCheck::Done };
-        let mut body = Vec::new();
-        if let Some(columns) = &columns {
-            self.read_into_columns(items, element, check, columns, position, &mut body);
-        } else {
-            let value = self.node_read(items, element, check, None, &mut body);
-            body.extend(self.store_item(element, value, list, position, out));
-        }
-
-        let small = |leaf: &Leaf| matches!(self.direct(context, leaf), Some(Direct::U8 | Direct::U16));
-        let by_word = if columns.is_none() { self.read_bytes_by_word(items, element, total, list) } else { None };
-        if let Some((words, read)) = by_word {
-            out.push(words);
-            out.push(Stmt::For { variable: position, from: ast.add(read, ast.number(1)), to: total, body });
-            out.extend(self.check_strings_end_at_heads(&reading));
-            return;
-        }
-        match reading.base {
-            Some(base) if columns.is_none() && matches!(layout.leaves(element), [leaf] if small(leaf)) => {
-                let words = self.read_by_word(items, element, total, base, list);
-                out.push(words.body);
-                out.push(Stmt::For { variable: position, from: ast.add(words.done, ast.number(1)), to: total, body });
-            }
-            Some(_) | None => out.push(Stmt::For { variable: position, from: ast.number(1), to: total, body }),
-        }
+        out.push(Stmt::For { variable: position, from, to: total, body });
         out.extend(self.check_strings_end_at_heads(&reading));
         if reading.base.is_some() {
-            out.push(increase(self.cursor(), ast.mul(total, ast.number(layout.node(element).bits))));
+            out.push(increase(self.cursor(), ast.mul(total, ast.number(emitter.layout.node(element).bits))));
         }
         if let Some(columns) = &columns {
             out.push(self.columns_table(columns, list));
         }
+    }
+
+    /// Makes the table the items are read into, then says how they are read.
+    fn create_items(
+        &self,
+        context: ReadContext<'a>,
+        target: ListRead<'a>,
+        columns: Option<&Columns<'a>>,
+        position: Name<'a>,
+        out: &mut Block<'a>,
+    ) -> ItemReading<'a> {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let ListRead { element, total, list } = target;
+        let create = || match columns {
+            Some(columns) => self.create_columns(columns, total),
+            None => vec![local(list, ast.cast(ast.invoke(TABLE_CREATE, [total]), "any"))],
+        };
+        if !emitter.layout.tails(element).is_empty() {
+            return self.create_table_and_plan_reads(context, &[element], total, create, out);
+        }
+        // Items without strings are checked as they are read, after the list is allocated. A
+        // client can make the server allocate as much with a valid list.
+        // Measured: a first pass to refuse a bad item before `table.create` read a valid
+        // message of 270 ranged ints in 1630 ns against 1080.
+        out.extend(create());
+        let items = ReadContext { checked: false, ..context };
+        if context.start.is_aligned() {
+            self.index_items(items, element, position, out)
+        } else {
+            ItemReading { context: items, heads: HeadEnd::Fixed, base: None, unchecked_bytes: None }
+        }
+    }
+
+    /// The body of the loop that reads one item and stores it into the list or its columns.
+    fn read_item(
+        &self,
+        reading: &ItemReading<'a>,
+        element: NodeId,
+        columns: Option<&Columns<'a>>,
+        list: Name<'a>,
+        position: Name<'a>,
+        out: &mut Block<'a>,
+    ) -> Block<'a> {
+        let check = reading.heads.check();
+        let mut body = Vec::new();
+        if let Some(columns) = columns {
+            self.read_into_columns(reading.context, element, check, columns, position, &mut body);
+        } else {
+            let value = self.node_read(reading.context, element, check, None, &mut body);
+            body.extend(self.store_item(element, value, list, position, out));
+        }
+        body
+    }
+
+    /// Reads the first items of a list a word at a time, in a loop pushed to `out`, when its
+    /// items allow it. Returns how many items it read, which the loop over the rest skips.
+    fn read_leading_items(
+        &self,
+        context: ReadContext<'a>,
+        reading: &ItemReading<'a>,
+        target: ListRead<'a>,
+        has_columns: bool,
+        out: &mut Block<'a>,
+    ) -> Option<ExprId> {
+        let ListRead { element, total, list } = target;
+        if has_columns {
+            return None;
+        }
+        if let Some((words, read)) = self.read_bytes_by_word(reading.context, element, total, list) {
+            out.push(words);
+            return Some(read);
+        }
+        let base = reading.base?;
+        let [leaf] = self.emitter.layout.leaves(element) else { return None };
+        if !matches!(self.direct(context, leaf), Some(Direct::U8 | Direct::U16)) {
+            return None;
+        }
+        let words = self.read_by_word(reading.context, element, total, base, list);
+        out.push(words.body);
+        Some(words.done)
     }
 }

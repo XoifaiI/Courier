@@ -6,7 +6,7 @@ use courier_compiler::schema::{DeclarationKind, Field, Keyword, Role, Schema, Sp
 
 /// A declaration found in a file's tokens. `span` is where its name starts.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Declaration<'s> {
+pub(crate) struct DeclaredName<'s> {
     pub(crate) kind: DeclarationKind,
     pub(crate) name: &'s str,
     pub(crate) span: Span,
@@ -29,13 +29,13 @@ pub(crate) fn is_field_name(tokens: &[SpannedToken], index: usize) -> bool {
 }
 
 /// Every declaration in a file's tokens, in order.
-pub(crate) fn declarations<'s>(tokens: &[SpannedToken<'s>]) -> Vec<Declaration<'s>> {
+pub(crate) fn declarations<'s>(tokens: &[SpannedToken<'s>]) -> Vec<DeclaredName<'s>> {
     let mut found = Vec::new();
     for (index, SpannedToken { token, span, .. }) in tokens.iter().enumerate().skip(1) {
         if let Some(name) = token.word()
             && let Some(kind) = declared_kind(tokens, index)
         {
-            found.push(Declaration { kind, name, span: *span });
+            found.push(DeclaredName { kind, name, span: *span });
         }
     }
     found

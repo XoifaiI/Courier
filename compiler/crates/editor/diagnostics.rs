@@ -1,9 +1,8 @@
 //! The errors the editor marks: the compiler's first error in a unit, placed in the file and at the
 //! token it is about.
 
-use courier_compiler::Error;
-use courier_compiler::layout;
-use courier_compiler::schema::{SourceFile, SpannedToken, parse_unit};
+use courier_compiler::layout::{self, LayoutFailure, PathStep};
+use courier_compiler::schema::{SchemaFailure, SourceFile, SpannedToken, parse_unit};
 use lsp_types::{Diagnostic, DiagnosticSeverity, Range};
 
 use crate::declarations::{declared_kind, is_field_name};
@@ -17,9 +16,9 @@ struct FileError {
 }
 
 impl FileError {
-    /// An error the compiler gives no place for, shown at the top of the first file.
-    fn unplaced(error: Error) -> FileError {
-        FileError { file: 0, range: Range::default(), message: error.to_string() }
+    /// An error with no place to point at, shown at the top of the first file.
+    fn at_top(message: String) -> FileError {
+        FileError { file: 0, range: Range::default(), message }
     }
 }
 
@@ -41,17 +40,19 @@ fn find_declaration(tokens: &[FileTokens], name: &str) -> Option<UnitToken> {
     None
 }
 
-/// A layout error, placed where its path points. The path is a declaration's name, then field
-/// names, joined by `.`, with `[]` steps for an array's items. Each field is looked for after the
-/// last one found, and one that is not found is skipped. A path whose declaration is not found
-/// points at the top of the first file.
-fn layout_error(files: &[SourceFile], tokens: &[FileTokens], path: &str, message: String) -> FileError {
-    let declared_name = path.split('.').next().unwrap_or(path);
+/// A layout error, placed where its path points: the declaration it names, then each field name
+/// in turn. Each field is looked for after the last one found, and one that is not found is
+/// skipped. A path whose declaration is not found points at the top of the first file.
+fn layout_error(files: &[SourceFile], tokens: &[FileTokens], failure: &LayoutFailure) -> FileError {
+    let message = failure.to_string();
+    let mut steps = failure.path.iter();
+    let Some(PathStep::Name(declared_name)) = steps.next() else { return FileError::at_top(message) };
     let Some(UnitToken { file, index: mut found }) = find_declaration(tokens, declared_name) else {
-        return FileError { file: 0, range: Range::default(), message };
+        return FileError::at_top(message);
     };
     let tokens = &tokens[file];
-    for step in path.split('.').skip(1).filter(|step| *step != "[]") {
+    for step in steps {
+        let PathStep::Name(step) = step else { continue };
         let field = (found + 1..tokens.len().saturating_sub(1))
             .find(|&index| tokens[index].token.word() == Some(step) && is_field_name(tokens, index));
         if let Some(field) = field {
@@ -62,28 +63,24 @@ fn layout_error(files: &[SourceFile], tokens: &[FileTokens], path: &str, message
     FileError { file, range: lsp_range(files[file].text, spanned.span, token_width(spanned)), message }
 }
 
+/// A schema error, placed in its file at the token it is about.
+fn schema_error(files: &[SourceFile], tokens: &[FileTokens], failure: &SchemaFailure) -> FileError {
+    let message = failure.error.to_string();
+    let file = failure.span.file as usize;
+    let (Some(source), Some(file_tokens)) = (files.get(file), tokens.get(file)) else {
+        return FileError::at_top(message);
+    };
+    FileError { file, range: token_range(source.text, file_tokens, failure.span), message }
+}
+
 /// The unit's first error: the compiler's, placed in its file at the token it is about.
 fn first_error(files: &[SourceFile]) -> Option<FileError> {
     let tokens = tokenize_unit(files);
     let schema = match parse_unit(files) {
         Ok(schema) => schema,
-        Err(Error::Schema(span, problem)) => {
-            let file = (span.file as usize).min(files.len().saturating_sub(1));
-            let range =
-                files.get(file).map_or_else(Range::default, |source| token_range(source.text, &tokens[file], span));
-            return Some(FileError { file, range, message: problem.to_string() });
-        }
-        Err(other @ (Error::Layout { .. } | Error::TooManyLocals { .. } | Error::FunctionTooLarge { .. })) => {
-            return Some(FileError::unplaced(other));
-        }
+        Err(failure) => return Some(schema_error(files, &tokens, &failure)),
     };
-    match layout::layout(&schema) {
-        Ok(_) => None,
-        Err(Error::Layout { path, problem }) => Some(layout_error(files, &tokens, &path, format!("{path}: {problem}"))),
-        Err(other @ (Error::Schema(..) | Error::TooManyLocals { .. } | Error::FunctionTooLarge { .. })) => {
-            Some(FileError::unplaced(other))
-        }
-    }
+    layout::layout(&schema).err().map(|failure| layout_error(files, &tokens, &failure))
 }
 
 /// The errors of each file of a unit, in the order the files were given. The compiler stops at the
@@ -111,16 +108,16 @@ mod tests {
     #[test]
     fn a_folder_is_read_as_one() {
         let files = [
-            SourceFile::new("A.courier", "event Hit from Server { W: Weapon }"),
-            SourceFile::new("B.courier", "enum Weapon { Sword, Bow }"),
+            SourceFile { name: "A.courier", text: "event Hit from Server { W: Weapon }" },
+            SourceFile { name: "B.courier", text: "enum Weapon { Sword, Bow }" },
         ];
         assert!(diagnose_unit(&files).iter().all(Vec::is_empty));
         let hovered = hover_unit(&files, 0, Position { line: 0, character: 28 }).expect("a hover on Weapon");
         let lsp_types::HoverContents::Markup(shown) = hovered.contents else { panic!("markdown") };
         assert!(shown.value.starts_with("**Weapon**"));
         let files = [
-            SourceFile::new("A.courier", "event Hit from Server { W: Weapon }"),
-            SourceFile::new("B.courier", "enum Weapon {}"),
+            SourceFile { name: "A.courier", text: "event Hit from Server { W: Weapon }" },
+            SourceFile { name: "B.courier", text: "enum Weapon {}" },
         ];
         let found = diagnose_unit(&files);
         assert!(found[0].is_empty());

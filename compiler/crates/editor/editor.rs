@@ -5,10 +5,9 @@
 //! not parse.
 //!
 //! A file is read with the other schemas of its folder, in file name order, as courier compiles
-//! them; those files together are a unit. Functions ending in `_unit` take the unit as
-//! `SourceFile`s in that order. All but `diagnose_unit`, which answers for every file, also take the
-//! index of the file the editor is in. `symbols` reads one file alone. Positions are LSP positions
-//! (see `source`).
+//! them; those files together are a unit. A function whose name ends in `_unit` takes the unit as
+//! `SourceFile`s in that order, and, unless it answers for every file, the index of the file the
+//! editor is in. `symbols` reads one file alone. Positions are LSP positions (see `source`).
 
 mod completion;
 mod declarations;

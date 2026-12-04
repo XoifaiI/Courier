@@ -17,7 +17,7 @@ pub(crate) enum Error {
     #[error("could not read {path}: {source}")]
     Read { path: PathBuf, source: std::io::Error },
     #[error("{schema}:{problem}\n{excerpt}")]
-    Schema { schema: String, problem: courier_compiler::Error, excerpt: String },
+    Schema { schema: String, problem: courier_compiler::schema::SchemaFailure, excerpt: String },
     #[error("{folder}: {problem}")]
     Compile { folder: String, problem: courier_compiler::Error },
     #[error("could not write {path}: {source}")]

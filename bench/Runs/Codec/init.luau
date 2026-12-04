@@ -8,8 +8,8 @@
 	Courier runs through its codec output, which holds the writers and readers its API calls, so
 	its timing leaves out the API's Fire and dispatch that the other libraries' timings include.
 
-	Each test runs with frames of every size in FRAME_SIZES, in payloads from the test's pool:
-	small frames are what most games send, and large ones pass a library's size limits, such as
+	Each test runs with frames of every size in MESSAGES_PER_FRAME, in payloads from the test's
+	pool: small frames are what most games send, and large ones pass a library's size limits, such as
 	the 64 KB of scratch Courier's reader keeps. Every library runs as shipped and
 	interpreted, with its native marks removed, since servers and Android clients run native code
 	and Windows clients interpret it; BlinkBlox ships with no native marks, so its two match.
@@ -23,16 +23,22 @@
 	those are part of its cost. Courier runs twice in each mode; the gap between its two rows is
 	the noise.
 
+	The two timing loops carry @native, as servers and Android clients run native code, so they stay.
+	Rows are sorted by the native write plus read time.
+
 	Needs the copies codec.sh writes into vendor/codec. Set Config.Run to "Codec" and press Play;
 	it runs on the server alone and prints the results there.
 --]=]
 
-local FakeGame = require("@self/FakeGame")
+local Config = require("../Config")
 local Harness = require("../Harness")
+local Libraries = require("../Libraries")
+local Tests = require("../Tests")
+local FakeGame = require("@self/FakeGame")
 
-local FRAME_SIZES: { number } = { 8, 64 }
+local MESSAGES_PER_FRAME: { number } = { 8, 64 }
 local TARGET_SECONDS = 0.06
-local MOST_FRAMES = 10000
+local MAX_FRAMES = 10000
 local STREAM_BYTES = 4 * 1024 * 1024
 
 type Codec = {
@@ -57,23 +63,10 @@ type Result = {
 	WriteSeconds: number,
 	ReadSeconds: number,
 	Rounds: number,
-	Bytes: number,
+	Bytes: number?,
 	WriteFrames: number,
 	ReadFrames: number,
 	Problem: string?,
-}
-
-type Generated = {
-	Name: string,
-	Folder: string,
-	Listen: "On" | "SetCallback",
-}
-
-local GENERATED: { Generated } = {
-	{ Name = "Blink", Folder = "blink", Listen = "On" },
-	{ Name = "BlinkBlox", Folder = "blinkblox", Listen = "On" },
-	{ Name = "NetRayCompile", Folder = "netraycompile", Listen = "On" },
-	{ Name = "Zap", Folder = "zap", Listen = "SetCallback" },
 }
 
 local CONTROL_ROW = "Courier (again)"
@@ -93,8 +86,8 @@ local function Deliver(_: any, Value: any)
 	end
 end
 
-local function Copies(Folder: string): Instance?
-	local Bench = (script.Parent :: Instance).Parent :: Instance
+local function FindCopies(Folder: string): Instance?
+	local Bench = assert(assert(script.Parent, "Bench: Codec has no parent").Parent, "Bench: Runs has no parent")
 	local Vendor = Bench:FindFirstChild("Vendor")
 	if Vendor == nil then
 		return nil
@@ -106,16 +99,17 @@ local function Copies(Folder: string): Instance?
 	return Codecs:FindFirstChild(Folder)
 end
 
-local function Wanted(Name: string): boolean
-	local Only = Harness.Config.Libraries
-	return Only == nil or table.find(Only, Name) ~= nil
+local function CopyIn(Folder: Instance, File: string): ModuleScript
+	local Copy = Folder:FindFirstChild(File)
+	assert(Copy and Copy:IsA("ModuleScript"), `missing codec copy: {Folder.Name}/{File}`)
+	return Copy
 end
 
-local function CourierCodec(Module: any, Tests: { string }): Codec
+local function CourierCodec(Module: any, TestNames: { string }): Codec
 	local Stream = Module.NewStream(STREAM_BYTES)
 	local Frame = buffer.create(0)
 	local Send: { [string]: (Value: any) -> () } = {}
-	for _, Test in Tests do
+	for _, Test in TestNames do
 		local Write = Module.Write[Test]
 		Send[Test] = function(Value: any)
 			Write(Stream, Value)
@@ -136,18 +130,20 @@ local function CourierCodec(Module: any, Tests: { string }): Codec
 	}
 end
 
-local function GeneratedCodec(Library: Generated, Folder: Instance, Suffix: string, Tests: { string }): Codec
+local function GeneratedCodec(
+	Facts: Libraries.GeneratedFacts,
+	Folder: Instance,
+	Suffix: string,
+	TestNames: { string }
+): Codec
 	local World = FakeGame.New()
-	FakeGame.Enter(World, "Server")
-	local Server = require(Folder:FindFirstChild(`Server{Suffix}`) :: ModuleScript) :: any
-	FakeGame.Enter(World, "Client")
-	local Client = require(Folder:FindFirstChild(`Client{Suffix}`) :: ModuleScript) :: any
-	FakeGame.Leave()
+	local Server = FakeGame.Load(World, "Server", CopyIn(Folder, `Server{Suffix}`))
+	local Client = FakeGame.Load(World, "Client", CopyIn(Folder, `Client{Suffix}`))
 
 	local Send: { [string]: (Value: any) -> () } = {}
-	for _, Test in Tests do
+	for _, Test in TestNames do
 		Send[Test] = Client[Test].Fire
-		Server[Test][Library.Listen](Deliver)
+		Server[Test][Facts.Listen](Deliver)
 	end
 	return {
 		Send = Send,
@@ -163,41 +159,43 @@ local function GeneratedCodec(Library: Generated, Folder: Instance, Suffix: stri
 	}
 end
 
-local function LoadVariants(Tests: { string }): ({ Variant }, { string })
+local function LoadVariants(TestNames: { string }): ({ Variant }, { string })
 	local Variants: { Variant } = {}
 	local Missing: { string } = {}
 
-	local CourierCopies = Copies("courier")
-	if Wanted("Courier") and CourierCopies then
-		for _, Interpreted in { false, true } do
-			local File = if Interpreted then "CodecInterpreted" else "Codec"
-			local Module = require(CourierCopies:FindFirstChild(File) :: ModuleScript) :: any
-			local Codec = CourierCodec(Module, Tests)
-			table.insert(Variants, { Row = "Courier", Interpreted = Interpreted, Codec = Codec })
-			table.insert(Variants, { Row = CONTROL_ROW, Interpreted = Interpreted, Codec = Codec })
-		end
-	elseif Wanted("Courier") then
-		table.insert(Missing, "Courier")
-	end
-
-	for _, Library in GENERATED do
-		if not Wanted(Library.Name) then
+	for _, Name in Harness.Libraries() do
+		if Name == "Courier" then
+			local Folder = FindCopies("courier")
+			if Folder == nil then
+				table.insert(Missing, Name)
+				continue
+			end
+			for _, Interpreted in { false, true } do
+				local File = if Interpreted then "CodecInterpreted" else "Codec"
+				local Codec = CourierCodec(require(CopyIn(Folder, File)) :: any, TestNames)
+				table.insert(Variants, { Row = "Courier", Interpreted = Interpreted, Codec = Codec })
+				table.insert(Variants, { Row = CONTROL_ROW, Interpreted = Interpreted, Codec = Codec })
+			end
 			continue
 		end
-		local Folder = Copies(Library.Folder)
+
+		local Facts = Libraries.Generated(Name)
+		if Facts == nil then
+			continue
+		end
+		local Folder = FindCopies(Facts.Folder)
 		if Folder == nil then
-			table.insert(Missing, Library.Name)
+			table.insert(Missing, Name)
 			continue
 		end
 		for _, Interpreted in { false, true } do
 			local Suffix = if Interpreted then "Interpreted" else ""
-			local Ok, Codec = pcall(GeneratedCodec, Library, Folder, Suffix, Tests)
-			FakeGame.Leave()
+			local Ok, Codec = pcall(GeneratedCodec, Facts, Folder, Suffix, TestNames)
 			if not Ok then
-				table.insert(Missing, `{Library.Name} (failed to load: {Codec})`)
+				table.insert(Missing, `{Name} (failed to load: {Codec})`)
 				break
 			end
-			table.insert(Variants, { Row = Library.Name, Interpreted = Interpreted, Codec = Codec })
+			table.insert(Variants, { Row = Name, Interpreted = Interpreted, Codec = Codec })
 		end
 	end
 	return Variants, Missing
@@ -253,7 +251,13 @@ local function SendReadFrame(Codec: Codec, Case: Case, Pool: { any })
 end
 
 @native
-local function TimeWrite(Codec: Codec, Send: (Value: any) -> (), Pool: { any }, Messages: number, Frames: number): number
+local function TimeWrite(
+	Codec: Codec,
+	Send: (Value: any) -> (),
+	Pool: { any },
+	Messages: number,
+	Frames: number
+): number
 	local Flush = Codec.Flush
 	local PoolSize = #Pool
 	local Next = 0
@@ -282,23 +286,23 @@ local function TimeRead(Codec: Codec, Frames: number): number
 end
 
 local function FramesFor(SecondsPerFrame: number): number
-	return math.clamp(math.ceil(TARGET_SECONDS / SecondsPerFrame), 1, MOST_FRAMES)
+	return math.clamp(math.ceil(TARGET_SECONDS / SecondsPerFrame), 1, MAX_FRAMES)
 end
 
-local function WarmUp(Codec: Codec, Case: Case, Pool: { any }, Result: Result)
+local function WarmUp(Codec: Codec, Case: Case, Pool: { any }, Result: Result): string?
 	local Problem, Bytes = Check(Codec, Case, Pool)
 	if Problem then
-		Result.Problem = Problem
-		return
+		return Problem
 	end
 	Result.Bytes = Bytes
 	local Send = Codec.Send[Case.Test]
 	Result.WriteFrames = FramesFor(TimeWrite(Codec, Send, Pool, Case.Messages, 1))
 	SendReadFrame(Codec, Case, Pool)
 	Result.ReadFrames = FramesFor(TimeRead(Codec, 1))
+	return nil
 end
 
-local function Measure(Codec: Codec, Case: Case, Pool: { any }, Result: Result)
+local function Measure(Codec: Codec, Case: Case, Pool: { any }, Result: Result): string?
 	local Write = TimeWrite(Codec, Codec.Send[Case.Test], Pool, Case.Messages, Result.WriteFrames)
 
 	SendReadFrame(Codec, Case, Pool)
@@ -306,13 +310,13 @@ local function Measure(Codec: Codec, Case: Case, Pool: { any }, Result: Result)
 	local Read = TimeRead(Codec, Result.ReadFrames)
 	local Expected = Result.ReadFrames * Case.Messages
 	if Delivery.Count ~= Expected then
-		Result.Problem = `delivered {Delivery.Count} of {Expected} while timed`
-		return
+		return `delivered {Delivery.Count} of {Expected} while timed`
 	end
 
 	Result.WriteSeconds += Write
 	Result.ReadSeconds += Read
 	Result.Rounds += 1
+	return nil
 end
 
 local function MeanWrite(Result: Result, Case: Case): number
@@ -332,7 +336,7 @@ end
 
 local function Report(Cases: { Case }, Variants: { Variant }, Results: { { Result } }, Missing: { string })
 	local Out: { string } = {
-		`{Harness.Config.Codec.Rounds} rounds, times in µs per message, the mean of the rounds`,
+		`{Config.Codec.Rounds} rounds, times in µs per message, the mean of the rounds`,
 	}
 	if #Missing > 0 then
 		table.insert(Out, `Left out: {table.concat(Missing, ", ")}`)
@@ -353,15 +357,19 @@ local function Report(Cases: { Case }, Variants: { Variant }, Results: { { Resul
 			end
 		end
 
-		local function Total(Row: string): number
+		local function Total(Row: string): number?
 			local Result = Native[Row]
 			if Result == nil or Result.Rounds == 0 then
-				return math.huge
+				return nil
 			end
 			return MeanWrite(Result, Case) + MeanRead(Result, Case)
 		end
 		table.sort(Rows, function(A: string, B: string): boolean
-			return Total(A) < Total(B)
+			local TotalA, TotalB = Total(A), Total(B)
+			if TotalA == nil or TotalB == nil then
+				return TotalA ~= nil and TotalB == nil
+			end
+			return TotalA < TotalB
 		end)
 
 		local Rendered = Harness.Table({
@@ -379,7 +387,7 @@ local function Report(Cases: { Case }, Variants: { Variant }, Results: { { Resul
 			local Label = if Problem then `{Row} ({Problem})` else Row
 			Rendered.Row(
 				Label,
-				string.format("%.1f", Fast.Bytes),
+				if Fast.Bytes then string.format("%.1f", Fast.Bytes) else "-",
 				Microseconds(Fast, MeanWrite, Case),
 				Microseconds(Fast, MeanRead, Case),
 				Microseconds(Slow, MeanWrite, Case),
@@ -392,29 +400,34 @@ local function Report(Cases: { Case }, Variants: { Variant }, Results: { { Resul
 end
 
 local function Server()
-	local Tests = Harness.Tests()
-	local Variants, Missing = LoadVariants(Tests)
+	local TestNames = Harness.Tests()
+	local Variants, Missing = LoadVariants(TestNames)
 
 	local Cases: { Case } = {}
-	for _, Test in Tests do
-		for _, Messages in FRAME_SIZES do
+	for _, Test in TestNames do
+		for _, Messages in MESSAGES_PER_FRAME do
 			table.insert(Cases, { Test = Test, Messages = Messages })
 		end
 	end
 
 	local Results: { { Result } } = {}
 	for CaseIndex, Case in Cases do
-		local Pool = Harness.Pool(Case.Test)
+		local Pool = Tests.Pools[Case.Test]
 		local Row: { Result } = {}
 		Results[CaseIndex] = Row
 		for Index, Variant in Variants do
-			local Result: Result =
-				{ WriteSeconds = 0, ReadSeconds = 0, Rounds = 0, Bytes = 0, WriteFrames = 1, ReadFrames = 1, Problem = nil }
+			local Result: Result = {
+				WriteSeconds = 0,
+				ReadSeconds = 0,
+				Rounds = 0,
+				Bytes = nil,
+				WriteFrames = 1,
+				ReadFrames = 1,
+				Problem = nil,
+			}
 			Row[Index] = Result
 			local Ok, Problem = pcall(WarmUp, Variant.Codec, Case, Pool, Result)
-			if not Ok then
-				Result.Problem = `failed: {Problem}`
-			end
+			Result.Problem = if Ok then Problem else `failed: {Problem}`
 			task.wait()
 		end
 	end
@@ -423,19 +436,17 @@ local function Server()
 	for Index in Variants do
 		table.insert(Order, Index)
 	end
-	for Round = 1, Harness.Config.Codec.Rounds do
-		print(`Bench: codec round {Round} of {Harness.Config.Codec.Rounds}`)
+	for Round = 1, Config.Codec.Rounds do
+		print(`Bench: codec round {Round} of {Config.Codec.Rounds}`)
 		for CaseIndex, Case in Cases do
-			local Pool = Harness.Pool(Case.Test)
+			local Pool = Tests.Pools[Case.Test]
 			for _, Index in Harness.Shuffled(Order, Round * 1000 + CaseIndex) do
 				local Result = Results[CaseIndex][Index]
 				if Result.Problem then
 					continue
 				end
 				local Ok, Problem = pcall(Measure, Variants[Index].Codec, Case, Pool, Result)
-				if not Ok then
-					Result.Problem = `failed: {Problem}`
-				end
+				Result.Problem = if Ok then Problem else `failed: {Problem}`
 				task.wait()
 			end
 		end
@@ -444,6 +455,4 @@ local function Server()
 	Report(Cases, Variants, Results, Missing)
 end
 
-local function Client() end
-
-return { Server = Server, Client = Client }
+return { Server = Server }

@@ -3,7 +3,7 @@
 use super::HeadCheck;
 use super::accumulator::Accumulator;
 use super::read::{ReadContext, Reader, Start};
-use super::write::{Writer, number};
+use super::write::{Writer, local_number};
 use crate::codegen::pieces::Piece;
 use crate::layout::{BOOLS_PER_BYTE, NodeId};
 use crate::luau::builtins::{BAND, BTEST, READU8, READU32, RSHIFT, TABLE_CREATE, TABLE_MOVE, WRITEU8};
@@ -21,7 +21,7 @@ impl<'a> Writer<'_, '_, 'a> {
             let index = ast.minus(ast.name(end), back);
             out.push(local(*bool, ast.index(list, index)));
         }
-        out.push(number(byte_value, ast.number(0)));
+        out.push(local_number(byte_value, ast.number(0)));
         for (at, bool) in bools.iter().enumerate() {
             out.push(when(ast.name(*bool), vec![increase(ast.name(byte_value), ast.hex(1 << at))]));
         }

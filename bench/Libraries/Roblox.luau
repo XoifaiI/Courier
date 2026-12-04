@@ -1,41 +1,18 @@
 --!strict
 
 --[=[
-	Roblox: fires and listens for each test through Roblox, for the Throughput and Attack runs.
+	Roblox: fires and listens for each test through the engine's own RemoteEvents, one per test,
+	for the Throughput and Attack runs. The values go as they are, with no encoding.
+
+	Return type: the Roblox Library
 --]=]
 
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local RunService = game:GetService("RunService")
-
-local TESTS = { "Booleans", "Entities", "Strings", "Numbers", "Dict", "Vectors" }
-
-local function Remote(Name: string): RemoteEvent
-	if RunService:IsServer() then
-		local Event = Instance.new("RemoteEvent")
-		Event.Name = `Roblox{Name}`
-		Event.Parent = ReplicatedStorage
-		return Event
-	end
-	return ReplicatedStorage:WaitForChild(`Roblox{Name}`) :: RemoteEvent
-end
+local Adapter = require("./Adapter")
+local Tests = require("../Tests")
 
 local Remotes: { [string]: RemoteEvent } = {}
-for _, Name in TESTS do
-	Remotes[Name] = Remote(Name)
+for _, Test in Tests.Names do
+	Remotes[Test] = Adapter.Remote("Roblox", Test)
 end
 
-local Fire: { [string]: (any) -> () } = {}
-for _, Test in TESTS do
-	local Target = Remotes[Test]
-	Fire[Test] = function(Value: any)
-		Target:FireServer(Value)
-	end
-end
-
-return {
-	Tests = TESTS,
-	Fire = Fire,
-	On = function(Test: string, Handler: (Player, any) -> ())
-		Remotes[Test].OnServerEvent:Connect(Handler)
-	end,
-}
+return Adapter.RemoteEvents(Remotes)

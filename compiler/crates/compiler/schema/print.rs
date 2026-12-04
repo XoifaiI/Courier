@@ -24,11 +24,11 @@ impl Schema<'_> {
         for event in self.events.iter().filter(|event| event.role == Role::Message) {
             let keyword = DeclarationKind::Event.keyword();
             write!(out, "{keyword} {} {} {}", event.name, Keyword::From, Keyword::Side(event.from))?;
-            if !event.reliable {
+            if !event.is_reliable() {
                 write!(out, " {}", Keyword::Unreliable)?;
             }
             write_weight(out, event.weight)?;
-            if event.delta {
+            if event.is_delta() {
                 write!(out, " @{}", AttributeName::Delta)?;
             }
             out.push(' ');
@@ -134,7 +134,7 @@ impl Schema<'_> {
                 self.write_type(out, *key)?;
                 out.push_str(", ");
                 self.write_type(out, *value)?;
-                if bounds.max.is_some() {
+                if bounds.is_bounded() {
                     write!(out, ", {}", BoundsText(*bounds))?;
                 }
                 out.push(')');
@@ -182,7 +182,7 @@ fn write_weight(out: &mut String, weight: f64) -> fmt::Result {
 /// `string`, `ascii` or `buffer`, with its length bounds if it has a maximum.
 fn write_bytes_type(out: &mut String, built_in: BuiltInType, bounds: Bounds) -> fmt::Result {
     write!(out, "{built_in}")?;
-    if bounds.max.is_some() {
+    if bounds.is_bounded() {
         write!(out, "({})", BoundsText(bounds))?;
     }
     Ok(())
@@ -194,10 +194,10 @@ struct BoundsText(Bounds);
 impl fmt::Display for BoundsText {
     fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         match self.0 {
-            Bounds { max: None, .. } => Ok(()),
-            Bounds { min, max: Some(max) } if min == max => write!(formatter, "{max}"),
-            Bounds { min: 0, max: Some(max) } => write!(formatter, "..{max}"),
-            Bounds { min, max: Some(max) } => write!(formatter, "{min}..{max}"),
+            Bounds::Unbounded => Ok(()),
+            Bounds::Within { min, max } if min == max => write!(formatter, "{max}"),
+            Bounds::Within { min: 0, max } => write!(formatter, "..{max}"),
+            Bounds::Within { min, max } => write!(formatter, "{min}..{max}"),
         }
     }
 }

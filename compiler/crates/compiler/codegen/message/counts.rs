@@ -134,7 +134,7 @@ impl<'a> Writer<'_, '_, 'a> {
         vec![Stmt::Do(vec![
             local(shifted, ast.add(ast.name(value), ast.number(1u32 << k))),
             local(top, ast.sub(ast.number(31), ast.invoke(COUNTLZ, [ast.name(shifted)]))),
-            self.room(Some(length())),
+            self.check_room(length()),
             when_else(fits, short, long),
         ])]
     }

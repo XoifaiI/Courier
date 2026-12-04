@@ -3,7 +3,8 @@
 # Courier's codec output, and a copy of each generated library's Client and Server modules
 # that takes game, Instance and _G from Runs/Codec/FakeGame. Every module also gets an
 # Interpreted copy with its native marks removed. Run it after fetch.sh (which calls it) or on
-# its own; it needs no network. It runs Courier's courier.exe, so it runs on Windows only.
+# its own; it needs no network. It runs Courier's courier.exe, so it runs on Windows only. The
+# libraries in the loop below are the ones Libraries/init.luau marks Generated.
 set -euo pipefail
 cd "$(dirname "$0")"
 

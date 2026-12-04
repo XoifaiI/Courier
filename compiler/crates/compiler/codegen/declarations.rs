@@ -1,12 +1,12 @@
 //! The type and table declarations of a generated module: aliases for the schema's types, the
-//! handler tables, and the tables of enum and union names. This module also makes the names of
-//! the name tables, for the code that uses them. A name table is declared only if the generated
-//! code uses it, so `lookup_tables` runs after the code is made. Readers use an enum's array of
-//! names, and writers use the index tables.
+//! handler tables, and the tables of enum and union names. A name table is declared only if the
+//! generated code uses it, so `lookup_tables` runs after the code is made; this module makes the
+//! names of the tables for that code. Readers use an enum's array of names, and writers use the
+//! index tables.
 
 use super::emitter::Emitter;
 use super::luau_types::{Perspective, handler_type, luau_type};
-use super::options::Mode;
+use super::options::{Mode, Target};
 use crate::luau::{Ast, Entry, Name, Stmt, TableStyle, TypeBody, TypeField, typed_local};
 use crate::schema::{Enum, Event, Schema, Side, Struct, UNION_TAG, Union};
 
@@ -16,29 +16,30 @@ const MAX_CHAIN: usize = 8;
 
 /// Whether `count` names are matched by comparing them in turn, rather than looked up in an
 /// index table.
-pub fn is_matched_in_turn(count: usize) -> bool {
+pub(crate) fn compares_names_in_turn(count: usize) -> bool {
     count <= MAX_CHAIN
 }
 
 /// What the handlers of the events one side sends are called: their Luau type and the table
 /// that holds them. The other side receives those events, so the events a client sends are
 /// handled in `ServerHandlers`.
-pub struct HandlerNames {
+pub(crate) struct HandlerNames {
     pub type_name: &'static str,
     pub table: &'static str,
 }
 
 /// The names of the handlers of the events `from` sends.
-pub fn handler_names(from: Side) -> HandlerNames {
+pub(crate) fn handler_names(from: Side) -> HandlerNames {
     match from {
         Side::Client => HandlerNames { type_name: "ServerHandlers", table: "SERVER_HANDLERS" },
         Side::Server => HandlerNames { type_name: "ClientHandlers", table: "CLIENT_HANDLERS" },
     }
 }
 
-/// The symbol kind of an enum's array of names (`ast.symbol`).
+/// The symbol kind (`ast.symbol`) of an enum's array of names.
 const ENUM_NAMES: &str = "enum names";
-/// The symbol kind of the table from a large enum's or union's names to their indexes (`ast.symbol`).
+/// The symbol kind (`ast.symbol`) of the table from a large enum's or union's names to their
+/// indexes.
 const INDEX_TABLE: &str = "index table";
 
 fn enum_names_text(declared: &Enum) -> String {
@@ -51,18 +52,18 @@ fn index_table_text(name: &str) -> String {
 
 /// The array of an enum's names, in order: `Weapon_NAMES`. Printed apart from any other name
 /// spelled alike (`luau::OwnNames`).
-pub fn enum_names<'a>(ast: &Ast<'a>, declared: &Enum) -> Name<'a> {
+pub(crate) fn enum_names<'a>(ast: &Ast<'a>, declared: &Enum) -> Name<'a> {
     ast.symbol(ENUM_NAMES, enum_names_text(declared))
 }
 
 /// The table from a large enum's or union's names to their indexes from 0: `Weapon_INDEX`.
 /// Enums and unions share one namespace, so their tables share one form.
-pub fn index_table_name<'a>(ast: &Ast<'a>, name: &str) -> Name<'a> {
+pub(crate) fn index_table_name<'a>(ast: &Ast<'a>, name: &str) -> Name<'a> {
     ast.symbol(INDEX_TABLE, index_table_text(name))
 }
 
 /// `export type name<generics> = body`.
-pub fn alias<'a>(name: &'a str, generics: &'static str, body: TypeBody<'a>) -> Stmt<'a> {
+pub(crate) fn alias<'a>(name: &'a str, generics: &'static str, body: TypeBody<'a>) -> Stmt<'a> {
     Stmt::TypeAlias { name: name.into(), generics, body }
 }
 
@@ -103,7 +104,7 @@ fn union_alias<'a>(schema: &Schema, declared: &'a Union) -> Stmt<'a> {
 }
 
 /// The type of every enum, struct and union, for `init.luau`.
-pub fn schema_types<'a>(schema: &'a Schema<'a>) -> Vec<Stmt<'a>> {
+pub(crate) fn schema_types<'a>(schema: &'a Schema<'a>) -> Vec<Stmt<'a>> {
     let mut out: Vec<Stmt> = schema.enums.iter().map(enum_alias).collect();
     out.extend(schema.structs.iter().map(|declared| struct_alias(schema, declared)));
     out.extend(schema.unions.iter().map(|declared| union_alias(schema, declared)));
@@ -123,7 +124,7 @@ fn index_table<'a>(ast: &Ast<'a>, table: Name<'a>, keys: impl Iterator<Item = &'
 /// The tables of enum and union names the module's code used, once all of it is made: an
 /// enum's array of names that readers index, and the table that writers look a large enum's
 /// or union's names up in.
-pub fn lookup_tables<'a>(emitter: &Emitter<'_, 'a>) -> Vec<Stmt<'a>> {
+pub(crate) fn lookup_tables<'a>(emitter: &Emitter<'_, 'a>) -> Vec<Stmt<'a>> {
     let (schema, ast) = (emitter.schema, emitter.ast);
     let mut out = Vec::new();
     for declared in &schema.enums {
@@ -174,9 +175,9 @@ fn handler_declarations<'a>(emitter: &Emitter<'_, 'a>, from: Side, mode: Mode) -
     out
 }
 
-/// The types and tables the writers and readers use. `side` is the side an API module runs
-/// on, which holds only the handlers of what the other side sends; a codec has no side.
-pub fn declarations<'a>(emitter: &Emitter<'_, 'a>, mode: Mode, side: Option<Side>) -> Vec<Stmt<'a>> {
+/// The types and tables the writers and readers use. An API module holds only the handlers of
+/// what the other side sends; a codec holds both sides'.
+pub(crate) fn declarations<'a>(emitter: &Emitter<'_, 'a>, target: Target) -> Vec<Stmt<'a>> {
     let schema = emitter.schema;
     let mut out = vec![alias("Stream", "", TypeBody::Inline("buffer".into())), Stmt::Blank];
     for declared in &schema.enums {
@@ -188,8 +189,8 @@ pub fn declarations<'a>(emitter: &Emitter<'_, 'a>, mode: Mode, side: Option<Side
     for declared in &schema.unions {
         out.extend([union_alias(schema, declared), Stmt::Blank]);
     }
-    for from in Side::BOTH.into_iter().filter(|&from| side != Some(from)) {
-        out.extend(handler_declarations(emitter, from, mode));
+    for from in Side::BOTH.into_iter().filter(|&from| target.reads(from)) {
+        out.extend(handler_declarations(emitter, from, target.mode()));
     }
     out
 }

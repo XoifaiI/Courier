@@ -4,7 +4,7 @@
 use super::accumulator::Accumulator;
 use super::arrays::{Items, has_fixed_head};
 use super::values::Stores;
-use super::write::{Context, WriteLocals, Writer, number};
+use super::write::{Context, WriteLocals, Writer, local_number};
 use crate::codegen::emitter::Binding;
 use crate::codegen::pieces::Piece;
 use crate::layout::{BytesKind, Count, MAX_ADDED_BITS, NodeId, Tail};
@@ -43,10 +43,28 @@ struct Packing<'n, 'a> {
     lowest_top: Name<'a>,
 }
 
-/// How many of `tails` are strings or buffers that can hold bytes: a fixed length of 0 holds none.
-fn string_count(tails: &[Tail]) -> u32 {
-    tails.iter().filter(|tail| matches!(tail, Tail::Bytes { count, .. } if !matches!(count, Count::Fixed(0)))).count()
-        as u32
+/// Whether a string or buffer of this length can hold bytes: a fixed length of 0 holds none.
+fn can_hold_bytes(count: Count) -> bool {
+    !matches!(count, Count::Fixed(0))
+}
+
+/// Whether any of `tails` is a string or buffer that can hold bytes.
+fn has_strings(tails: &[Tail]) -> bool {
+    tails.iter().any(|tail| matches!(tail, Tail::Bytes { count, .. } if can_hold_bytes(*count)))
+}
+
+/// `2^bits`, the weight of the bit past `bits` bits.
+fn power_of_two(bits: u32) -> f64 {
+    (1u64 << bits) as f64
+}
+
+/// Where a packed item's strings are copied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Strings {
+    /// In the item's own statements.
+    CopyHere,
+    /// Left in the item for its caller to copy.
+    LeaveToCaller,
 }
 
 /// How many items of `bits` each a packed list adds to its word in one loop step: as many as
@@ -82,7 +100,7 @@ impl<'a> Writer<'_, '_, 'a> {
             let mut out = self.early_values(element, &locals, context);
             out.extend(self.store_leaves(element, &locals, context, Stores::ALL));
             let value = self.word_values(element, &locals, None).swap_remove(0);
-            out.extend(word.add(self, value, ast.number((1u64 << bits) as f64), ast.number(bits)));
+            out.extend(word.add(self, value, ast.number(power_of_two(bits)), ast.number(bits)));
             out
         }));
         let mut block = word.open(self);
@@ -97,7 +115,7 @@ impl<'a> Writer<'_, '_, 'a> {
         let mut out = Vec::new();
         for (index, tail) in emitter.layout.tails(node).iter().enumerate() {
             let Tail::Bytes { path, count, kind } = *tail else { continue };
-            if !matches!(count, Count::Fixed(0)) {
+            if can_hold_bytes(count) {
                 out.push(ItemBytes { value: emitter.read(path), kind, length: locals.count(emitter, index, count) });
             }
         }
@@ -130,8 +148,8 @@ impl<'a> Writer<'_, '_, 'a> {
     }
 
     /// One item's statements, and the terms whose sum is its packed value. Its strings are
-    /// copied in its statements unless `left` asks for them to be left to the caller.
-    fn packed_item(&self, packing: &Packing<'_, 'a>, left: bool) -> PackedItem<'a> {
+    /// copied in its statements unless `strings` leaves them to the caller.
+    fn packed_item(&self, packing: &Packing<'_, 'a>, strings: Strings) -> PackedItem<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let mut item = Vec::new();
         let mut terms = Vec::new();
@@ -146,8 +164,8 @@ impl<'a> Writer<'_, '_, 'a> {
                 out.extend(self.store_leaves(node, &locals, context, Stores::ALL));
                 if node_bits > 0 {
                     let value = emitter.temp('V');
-                    out.push(number(value, self.word_values(node, &locals, None).swap_remove(0)));
-                    let weight = (1u64 << shift) as f64;
+                    out.push(local_number(value, self.word_values(node, &locals, None).swap_remove(0)));
+                    let weight = power_of_two(shift);
                     terms.push(if shift == 0 { ast.name(value) } else { ast.mul(ast.name(value), ast.number(weight)) });
                 }
                 bytes.extend(self.item_bytes(node, &locals));
@@ -155,7 +173,7 @@ impl<'a> Writer<'_, '_, 'a> {
             }));
             shift += node_bits;
         }
-        if !left {
+        if strings == Strings::CopyHere {
             item.extend(self.copy_strings(packing, &bytes));
             bytes.clear();
         }
@@ -187,17 +205,17 @@ impl<'a> Writer<'_, '_, 'a> {
             let last = ast.mul(ast.name(step), ast.number(factor));
             let index = ast.minus(last, back);
             body.push(local(each, ast.index(emitter.read(items.path), index)));
-            let item = self.packed_item(packing, true);
+            let item = self.packed_item(packing, Strings::LeaveToCaller);
             body.extend(item.statements);
             bytes.extend(item.bytes);
             let value = ast.sum(item.terms);
-            let weight = (1u64 << (at * bits)) as f64;
+            let weight = power_of_two(at * bits);
             words.push(if at == 0 { value } else { ast.mul(value, ast.number(weight)) });
         }
         body.extend(self.copy_strings(packing, &bytes));
         emitter.bind(base, Binding::Local(items.item));
         let span = factor * bits;
-        body.extend(word.add(self, ast.sum(words), ast.number((1u64 << span) as f64), ast.number(span)));
+        body.extend(word.add(self, ast.sum(words), ast.number(power_of_two(span)), ast.number(span)));
 
         let steps = ast.floor_div(total, ast.number(factor));
         let mut one_at_a_time = vec![items.fetch(self)];
@@ -227,15 +245,14 @@ impl<'a> Writer<'_, '_, 'a> {
         let end = emitter.temp('H');
         let word = Accumulator::new(self);
         let packing = Packing { parts, lowest_top: emitter.temp('F') };
-        let PackedItem { statements: mut item, terms, .. } = self.packed_item(&packing, false);
+        let PackedItem { statements: mut item, terms, .. } = self.packed_item(&packing, Strings::CopyHere);
 
         let mut out = vec![
             local(end, ast.add(self.cursor(), ast.mul(total, ast.number(bits)))),
             when(ast.gt(ast.name(end), ast.fixed("Limit")), self.overflow()),
         ];
         let mut finish = Vec::new();
-        let has_strings = parts.iter().any(|part| string_count(emitter.layout.tails(part.node)) > 0);
-        if has_strings {
+        if parts.iter().any(|part| has_strings(emitter.layout.tails(part.node))) {
             // The bits end at `end`, and `Limit` stays `GAP` below the strings, so a string may
             // start no lower than `(end + GAP) / 8`, rounded up.
             let gap = emitter.piece(Piece::Gap);
@@ -251,7 +268,7 @@ impl<'a> Writer<'_, '_, 'a> {
             return out;
         }
 
-        item.extend(word.add(self, ast.sum(terms), ast.number((1u64 << bits) as f64), ast.number(bits)));
+        item.extend(word.add(self, ast.sum(terms), ast.number(power_of_two(bits)), ast.number(bits)));
         let mut block = word.open(self);
         match items {
             Some(items) if items_per_step(bits) >= 2 && parts.len() == 1 => {

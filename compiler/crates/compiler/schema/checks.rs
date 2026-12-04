@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use super::types::{Declaration, Schema, StructId, Type, TypeId};
-use super::{SchemaError, Span};
+use super::{SchemaError, SchemaFailure, Span};
 
 /// What the checks after parsing look at, recorded while the unit is read.
 #[derive(Default)]
@@ -45,7 +45,7 @@ impl UnitChecks {
     /// # Errors
     ///
     /// The first check that fails, with where its fact was written.
-    pub(super) fn run(&self, schema: &Schema) -> Result<(), (Span, SchemaError)> {
+    pub(super) fn run(&self, schema: &Schema) -> Result<(), SchemaFailure> {
         // First, since `holds_instance` would never finish on a type that holds itself.
         self.no_type_holds_itself(schema)?;
         self.unreliable_events_hold_no_instance(schema)?;
@@ -53,7 +53,7 @@ impl UnitChecks {
         self.delta_events_can_leave_a_field_out(schema)
     }
 
-    fn no_type_holds_itself(&self, schema: &Schema) -> Result<(), (Span, SchemaError)> {
+    fn no_type_holds_itself(&self, schema: &Schema) -> Result<(), SchemaFailure> {
         for &declaration in &schema.declarations {
             let name = match declaration {
                 Declaration::Struct(id) => &schema.structure(id).name,
@@ -64,17 +64,17 @@ impl UnitChecks {
                 .into_iter()
                 .any(|ty| type_holds(schema, ty, declaration, &mut Vec::new()));
             if holds_itself {
-                return Err((self.declaration_spans[&declaration], SchemaError::HoldsItself(name.to_string())));
+                return Err(SchemaError::HoldsItself(name.to_string()).at(self.declaration_spans[&declaration]));
             }
         }
         Ok(())
     }
 
-    fn unreliable_events_hold_no_instance(&self, schema: &Schema) -> Result<(), (Span, SchemaError)> {
+    fn unreliable_events_hold_no_instance(&self, schema: &Schema) -> Result<(), SchemaFailure> {
         for &(index, span) in &self.unreliable_events {
             let event = &schema.events[index];
             if event.fields.iter().any(|field| schema.holds_instance(field.ty)) {
-                return Err((span, SchemaError::UnreliableInstances(event.name.to_string())));
+                return Err(SchemaError::UnreliableInstances(event.name.to_string()).at(span));
             }
         }
         Ok(())
@@ -82,20 +82,20 @@ impl UnitChecks {
 
     /// A list held as a struct of lists finds its length in its first field's list, and each
     /// field's list must be as long, so none may hold a nil. A struct always has a field.
-    fn column_structs_hold_no_nil(&self, schema: &Schema) -> Result<(), (Span, SchemaError)> {
+    fn column_structs_hold_no_nil(&self, schema: &Schema) -> Result<(), SchemaFailure> {
         for &(id, span) in &self.column_structs {
             let fields = &schema.structure(id).fields;
             if fields.iter().any(|field| matches!(schema.ty(field.ty), Type::Optional(_) | Type::Instance { .. })) {
-                return Err((span, SchemaError::ColumnElements));
+                return Err(SchemaError::ColumnElements.at(span));
             }
         }
         Ok(())
     }
 
-    fn delta_events_can_leave_a_field_out(&self, schema: &Schema) -> Result<(), (Span, SchemaError)> {
+    fn delta_events_can_leave_a_field_out(&self, schema: &Schema) -> Result<(), SchemaFailure> {
         for &(index, span) in &self.delta_events {
-            if !schema.events[index].fields.iter().any(|field| schema.delta_keeps(field.ty)) {
-                return Err((span, SchemaError::DeltaFields));
+            if !schema.events[index].fields.iter().any(|field| schema.delta_can_skip(field.ty)) {
+                return Err(SchemaError::DeltaFields.at(span));
             }
         }
         Ok(())

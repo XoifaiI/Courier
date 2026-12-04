@@ -6,14 +6,21 @@
 	category of Payloads at those remotes (junk, damaged buffers, wrong tables and arguments), then
 	sends real payloads again to see the library still works. The server counts errors, warnings
 	and deliveries Validate rejects, the longest frame and the memory held, and prints a report.
-	Set Config.Run to "Attack" and press Play.
+	The memory columns are sampled once per category and phase, so the peak is the largest of those
+	samples, not the peak during the attack.
+
+	Some libraries run with their limits raised or declared, so their columns are not those of the
+	shipped defaults: Courier's MaxFrameBytes (Libraries/Courier.luau), QuickNet's rate limit and
+	its MaxCallsPerFrame and MaxPacketSize (Libraries/QuickNet.luau, fetch.sh), and the bounds Lync
+	is declared with (Libraries/Lync.luau). Set Config.Run to "Attack" and press Play.
 --]=]
 
 local LogService = game:GetService("LogService")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 
 local Harness = require("../Harness")
+local Libraries = require("../Libraries")
+local Tests = require("../Tests")
 local Payloads = require("@self/Payloads")
 local Validate = require("@self/Validate")
 
@@ -21,6 +28,11 @@ type Payload = Payloads.Payload
 
 local SAMPLES_PER_REMOTE = 6
 local FIRES_PER_FRAME = 25
+local FRAMES_AFTER_SEND = 3
+local SECONDS_AFTER_CATEGORY = 0.25
+local SECONDS_AFTER_LIVE = 0.3
+
+type Phase = "Prime" | "Attack" | "Live" | "Done"
 
 type Category = { Base: number, Peak: number, Sent: number, Errors: number, Invalid: number }
 
@@ -41,10 +53,10 @@ type Report = {
 }
 
 local function Remotes(): { [Instance]: boolean }
-	local Found = {}
-	for _, Root in { ReplicatedStorage, workspace } :: { Instance } do
+	local Found: { [Instance]: boolean } = {}
+	for _, Root in Harness.Roots() do
 		for _, Item in Root:GetDescendants() do
-			if Item:IsA("RemoteEvent") or Item:IsA("UnreliableRemoteEvent") or Item:IsA("RemoteFunction") then
+			if Item:IsA("BaseRemoteEvent") or Item:IsA("RemoteFunction") then
 				Found[Item] = true
 			end
 		end
@@ -74,9 +86,9 @@ end
 
 local function Worst(Report: Report): string
 	local Name, Growth, Sent = "none", 0, 0
-	for Kind, Category in Report.Categories do
+	for Attack, Category in Report.Categories do
 		if Category.Peak - Category.Base > Growth then
-			Name, Growth, Sent = Kind, Category.Peak - Category.Base, Category.Sent
+			Name, Growth, Sent = Attack, Category.Peak - Category.Base, Category.Sent
 		end
 	end
 	if Growth == 0 then
@@ -90,12 +102,12 @@ local function Server()
 	local Owned: { [string]: { Instance } } = {}
 	local Samples: { [Instance]: { Payload } } = {}
 	local Reports: { [string]: Report } = {}
-	local Current: { Phase: string, Tool: string, Category: Category? } = { Phase = "", Tool = "", Category = nil }
+	local Current: { Phase: Phase?, Tool: string, Category: Category? } = { Phase = nil, Tool = "", Category = nil }
 
 	local Baseline = Remotes()
 	for _, Tool in Harness.Libraries() do
 		local Before = Remotes()
-		local Library = Harness.Library(Tool)
+		local Library = Libraries.Load(Tool)
 		local Expected = 0
 		for _, Name in Library.Tests do
 			Expected += 1
@@ -141,11 +153,13 @@ local function Server()
 			HeldAfter = 0,
 		}
 	end
-	if Owned.Courier then
-		local Runtime = ReplicatedStorage:WaitForChild("Courier")
-		for Item in Baseline do
-			if Item:IsDescendantOf(Runtime) then
-				table.insert(Owned.Courier, Item)
+	for Tool, Items in Owned do
+		local Runtime = Libraries.Runtime(Tool)
+		if Runtime then
+			for Item in Baseline do
+				if Item:IsDescendantOf(Runtime) then
+					table.insert(Items, Item)
+				end
 			end
 		end
 	end
@@ -166,12 +180,12 @@ local function Server()
 		end
 	end
 
-	LogService.MessageOut:Connect(function(Message: string, Kind: Enum.MessageType)
+	LogService.MessageOut:Connect(function(Message: string, MessageType: Enum.MessageType)
 		local Report = Reports[Current.Tool]
 		if Report == nil or (Current.Phase ~= "Attack" and Current.Phase ~= "Live") then
 			return
 		end
-		if Kind == Enum.MessageType.MessageError then
+		if MessageType == Enum.MessageType.MessageError then
 			Report.Errors += 1
 			if Current.Category then
 				Current.Category.Errors += 1
@@ -179,7 +193,7 @@ local function Server()
 			if Report.FirstError == nil then
 				Report.FirstError = string.sub(Message, 1, 120)
 			end
-		elseif Kind == Enum.MessageType.MessageWarning then
+		elseif MessageType == Enum.MessageType.MessageWarning then
 			Report.Warnings += 1
 		end
 	end)
@@ -196,14 +210,14 @@ local function Server()
 		end
 	end)
 
-	Harness.Handle("Phase", function(_: Player, Phase: string, Tool: string)
+	Harness.Handle("Phase", function(_: Player, Phase: Phase, Tool: string)
 		Current.Category = nil
 		local Report = Reports[Tool]
 		if Phase == "Attack" then
-			Report.HeldBefore = Harness.Memory()[Tool]
+			Report.HeldBefore = Harness.MemoryOf(Tool)
 			Report.HeldPeak = Report.HeldBefore
 		elseif Phase == "Done" then
-			Report.HeldAfter = Harness.Memory()[Tool]
+			Report.HeldAfter = Harness.MemoryOf(Tool)
 		end
 		Current.Phase = Phase
 		Current.Tool = Tool
@@ -224,7 +238,7 @@ local function Server()
 			Category.Sent += Bytes
 		end
 		local Report = Reports[Current.Tool]
-		Report.HeldPeak = math.max(Report.HeldPeak, Harness.Memory()[Current.Tool])
+		Report.HeldPeak = math.max(Report.HeldPeak, Harness.MemoryOf(Current.Tool))
 		return true
 	end)
 
@@ -232,7 +246,8 @@ local function Server()
 		local Targets = {}
 		for _, Item in Owned[Tool] do
 			local Kept = {}
-			for _, Sample in Samples[Item] or {} do
+			local Taken: { Payload } = Samples[Item] or {}
+			for _, Sample in Taken do
 				table.insert(Kept, { Count = Sample.n, Args = table.move(Sample, 1, Sample.n, 1, {}) })
 			end
 			table.insert(Targets, { Remote = Item, Samples = Kept })
@@ -241,7 +256,7 @@ local function Server()
 	end)
 
 	Harness.Handle("Report", function()
-		Current.Phase = ""
+		Current.Phase = nil
 		local Results = Harness.Table({
 			"Tool",
 			"Server errors",
@@ -345,17 +360,17 @@ local function Client()
 		end
 	end
 
-	local function SendEach(Library: Harness.Library)
+	local function SendEach(Library: Libraries.Library)
 		for _, Name in Library.Tests do
-			Library.Fire[Name](Harness.Pool(Name)[1])
-			Frames(3)
+			Library.Fire[Name](Tests.Pools[Name][1])
+			Frames(FRAMES_AFTER_SEND)
 		end
-		Frames(3)
+		Frames(FRAMES_AFTER_SEND)
 	end
 
 	for _, Tool in Harness.Libraries() do
 		print(`Bench: attacking {Tool}`)
-		local Library = Harness.Library(Tool)
+		local Library = Libraries.Load(Tool)
 		Harness.Call("Phase", "Prime", Tool)
 		SendEach(Library)
 		local Targets = Harness.Call("Samples", Tool) :: { any }
@@ -375,19 +390,19 @@ local function Client()
 			for _, Target in Targets do
 				for Count, Payload in Payloads.Build(Category, Target.Samples) do
 					Fire(Target.Remote, Payload)
-					Sent += Payloads.Size(Payload)
+					Sent += Harness.Size(Payload)
 					if Count % FIRES_PER_FRAME == 0 then
 						RunService.Heartbeat:Wait()
 					end
 				end
 			end
-			Frames(3)
+			Frames(FRAMES_AFTER_SEND)
 			Harness.Call("Sent", Sent)
-			task.wait(0.25)
+			task.wait(SECONDS_AFTER_CATEGORY)
 		end
 		Harness.Call("Phase", "Live", Tool)
 		SendEach(Library)
-		task.wait(0.3)
+		task.wait(SECONDS_AFTER_LIVE)
 		Harness.Call("Phase", "Done", Tool)
 	end
 	Harness.Call("Report")

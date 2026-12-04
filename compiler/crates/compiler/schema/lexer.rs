@@ -2,7 +2,7 @@
 //! comment that runs to the end of the line. Columns count bytes, from 1.
 
 use super::keyword::Keyword;
-use super::{SchemaError, Span};
+use super::{SchemaError, SchemaFailure, Span};
 
 /// One piece of schema text.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,7 +54,7 @@ pub struct SpannedToken<'s> {
 const SYMBOLS: [&str; 12] = ["..", "->", "{", "}", "(", ")", "[", "]", ":", ",", "?", "@"];
 
 /// Tokenizes one file, whose spans name file 0.
-pub fn tokenize(source: &str) -> Result<Vec<SpannedToken<'_>>, (Span, SchemaError)> {
+pub fn tokenize(source: &str) -> Result<Vec<SpannedToken<'_>>, SchemaFailure> {
     tokenize_file(source, 0)
 }
 
@@ -63,7 +63,7 @@ pub fn tokenize(source: &str) -> Result<Vec<SpannedToken<'_>>, (Span, SchemaErro
 /// # Errors
 ///
 /// A character no token starts with, or a number that does not parse (a lone `-`).
-pub fn tokenize_file(source: &str, file: u32) -> Result<Vec<SpannedToken<'_>>, (Span, SchemaError)> {
+pub fn tokenize_file(source: &str, file: u32) -> Result<Vec<SpannedToken<'_>>, SchemaFailure> {
     let bytes = source.as_bytes();
     // About one token per four bytes.
     let mut tokens = Vec::with_capacity(source.len() / 4);
@@ -101,12 +101,12 @@ pub fn tokenize_file(source: &str, file: u32) -> Result<Vec<SpannedToken<'_>>, (
         } else if byte.is_ascii_digit() || byte == b'-' {
             let length = number_length(rest.as_bytes());
             let text = &rest[..length];
-            let number = text.parse().map_err(|_| (span, SchemaError::NotANumber(text.to_string())))?;
+            let number = text.parse().map_err(|_| SchemaError::NotANumber(text.to_string()).at(span))?;
             tokens.push(SpannedToken { token: Token::Number(number), span, length: length as u32 });
             index += length;
         } else {
             let character = rest.chars().next().expect("`rest` is not empty while `index` is inside `source`");
-            return Err((span, SchemaError::UnexpectedCharacter(character)));
+            return Err(SchemaError::UnexpectedCharacter(character).at(span));
         }
     }
     tokens.push(SpannedToken { token: Token::End, span: span_at(index, line, line_start), length: 0 });
@@ -169,6 +169,6 @@ mod tests {
 
     #[test]
     fn a_stray_character_is_refused() {
-        assert!(matches!(tokenize("a $"), Err((_, SchemaError::UnexpectedCharacter('$')))));
+        assert!(matches!(tokenize("a $"), Err(SchemaFailure { error: SchemaError::UnexpectedCharacter('$'), .. })));
     }
 }

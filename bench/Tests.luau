@@ -2,9 +2,27 @@
 
 --[=[
 	Tests: the payload pool of each test, 1024 payloads made from a fixed seed so every library
-	and every run sends the same values. Booleans, Numbers, Strings and Vectors are lists; Entities
-	is a list of structs of six bytes; Dict maps 200 words to bytes.
+	and every run sends the same values, and Sizes, the one table of how large a payload is.
+	Booleans, Numbers, Strings and Vectors are lists; Entities is a list of structs of six bytes
+	(ENTITY_FIELDS); Dict maps words to bytes. The pools are built from one random stream in the
+	order Booleans, Entities, Strings, Numbers, Dict, Vectors, so reordering them changes every
+	payload.
+
+	Count is the length of a pool payload. Most is the longest a library may be told to expect
+	(Lync declares it) and the longest Validate accepts, so it leaves room above Count; every
+	text is at most MOST_TEXT characters.
+
+	Return type: the Tests module
+	Example usage:
+		for _, Test in Tests.Names do
+			local Payload = Tests.Pools[Test][1]
+		end
 --]=]
+
+export type Size = {
+	Count: number,
+	Most: number,
+}
 
 local POOL = 1024
 local LETTERS = "abcdefghijklmnopqrstuvwxyz"
@@ -28,38 +46,47 @@ local function Pool(Make: () -> any): { any }
 	return Out
 end
 
-return {
+local ENTITY_FIELDS = { "id", "x", "y", "z", "orientation", "animation" }
+local MOST_TEXT = 50
+
+local SIZES: { [string]: Size } = {
+	Booleans = { Count = 1000, Most = 1000 },
+	Entities = { Count = 100, Most = 1000 },
+	Strings = { Count = 300, Most = 500 },
+	Numbers = { Count = 1000, Most = 2000 },
+	Dict = { Count = 200, Most = 500 },
+	Vectors = { Count = 100, Most = 500 },
+}
+
+local POOLS: { [string]: { any } } = {
 	Booleans = Pool(function()
-		local Out = table.create(1000)
-		for Index = 1, 1000 do
+		local Out = table.create(SIZES.Booleans.Count)
+		for Index = 1, SIZES.Booleans.Count do
 			Out[Index] = Rng:NextInteger(0, 1) == 1
 		end
 		return Out
 	end),
 	Entities = Pool(function()
-		local Out = table.create(100)
-		for Index = 1, 100 do
-			Out[Index] = {
-				id = Rng:NextInteger(0, 255),
-				x = Rng:NextInteger(0, 255),
-				y = Rng:NextInteger(0, 255),
-				z = Rng:NextInteger(0, 255),
-				orientation = Rng:NextInteger(0, 255),
-				animation = Rng:NextInteger(0, 255),
-			}
+		local Out = table.create(SIZES.Entities.Count)
+		for Index = 1, SIZES.Entities.Count do
+			local Entity = {}
+			for _, Field in ENTITY_FIELDS do
+				Entity[Field] = Rng:NextInteger(0, 255)
+			end
+			Out[Index] = Entity
 		end
 		return Out
 	end),
 	Strings = Pool(function()
-		local Out = table.create(300)
-		for Index = 1, 300 do
+		local Out = table.create(SIZES.Strings.Count)
+		for Index = 1, SIZES.Strings.Count do
 			Out[Index] = Word(4, 16)
 		end
 		return Out
 	end),
 	Numbers = Pool(function()
-		local Out = table.create(1000)
-		for Index = 1, 1000 do
+		local Out = table.create(SIZES.Numbers.Count)
+		for Index = 1, SIZES.Numbers.Count do
 			Out[Index] = Rng:NextInteger(0, 255)
 		end
 		return Out
@@ -67,7 +94,7 @@ return {
 	Dict = Pool(function()
 		local Out = {}
 		local Count = 0
-		while Count < 200 do
+		while Count < SIZES.Dict.Count do
 			local Key = Word(4, 12)
 			if Out[Key] == nil then
 				Out[Key] = Rng:NextInteger(0, 255)
@@ -77,10 +104,24 @@ return {
 		return Out
 	end),
 	Vectors = Pool(function()
-		local Out = table.create(100)
-		for Index = 1, 100 do
+		local Out = table.create(SIZES.Vectors.Count)
+		for Index = 1, SIZES.Vectors.Count do
 			Out[Index] = Vector3.new(Rng:NextNumber() * 100, Rng:NextNumber() * 100, Rng:NextNumber() * 100)
 		end
 		return Out
 	end),
-} :: { [string]: { any } }
+}
+
+local NAMES: { string } = {}
+for Name in POOLS do
+	table.insert(NAMES, Name)
+end
+table.sort(NAMES)
+
+return {
+	ENTITY_FIELDS = ENTITY_FIELDS,
+	MOST_TEXT = MOST_TEXT,
+	Sizes = SIZES,
+	Pools = POOLS,
+	Names = NAMES,
+}

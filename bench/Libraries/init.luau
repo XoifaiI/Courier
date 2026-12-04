@@ -1,116 +1,81 @@
 --!strict
 
 --[=[
-	Libraries: the libraries the Throughput and Attack runs can drive, each through an adapter in
-	this folder that fires a test's payload and listens for it on the server. A library is
-	available when its vendored copy exists; fetch.sh makes them. A library whose Tests list omits
-	a test is skipped for that test.
+	Libraries: the facts about each library the runs can drive, and its adapter, which fires a
+	test's payload and listens for it on the server. A library is available when its vendored copy
+	exists (fetch.sh makes them) or it has none. Each entry holds:
+	- Vendor: the folder under Vendor that holds the library, nil for the engine's own remotes.
+	- Runtime: the child of ReplicatedStorage that holds the library's runtime, if it has one.
+	- Generated: set for a library whose Vendor folder holds a generated Client and Server module,
+	  with how the server's module is called to listen (Net[Test].On or Net[Test].SetCallback).
+	  Adapter.GeneratedFolder wraps it, and the Codec run loads the same folder.
+	A library with no Generated has its own adapter module here, named for it, which says which
+	tests it supports: its Tests list omits the tests it cannot send, and a run skips those.
+
+	Return type: the Libraries module
+	Example usage:
+		local Library = Libraries.Load("Zap")
+		Library.On("Booleans", Handler)
 --]=]
 
-export type Library = {
-	Tests: { string },
-	Fire: { [string]: (Value: any) -> () },
-	On: (Test: string, Handler: (Player, any) -> ()) -> (),
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Adapter = require("@self/Adapter")
+
+export type Library = Adapter.Library
+export type Listen = Adapter.Listen
+
+export type GeneratedFacts = {
+	Folder: string,
+	Listen: Listen,
 }
 
-type Entry = { Vendor: string?, Runtime: string?, Load: () -> Library }
+type Entry = {
+	Vendor: string?,
+	Runtime: string?,
+	Generated: { Listen: Listen }?,
+}
 
-local VENDOR = (script.Parent :: Instance):WaitForChild("Vendor")
+local ROOT = assert(script.Parent, "Bench: Libraries has no parent")
 
 local ENTRIES: { [string]: Entry } = {
-	BitNet = {
-		Vendor = "bitnet",
-		Load = function(): Library
-			return require("@self/BitNet")
-		end,
-	},
-	Blink = {
-		Vendor = "blink",
-		Load = function(): Library
-			return require("@self/Blink")
-		end,
-	},
-	BlinkBlox = {
-		Vendor = "blinkblox",
-		Load = function(): Library
-			return require("@self/BlinkBlox")
-		end,
-	},
-	ByteNet = {
-		Vendor = "bytenet",
-		Load = function(): Library
-			return require("@self/ByteNet")
-		end,
-	},
-	Courier = {
-		Vendor = "net",
-		Runtime = "ReplicatedStorage.Courier",
-		Load = function(): Library
-			return require("@self/Courier")
-		end,
-	},
-	Lync = {
-		Vendor = "lync",
-		Load = function(): Library
-			return require("@self/Lync")
-		end,
-	},
-	NetRayCompile = {
-		Vendor = "netraycompile",
-		Load = function(): Library
-			return require("@self/NetRayCompile")
-		end,
-	},
-	PakNet = {
-		Vendor = "paknet",
-		Load = function(): Library
-			return require("@self/PakNet")
-		end,
-	},
-	QuickNet = {
-		Vendor = "quicknet",
-		Load = function(): Library
-			return require("@self/QuickNet")
-		end,
-	},
-	Roblox = {
-		Vendor = nil,
-		Load = function(): Library
-			return require("@self/Roblox")
-		end,
-	},
-	Satset = {
-		Vendor = "satset",
-		Load = function(): Library
-			return require("@self/Satset")
-		end,
-	},
-	Squash = {
-		Vendor = "squash",
-		Load = function(): Library
-			return require("@self/Squash")
-		end,
-	},
-	VoidSentryUltimate = {
-		Vendor = "voidsentryultimate",
-		Load = function(): Library
-			return require("@self/VoidSentryUltimate")
-		end,
-	},
-	Zap = {
-		Vendor = "zap",
-		Load = function(): Library
-			return require("@self/Zap")
-		end,
-	},
+	BitNet = { Vendor = "bitnet" },
+	Blink = { Vendor = "blink", Generated = { Listen = "On" } },
+	BlinkBlox = { Vendor = "blinkblox", Generated = { Listen = "On" } },
+	ByteNet = { Vendor = "bytenet" },
+	Courier = { Vendor = "net", Runtime = "Courier" },
+	Lync = { Vendor = "lync" },
+	NetRayCompile = { Vendor = "netraycompile", Generated = { Listen = "On" } },
+	PakNet = { Vendor = "paknet" },
+	QuickNet = { Vendor = "quicknet" },
+	Roblox = {},
+	Satset = { Vendor = "satset" },
+	Squash = { Vendor = "squash" },
+	VoidSentryUltimate = { Vendor = "voidsentryultimate" },
+	Zap = { Vendor = "zap", Generated = { Listen = "SetCallback" } },
 }
 
 local Loaded: { [string]: Library } = {}
 
-local function Available(): { string }
+local function EntryOf(Name: string): Entry
+	local Entry = ENTRIES[Name]
+	if Entry == nil then
+		error(`Bench: there is no library called {Name}`)
+	end
+	return Entry
+end
+
+local function VendorFolder(): Instance?
+	return ROOT:FindFirstChild("Vendor")
+end
+
+local Libraries = {}
+
+function Libraries.Available(): { string }
+	local Vendor = VendorFolder()
 	local Names = {}
 	for Name, Entry in ENTRIES do
-		if Entry.Vendor == nil or VENDOR:FindFirstChild(Entry.Vendor) then
+		if Entry.Vendor == nil or (Vendor and Vendor:FindFirstChild(Entry.Vendor)) then
 			table.insert(Names, Name)
 		end
 	end
@@ -118,33 +83,53 @@ local function Available(): { string }
 	return Names
 end
 
-local function Load(Name: string): Library
+function Libraries.Load(Name: string): Library
 	local Library = Loaded[Name]
 	if Library == nil then
-		local Entry = ENTRIES[Name]
-		if Entry == nil then
-			error(`Bench: there is no library called {Name}`)
+		local Entry = EntryOf(Name)
+		local Vendor = VendorFolder()
+		if Entry.Generated and Entry.Vendor and Vendor then
+			Library = Adapter.GeneratedFolder(Vendor:WaitForChild(Entry.Vendor), Entry.Generated.Listen)
+		else
+			local Module = require(script:WaitForChild(Name) :: ModuleScript) :: any
+			Library = Module :: Library
 		end
-		Library = Entry.Load()
 		Loaded[Name] = Library
 	end
 	return Library
 end
 
-local function Modules(Name: string): { string }
-	local Entry = ENTRIES[Name]
-	local Out = { `ReplicatedStorage.Bench.Libraries.{Name}` }
-	if Entry.Vendor then
-		table.insert(Out, `ReplicatedStorage.Bench.Vendor.{Entry.Vendor}`)
+function Libraries.Generated(Name: string): GeneratedFacts?
+	local Entry = EntryOf(Name)
+	if Entry.Generated == nil or Entry.Vendor == nil then
+		return nil
+	end
+	return { Folder = Entry.Vendor, Listen = Entry.Generated.Listen }
+end
+
+function Libraries.Runtime(Name: string): Instance?
+	local Runtime = EntryOf(Name).Runtime
+	if Runtime == nil then
+		return nil
+	end
+	return ReplicatedStorage:WaitForChild(Runtime)
+end
+
+function Libraries.Modules(Name: string): { string }
+	local Entry = EntryOf(Name)
+	local Out: { string } = {}
+	local Own = script:FindFirstChild(Name)
+	if Own then
+		table.insert(Out, Own:GetFullName())
+	end
+	local Vendor = VendorFolder()
+	if Entry.Vendor and Vendor then
+		table.insert(Out, `{Vendor:GetFullName()}.{Entry.Vendor}`)
 	end
 	if Entry.Runtime then
-		table.insert(Out, Entry.Runtime)
+		table.insert(Out, `{ReplicatedStorage.Name}.{Entry.Runtime}`)
 	end
 	return Out
 end
 
-return {
-	Available = Available,
-	Load = Load,
-	Modules = Modules,
-}
+return Libraries

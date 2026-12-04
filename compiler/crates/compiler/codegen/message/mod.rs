@@ -27,6 +27,7 @@ mod chunks;
 mod columns;
 mod counts;
 mod delta;
+mod distinct;
 mod frame;
 mod groups;
 mod head;
@@ -42,16 +43,20 @@ mod view;
 mod whole;
 mod write;
 
-pub use chunks::chunk_tables;
-pub use frame::{ChannelNames, deliver_function};
-pub use read::Reader;
-pub use write::{writer, writer_name};
-
-/// Multiplying by this moves a number down 32 bits: the part above a written word.
-const CARRY: f64 = 1.0 / 4_294_967_296.0;
+pub(crate) use chunks::chunk_tables;
+pub(crate) use frame::{ChannelNames, deliver_function};
+pub(crate) use read::Reader;
+pub(crate) use write::{writer, writer_name};
 
 /// One past the largest 32-bit word: a word's place in a 64-bit number.
 const WORD: f64 = 4_294_967_296.0;
+
+/// Multiplying by this moves a number down 32 bits: the part above a written word.
+const CARRY: f64 = 1.0 / WORD;
+
+/// A 32-bit read or write at the cursor's byte reaches at least this many bits past the
+/// cursor, which is at most 7 bits into its byte.
+const BITS_PAST_CURSOR: u32 = 32 - 7;
 
 /// Whether a node's code still checks that its head fits in the stream or frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,7 +65,3 @@ enum HeadCheck {
     /// A caller checked already, as a list does once for all its items.
     Done,
 }
-
-/// A 32-bit read or write at the cursor's byte reaches at least this many bits past the
-/// cursor, which is at most 7 bits into its byte.
-const BITS_PAST_CURSOR: u32 = 25;

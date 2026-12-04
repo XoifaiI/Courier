@@ -14,7 +14,7 @@ mod types;
 
 pub use attribute::{AttributeName, AttributePlace};
 pub use built_in_type::{BuiltInType, SizedInt};
-pub use error::{SchemaError, Span};
+pub use error::{SchemaError, SchemaFailure, Span};
 pub use keyword::{DeclarationKind, Keyword};
 pub use lexer::{SpannedToken, Token, is_word, tokenize, tokenize_file};
 pub use names::{RESERVED_TYPES, is_luau_keyword, is_reserved_declaration};

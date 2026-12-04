@@ -6,24 +6,93 @@
 //! record it. A piece's Luau is a line here or a function in `templates/`. A number that
 //! depends on the schema or mode, such as `GAP`, is a constant `local` the compiler folds into
 //! its uses, and a schema with delta events gets an `AppendTo` with a few more lines (see
-//! `append_to_resetting_delta`); `PieceSettings` holds what both depend on.
+//! `append_to_resetting_delta`); `PieceSettings` holds what both depend on. The templates in
+//! `templates/` and the writers read the stream header's words by the `HEADER_` pieces, whose
+//! offsets are the constants below.
 
 use std::borrow::Cow;
 
-use crate::layout::Layout;
+use crate::layout::{Layout, Remote};
 use crate::luau::{Ast, Compile, Name, Stmt, local};
+
+/// The byte offset of the cursor in a stream's header: the bit where the next message starts.
+pub(crate) const HEADER_CURSOR: u32 = 0;
+/// The byte offset of the limit in a stream's header: the bit a message may not write past.
+///
+/// The stored limit has two forms. A stream with no string bytes keeps `(End - END_SLACK) * 8`,
+/// where only the buffer's end matters. A stream with string bytes keeps `Top * 8 - GAP`, as
+/// `AppendTo` and the writers of strings store it: `GAP` is what a writer's last word, padding and
+/// id may reach past the bits it checked, which would otherwise write over the bytes. `Fits` checks
+/// the first form when a message adds no bytes, and the second, for the `Top` the message would
+/// leave, when it does.
+pub(crate) const HEADER_LIMIT: u32 = 4;
+/// The byte offset of `Top` in a stream's header: the strings' bytes are written below it.
+pub(crate) const HEADER_TOP: u32 = 8;
+/// The byte offset of the count of instances in a stream's header.
+pub(crate) const HEADER_INSTANCES: u32 = 12;
+/// The byte offset of `Mark` in a stream's header: one more than the bit, counted from the
+/// header's end, where the padding of the first padded list or aligned float starts; 0 if the
+/// stream has none.
+///
+/// Measured: `buffer.len` costs four times a read.
+pub(crate) const HEADER_MARK: u32 = 16;
+/// The byte offset of the stream's length in its header, which only the templates read.
+pub(crate) const HEADER_END: u32 = 20;
+/// The bytes at a stream's end that its bits never reach, so a 32-bit word written at the last bit
+/// a message may reach stays inside the buffer. `NewStream` adds them to the capacity.
+pub(crate) const END_SLACK: u32 = 4;
+/// The most bits one `Peek` or `AppendBits` carries (`WINDOW_BITS`).
+pub(crate) const WINDOW_BITS: u32 = 25;
+/// The size of a stream's header in bytes: the bits start after its last word.
+pub(crate) const HEADER_BYTES: u32 = HEADER_END + 4;
+
+/// The header words' Luau names and offsets, which the round trip harness is given as locals so
+/// that it reads a stream by the same names the module does.
+pub const HEADER_WORDS: [(&str, u32); 6] = [
+    ("HEADER_CURSOR", HEADER_CURSOR),
+    ("HEADER_LIMIT", HEADER_LIMIT),
+    ("HEADER_TOP", HEADER_TOP),
+    ("HEADER_INSTANCES", HEADER_INSTANCES),
+    ("HEADER_MARK", HEADER_MARK),
+    ("HEADER_END", HEADER_END),
+];
+
+/// The largest frame whose scratch buffer a reader keeps for the next frame. A larger frame's
+/// is dropped, and the next frame makes one of its own size: a single frame of 2 MB would
+/// otherwise keep 2 MB alive. The buffer doubles as it grows, so a kept one is at most twice
+/// this. The frame's length is tested, not the buffer's.
+///
+/// Measured: `buffer.len` added 12 ns to every frame.
+pub(crate) const KEPT_SCRATCH_FRAME: u32 = 65536;
+
+/// The runtime's position of a remote's stream in a player's streams, and in the client's.
+pub(crate) fn stream_position(remote: Remote) -> u32 {
+    match remote {
+        Remote::Reliable => 1,
+        Remote::Unreliable => 2,
+    }
+}
 
 /// One name of the runtime. Declared in this order, so each piece comes after the pieces it
 /// needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Piece {
+pub(crate) enum Piece {
     Header,
     HeaderBits,
+    HeaderCursor,
+    HeaderLimit,
+    HeaderTop,
+    HeaderInstances,
+    HeaderMark,
+    HeaderEnd,
+    EndSlack,
     Gap,
     ReadPad,
     Sender,
     Empty,
     ReadScratch,
+    /// The largest frame whose scratch buffer a reader keeps (see `KEPT_SCRATCH_FRAME`).
+    KeptScratchFrame,
     StreamInstanceLists,
     DeltaSent,
     DeltaKept,
@@ -34,19 +103,38 @@ pub enum Piece {
     SetOnFull,
     IsEmpty,
     Finish,
+    /// Whether `Bits` more bits and `Bytes` more string bytes fit after the cursor, by the stored
+    /// limit's two forms (see `HEADER_LIMIT`).
     Fits,
+    /// The bytes a stream was made to hold: what `NewStream` was given.
+    StreamCapacity,
+    /// The error for a message that finds the stream full and no full handler set.
+    StreamFullMessage,
+    /// The error for a message that cannot fit a stream even when empty; `Message` says which.
+    CannotFitMessage,
     Full,
     BroadcastScratch,
-    /// An empty stream as long as `Like`, made from a scratch stream that is reused. It measures
-    /// with `buffer.len`, not the header's end, which keeps its cost (44) past what Luau inlines
-    /// (about 26).
+    /// Makes an empty stream as long as `Like`, from a scratch stream that is reused. It measures
+    /// `Like` with `buffer.len`, not the header's end, because that costs 44, past what Luau
+    /// inlines (about 26).
     ///
     /// Measured: inlined into every broadcast method, it took a twentieth off `FireAll` to 16
     /// players and added more than half to a large module's bytecode.
     Broadcast,
     Overflow,
+    /// The list of the Instances a stream holds, made when the stream first needs it.
+    StreamInstances,
     /// Appends one stream to another. It copies a tail of up to 48 bytes in `f64` words, which
     /// keep every bit pattern, NaNs included; past that it uses `buffer.copy`.
+    ///
+    /// `Lead` is the bits of `From` before its `Mark`, which are shifted to `Stream`'s cursor; `Rest`
+    /// is the bits after the padding that starts there, which are copied whole from the next byte
+    /// boundary, `Body`, because that padding aligns them.
+    ///
+    /// It checks the limit's two forms (see `HEADER_LIMIT`) itself, against where the appended
+    /// bits end, rather than calling `Fits`: the inlined call reads `Top` again.
+    ///
+    /// Measured: calling `Fits` took 3% to 5% longer, interpreted and native.
     ///
     /// Measured: `buffer.copy` took 30 ns at any size. Copied in `u32` words, 64 bytes took
     /// 60 ns, and 24 bytes 27 against 17.
@@ -54,8 +142,10 @@ pub enum Piece {
     EmptyList,
     EmptyHandle,
     Handles,
-    NewHandle,
-    StreamInstances,
+    HandleFor,
+    /// The most bits one `Peek` or `AppendBits` carries: what is left of a 32-bit word after the
+    /// up to 7 bits of the byte the cursor is inside.
+    WindowBits,
     AppendBits,
     WriteCoded,
     Peek,
@@ -89,10 +179,14 @@ pub enum Piece {
     /// from the group's fourth byte, so its bit 0 is the group's bit 24.
     UnpackAscii,
     FloatBits,
-    F32Bits,
-    BitsF32,
-    F64Bits,
-    BitsF64,
+    FloatToBits32,
+    BitsToFloat32,
+    FloatToBits64,
+    BitsToFloat64,
+    /// Empty tables that already have room for 2 ^ `Power` keys, made on first use and indexed by
+    /// `Power`: a reader clones one for a map it knows the size of, which then takes its keys
+    /// without growing. A template is made by filling a table with that many keys and clearing
+    /// it, which keeps the room.
     MapTemplates,
     /// The bools of each byte, in a frozen list of eight, if copying a byte's list with
     /// `table.move` unpacks bools faster than testing each bit; nil if the bits win. The module
@@ -103,7 +197,7 @@ pub enum Piece {
     BoolRows,
 }
 
-/// How a piece is declared.
+/// How a piece is declared, once its settings are known.
 enum Text {
     /// The piece's declaration, as Luau text.
     Luau(Cow<'static, str>),
@@ -111,22 +205,46 @@ enum Text {
     Number(u32),
 }
 
-impl Text {
-    fn luau(text: &'static str) -> Text {
-        Text::Luau(Cow::Borrowed(text))
-    }
+/// Where a piece's declaration comes from.
+enum Body {
+    /// Luau text, the same for every module.
+    Luau(&'static str),
+    /// A constant `local` of the number the settings give.
+    Number(fn(&PieceSettings) -> u32),
+}
+
+/// Everything about one piece but its text's settings: its Luau name, the pieces its Luau uses,
+/// how Luau runs it, and its declaration. One row of `SPECS` per piece, in the order of `Piece`.
+struct PieceSpec {
+    piece: Piece,
+    name: &'static str,
+    /// The pieces its Luau uses, each declared before it. `AppendTo` also uses `DELTA_SENT` for
+    /// a schema with delta events (`APPEND_TO_DELTA_NEEDS`).
+    needs: &'static [Piece],
+    /// How Luau runs the piece, if it is a function: natively when a message's writing or
+    /// reading passes through it, interpreted when it only sets up a stream or reports an error.
+    /// The coded count functions run only for a count past a few thousand, but are native.
+    ///
+    /// Measured: interpreted, a long count took five times as long to read or write (180
+    /// against 37 ns).
+    compile: Compile,
+    body: Body,
+}
+
+const fn row(piece: Piece, name: &'static str, needs: &'static [Piece], compile: Compile, body: Body) -> PieceSpec {
+    PieceSpec { piece, name, needs, compile, body }
 }
 
 /// `READ_PAD`: the bytes past a frame that a reader of its widest head may read, two words more
 /// than that head, and at least four words.
-pub fn read_pad(layout: &Layout) -> u32 {
+pub(crate) fn read_pad(layout: &Layout) -> u32 {
     let max_words = layout.events().map(|(_, event)| layout.node(event.node).words()).max().unwrap_or(0);
     max_words.max(2) * 4 + 8
 }
 
 /// What a module's pieces depend on, from its schema and mode: the numbers of the pieces that
 /// are constants, and which text of `AppendTo` it gets.
-pub struct PieceSettings {
+pub(crate) struct PieceSettings {
     /// `GAP`: the bits a writer may reach past its cursor, kept clear of a stream's strings.
     pub gap: u32,
     /// `READ_PAD`: the zero bytes after a frame being read, so a reader's last word stays in it.
@@ -159,313 +277,436 @@ fn append_to_resetting_delta() -> String {
     format!("{first}\n{reset}{rest}")
 }
 
+/// The pieces `AppendTo` uses for a schema with delta events.
+const APPEND_TO_DELTA_NEEDS: &[Piece] = &[
+    Piece::Header,
+    Piece::HeaderBits,
+    Piece::HeaderCursor,
+    Piece::HeaderLimit,
+    Piece::HeaderTop,
+    Piece::HeaderInstances,
+    Piece::HeaderMark,
+    Piece::HeaderEnd,
+    Piece::Gap,
+    Piece::StreamInstanceLists,
+    Piece::StreamInstances,
+    Piece::DeltaSent,
+    Piece::Full,
+];
+
+/// Every piece, in the order they are declared.
+static SPECS: [PieceSpec; 60] = [
+    row(Piece::Header, "HEADER", &[], Compile::Interpreted, Body::Number(|_| HEADER_BYTES)),
+    row(
+        Piece::HeaderBits,
+        "HEADER_BITS",
+        &[Piece::Header],
+        Compile::Interpreted,
+        Body::Luau(
+            "local HEADER_BITS = HEADER * 8
+",
+        ),
+    ),
+    row(Piece::HeaderCursor, "HEADER_CURSOR", &[], Compile::Interpreted, Body::Number(|_| HEADER_CURSOR)),
+    row(Piece::HeaderLimit, "HEADER_LIMIT", &[], Compile::Interpreted, Body::Number(|_| HEADER_LIMIT)),
+    row(Piece::HeaderTop, "HEADER_TOP", &[], Compile::Interpreted, Body::Number(|_| HEADER_TOP)),
+    row(Piece::HeaderInstances, "HEADER_INSTANCES", &[], Compile::Interpreted, Body::Number(|_| HEADER_INSTANCES)),
+    row(Piece::HeaderMark, "HEADER_MARK", &[], Compile::Interpreted, Body::Number(|_| HEADER_MARK)),
+    row(Piece::HeaderEnd, "HEADER_END", &[], Compile::Interpreted, Body::Number(|_| HEADER_END)),
+    row(Piece::EndSlack, "END_SLACK", &[], Compile::Interpreted, Body::Number(|_| END_SLACK)),
+    row(Piece::Gap, "GAP", &[], Compile::Interpreted, Body::Number(|settings| settings.gap)),
+    row(Piece::ReadPad, "READ_PAD", &[], Compile::Interpreted, Body::Number(|settings| settings.read_pad)),
+    row(Piece::Sender, "SENDER", &[], Compile::Interpreted, Body::Number(|settings| settings.sender)),
+    row(Piece::Empty, "EMPTY", &[], Compile::Interpreted, Body::Luau("local EMPTY = buffer.create(0)\n")),
+    row(
+        Piece::ReadScratch,
+        "READ_SCRATCH",
+        &[],
+        Compile::Interpreted,
+        Body::Luau("local READ_SCRATCH = buffer.create(1024)\n"),
+    ),
+    row(Piece::KeptScratchFrame, "KEPT_SCRATCH_FRAME", &[], Compile::Interpreted, Body::Number(|_| KEPT_SCRATCH_FRAME)),
+    row(
+        Piece::StreamInstanceLists,
+        "STREAM_INSTANCES",
+        &[],
+        Compile::Interpreted,
+        Body::Luau(
+            "local STREAM_INSTANCES: { [Stream]: { any } } = setmetatable({} :: { [Stream]: { any } }, { __mode = \"k\" })
+",
+        ),
+    ),
+    // What each stream last sent of each delta event, by event name then field name.
+    row(
+        Piece::DeltaSent,
+        "DELTA_SENT",
+        &[],
+        Compile::Interpreted,
+        Body::Luau(
+            "local DELTA_SENT: { [Stream]: { [string]: { [string]: any } } } =
+	setmetatable({} :: { [Stream]: { [string]: { [string]: any } } }, { __mode = \"k\" })
+",
+        ),
+    ),
+    // What each sender's last message of each delta event held: by player on the
+    // server, under `true` on a client.
+    row(
+        Piece::DeltaKept,
+        "DELTA_KEPT",
+        &[],
+        Compile::Interpreted,
+        Body::Luau("local DELTA_KEPT: { [any]: { [string]: { [string]: any } } } = {}\n"),
+    ),
+    // The words of flags a delta event's writer made for its lists that may go by item.
+    row(
+        Piece::DeltaWords,
+        "DELTA_WORDS",
+        &[],
+        Compile::Interpreted,
+        Body::Luau("local DELTA_WORDS: { number } = {}\n"),
+    ),
+    // Drops what a player that left last sent of the delta events.
+    row(
+        Piece::Forget,
+        "Forget",
+        &[Piece::DeltaKept],
+        Compile::Interpreted,
+        Body::Luau("local function Forget(Player: Player)\n\tDELTA_KEPT[Player] = nil\nend\n"),
+    ),
+    row(
+        Piece::OnFull,
+        "OnFull",
+        &[],
+        Compile::Interpreted,
+        Body::Luau("local OnFull: ((Stream: Stream) -> ())? = nil\n"),
+    ),
+    row(
+        Piece::NewStream,
+        "NewStream",
+        &[
+            Piece::Header,
+            Piece::HeaderBits,
+            Piece::HeaderCursor,
+            Piece::HeaderLimit,
+            Piece::HeaderTop,
+            Piece::HeaderInstances,
+            Piece::HeaderMark,
+            Piece::HeaderEnd,
+            Piece::EndSlack,
+        ],
+        Compile::Interpreted,
+        Body::Luau(include_str!("templates/new_stream.luau")),
+    ),
+    row(
+        Piece::SetOnFull,
+        "SetOnFull",
+        &[Piece::OnFull],
+        Compile::Interpreted,
+        Body::Luau(include_str!("templates/set_on_full.luau")),
+    ),
+    row(
+        Piece::IsEmpty,
+        "IsEmpty",
+        &[Piece::HeaderBits, Piece::HeaderCursor, Piece::HeaderTop, Piece::HeaderEnd],
+        Compile::Native,
+        Body::Luau(include_str!("templates/is_empty.luau")),
+    ),
+    row(
+        Piece::Finish,
+        "Finish",
+        &[
+            Piece::Header,
+            Piece::HeaderBits,
+            Piece::HeaderCursor,
+            Piece::HeaderLimit,
+            Piece::HeaderTop,
+            Piece::HeaderInstances,
+            Piece::HeaderMark,
+            Piece::HeaderEnd,
+            Piece::EndSlack,
+            Piece::StreamInstanceLists,
+        ],
+        Compile::Native,
+        Body::Luau(include_str!("templates/finish.luau")),
+    ),
+    row(
+        Piece::Fits,
+        "Fits",
+        &[Piece::Gap, Piece::HeaderCursor, Piece::HeaderLimit, Piece::HeaderTop],
+        Compile::Interpreted,
+        Body::Luau(include_str!("templates/fits.luau")),
+    ),
+    row(
+        Piece::StreamCapacity,
+        "StreamCapacity",
+        &[Piece::Header, Piece::EndSlack],
+        Compile::Interpreted,
+        Body::Luau(include_str!("templates/stream_capacity.luau")),
+    ),
+    row(
+        Piece::StreamFullMessage,
+        "StreamFullMessage",
+        &[Piece::StreamCapacity],
+        Compile::Interpreted,
+        Body::Luau(include_str!("templates/stream_full_message.luau")),
+    ),
+    row(
+        Piece::CannotFitMessage,
+        "CannotFitMessage",
+        &[Piece::StreamCapacity],
+        Compile::Interpreted,
+        Body::Luau(include_str!("templates/cannot_fit_message.luau")),
+    ),
+    row(
+        Piece::Full,
+        "Full",
+        &[Piece::Sender, Piece::OnFull, Piece::IsEmpty, Piece::Fits, Piece::StreamFullMessage, Piece::CannotFitMessage],
+        Compile::Interpreted,
+        Body::Luau(include_str!("templates/full.luau")),
+    ),
+    row(
+        Piece::BroadcastScratch,
+        "BROADCAST",
+        &[],
+        Compile::Interpreted,
+        Body::Luau("local BROADCAST = buffer.create(0)\n"),
+    ),
+    row(
+        Piece::Broadcast,
+        "Broadcast",
+        &[
+            Piece::HeaderBits,
+            Piece::HeaderCursor,
+            Piece::HeaderLimit,
+            Piece::HeaderTop,
+            Piece::HeaderInstances,
+            Piece::HeaderMark,
+            Piece::EndSlack,
+            Piece::StreamCapacity,
+            Piece::NewStream,
+            Piece::BroadcastScratch,
+        ],
+        Compile::Native,
+        Body::Luau(include_str!("templates/broadcast.luau")),
+    ),
+    row(
+        Piece::Overflow,
+        "Overflow",
+        &[Piece::Sender, Piece::OnFull, Piece::IsEmpty, Piece::StreamFullMessage, Piece::CannotFitMessage],
+        Compile::Interpreted,
+        Body::Luau(include_str!("templates/overflow.luau")),
+    ),
+    row(
+        Piece::StreamInstances,
+        "StreamInstances",
+        &[Piece::StreamInstanceLists],
+        Compile::Interpreted,
+        Body::Luau(include_str!("templates/stream_instances.luau")),
+    ),
+    row(
+        Piece::AppendTo,
+        "AppendTo",
+        &[
+            Piece::Header,
+            Piece::HeaderBits,
+            Piece::HeaderCursor,
+            Piece::HeaderLimit,
+            Piece::HeaderTop,
+            Piece::HeaderInstances,
+            Piece::HeaderMark,
+            Piece::HeaderEnd,
+            Piece::Gap,
+            Piece::StreamInstanceLists,
+            Piece::StreamInstances,
+            Piece::Full,
+        ],
+        Compile::Native,
+        Body::Luau(include_str!("templates/append_to.luau")),
+    ),
+    row(
+        Piece::EmptyList,
+        "EMPTY_LIST",
+        &[],
+        Compile::Interpreted,
+        Body::Luau("local EMPTY_LIST: { any } = table.freeze({} :: { any })\n"),
+    ),
+    row(
+        Piece::EmptyHandle,
+        "EMPTY_HANDLE",
+        &[],
+        Compile::Interpreted,
+        Body::Luau("local EMPTY_HANDLE = InstanceHandle.new(nil)\n"),
+    ),
+    row(
+        Piece::Handles,
+        "HANDLES",
+        &[],
+        Compile::Interpreted,
+        Body::Luau(
+            "local HANDLES: { [any]: InstanceHandle } = setmetatable({} :: { [any]: InstanceHandle }, { __mode = \"k\" })
+",
+        ),
+    ),
+    row(
+        Piece::HandleFor,
+        "HandleFor",
+        &[Piece::EmptyHandle, Piece::Handles],
+        Compile::Interpreted,
+        Body::Luau(include_str!("templates/handle_for.luau")),
+    ),
+    row(Piece::WindowBits, "WINDOW_BITS", &[], Compile::Interpreted, Body::Number(|_| WINDOW_BITS)),
+    row(Piece::AppendBits, "AppendBits", &[], Compile::Native, Body::Luau(include_str!("templates/append_bits.luau"))),
+    row(
+        Piece::WriteCoded,
+        "WriteCoded",
+        &[Piece::WindowBits, Piece::AppendBits],
+        Compile::Native,
+        Body::Luau(include_str!("templates/write_coded.luau")),
+    ),
+    row(Piece::Peek, "Peek", &[], Compile::Native, Body::Luau(include_str!("templates/peek.luau"))),
+    row(
+        Piece::ReadCoded,
+        "ReadCoded",
+        &[Piece::WindowBits, Piece::Peek],
+        Compile::Native,
+        Body::Luau(include_str!("templates/read_coded.luau")),
+    ),
+    row(
+        Piece::HalfSqrt2,
+        "HALF_SQRT2",
+        &[],
+        Compile::Interpreted,
+        Body::Luau("local HALF_SQRT2 = 0.7071067811865476\n"),
+    ),
+    row(Piece::Sqrt2, "SQRT2", &[], Compile::Interpreted, Body::Luau("local SQRT2 = 1.4142135623730951\n")),
+    row(
+        Piece::PackCFrame,
+        "PackCFrame",
+        &[Piece::Sqrt2],
+        Compile::Native,
+        Body::Luau(include_str!("templates/pack_cframe.luau")),
+    ),
+    row(
+        Piece::UnpackRotation,
+        "UnpackRotation",
+        &[Piece::HalfSqrt2, Piece::Sqrt2],
+        Compile::Native,
+        Body::Luau(include_str!("templates/unpack_rotation.luau")),
+    ),
+    row(Piece::PackUnit, "PackUnit", &[], Compile::Native, Body::Luau(include_str!("templates/pack_unit.luau"))),
+    row(Piece::UnpackUnit, "UnpackUnit", &[], Compile::Native, Body::Luau(include_str!("templates/unpack_unit.luau"))),
+    row(Piece::PackAscii, "PackAscii", &[], Compile::Native, Body::Luau(include_str!("templates/pack_ascii.luau"))),
+    row(
+        Piece::AsciiScratch,
+        "ASCII_SCRATCH",
+        &[],
+        Compile::Interpreted,
+        Body::Luau("local ASCII_SCRATCH = buffer.create(64)\n"),
+    ),
+    row(
+        Piece::UnpackAscii,
+        "UnpackAscii",
+        &[Piece::AsciiScratch],
+        Compile::Native,
+        Body::Luau(include_str!("templates/unpack_ascii.luau")),
+    ),
+    row(Piece::FloatBits, "FLOAT_BITS", &[], Compile::Interpreted, Body::Luau("local FLOAT_BITS = buffer.create(8)\n")),
+    row(
+        Piece::FloatToBits32,
+        "FloatToBits32",
+        &[Piece::FloatBits],
+        Compile::Native,
+        Body::Luau(include_str!("templates/float_to_bits_32.luau")),
+    ),
+    row(
+        Piece::BitsToFloat32,
+        "BitsToFloat32",
+        &[Piece::FloatBits],
+        Compile::Native,
+        Body::Luau(include_str!("templates/bits_to_float_32.luau")),
+    ),
+    row(
+        Piece::FloatToBits64,
+        "FloatToBits64",
+        &[Piece::FloatBits],
+        Compile::Native,
+        Body::Luau(include_str!("templates/float_to_bits_64.luau")),
+    ),
+    row(
+        Piece::BitsToFloat64,
+        "BitsToFloat64",
+        &[Piece::FloatBits],
+        Compile::Native,
+        Body::Luau(include_str!("templates/bits_to_float_64.luau")),
+    ),
+    row(
+        Piece::MapTemplates,
+        "MAP_TEMPLATES",
+        &[],
+        Compile::Interpreted,
+        Body::Luau(include_str!("templates/map_templates.luau")),
+    ),
+    row(Piece::BoolRows, "BOOL_ROWS", &[], Compile::Interpreted, Body::Luau(include_str!("templates/bool_rows.luau"))),
+];
+
+// `Pieces` holds one bit for each piece.
+const _: () = assert!(SPECS.len() <= u64::BITS as usize);
+
 impl Piece {
     /// Every piece, in the order they are declared.
-    pub const ALL: [Piece; 48] = [
-        Piece::Header,
-        Piece::HeaderBits,
-        Piece::Gap,
-        Piece::ReadPad,
-        Piece::Sender,
-        Piece::Empty,
-        Piece::ReadScratch,
-        Piece::StreamInstanceLists,
-        Piece::DeltaSent,
-        Piece::DeltaKept,
-        Piece::DeltaWords,
-        Piece::Forget,
-        Piece::OnFull,
-        Piece::NewStream,
-        Piece::SetOnFull,
-        Piece::IsEmpty,
-        Piece::Finish,
-        Piece::Fits,
-        Piece::Full,
-        Piece::BroadcastScratch,
-        Piece::Broadcast,
-        Piece::Overflow,
-        Piece::AppendTo,
-        Piece::EmptyList,
-        Piece::EmptyHandle,
-        Piece::Handles,
-        Piece::NewHandle,
-        Piece::StreamInstances,
-        Piece::AppendBits,
-        Piece::WriteCoded,
-        Piece::Peek,
-        Piece::ReadCoded,
-        Piece::HalfSqrt2,
-        Piece::Sqrt2,
-        Piece::PackCFrame,
-        Piece::UnpackRotation,
-        Piece::PackUnit,
-        Piece::UnpackUnit,
-        Piece::PackAscii,
-        Piece::AsciiScratch,
-        Piece::UnpackAscii,
-        Piece::FloatBits,
-        Piece::F32Bits,
-        Piece::BitsF32,
-        Piece::F64Bits,
-        Piece::BitsF64,
-        Piece::MapTemplates,
-        Piece::BoolRows,
-    ];
+    pub(crate) fn all() -> impl DoubleEndedIterator<Item = Piece> {
+        SPECS.iter().map(|spec| spec.piece)
+    }
+
+    fn spec(self) -> &'static PieceSpec {
+        &SPECS[self as usize]
+    }
 
     /// The Luau name the piece declares.
-    pub fn name(self) -> &'static str {
-        match self {
-            Piece::Header => "HEADER",
-            Piece::HeaderBits => "HEADER_BITS",
-            Piece::Gap => "GAP",
-            Piece::ReadPad => "READ_PAD",
-            Piece::Sender => "SENDER",
-            Piece::Empty => "EMPTY",
-            Piece::ReadScratch => "READ_SCRATCH",
-            Piece::StreamInstanceLists => "STREAM_INSTANCES",
-            Piece::DeltaSent => "DELTA_SENT",
-            Piece::DeltaKept => "DELTA_KEPT",
-            Piece::DeltaWords => "DELTA_WORDS",
-            Piece::Forget => "Forget",
-            Piece::OnFull => "OnFull",
-            Piece::NewStream => "NewStream",
-            Piece::SetOnFull => "SetOnFull",
-            Piece::IsEmpty => "IsEmpty",
-            Piece::Finish => "Finish",
-            Piece::Fits => "Fits",
-            Piece::Full => "Full",
-            Piece::BroadcastScratch => "BROADCAST",
-            Piece::Broadcast => "Broadcast",
-            Piece::Overflow => "Overflow",
-            Piece::AppendTo => "AppendTo",
-            Piece::EmptyList => "EMPTY_LIST",
-            Piece::EmptyHandle => "EMPTY_HANDLE",
-            Piece::Handles => "HANDLES",
-            Piece::NewHandle => "NewHandle",
-            Piece::StreamInstances => "StreamInstances",
-            Piece::AppendBits => "AppendBits",
-            Piece::WriteCoded => "WriteCoded",
-            Piece::Peek => "Peek",
-            Piece::ReadCoded => "ReadCoded",
-            Piece::HalfSqrt2 => "HALF_SQRT2",
-            Piece::Sqrt2 => "SQRT2",
-            Piece::PackCFrame => "PackCFrame",
-            Piece::UnpackRotation => "UnpackRotation",
-            Piece::PackUnit => "PackUnit",
-            Piece::UnpackUnit => "UnpackUnit",
-            Piece::PackAscii => "PackAscii",
-            Piece::AsciiScratch => "ASCII_SCRATCH",
-            Piece::UnpackAscii => "UnpackAscii",
-            Piece::FloatBits => "FLOAT_BITS",
-            Piece::F32Bits => "F32Bits",
-            Piece::BitsF32 => "BitsF32",
-            Piece::F64Bits => "F64Bits",
-            Piece::BitsF64 => "BitsF64",
-            Piece::MapTemplates => "MAP_TEMPLATES",
-            Piece::BoolRows => "BOOL_ROWS",
-        }
+    pub(crate) fn name(self) -> &'static str {
+        self.spec().name
     }
 
     /// The pieces this one's Luau uses, each declared before it.
     fn needs(self, settings: &PieceSettings) -> &'static [Piece] {
-        match self {
-            Piece::NewStream => &[Piece::Header, Piece::HeaderBits],
-            Piece::SetOnFull => &[Piece::OnFull],
-            Piece::IsEmpty => &[Piece::HeaderBits],
-            Piece::Finish => &[Piece::Header, Piece::HeaderBits, Piece::StreamInstanceLists],
-            Piece::Fits => &[Piece::Gap],
-            Piece::Full => &[Piece::Header, Piece::Sender, Piece::OnFull, Piece::IsEmpty, Piece::Fits],
-            Piece::Broadcast => &[Piece::Header, Piece::HeaderBits, Piece::NewStream, Piece::BroadcastScratch],
-            Piece::Overflow => &[Piece::Header, Piece::Sender, Piece::OnFull, Piece::IsEmpty],
-            Piece::AppendTo if settings.delta => &[
-                Piece::Header,
-                Piece::HeaderBits,
-                Piece::Gap,
-                Piece::StreamInstanceLists,
-                Piece::DeltaSent,
-                Piece::Full,
-            ],
-            Piece::AppendTo => &[Piece::Header, Piece::HeaderBits, Piece::Gap, Piece::StreamInstanceLists, Piece::Full],
-            Piece::NewHandle => &[Piece::EmptyHandle, Piece::Handles],
-            Piece::StreamInstances => &[Piece::StreamInstanceLists],
-            Piece::Forget => &[Piece::DeltaKept],
-            Piece::WriteCoded => &[Piece::AppendBits],
-            Piece::ReadCoded => &[Piece::Peek],
-            Piece::PackCFrame => &[Piece::Sqrt2],
-            Piece::UnpackRotation => &[Piece::HalfSqrt2, Piece::Sqrt2],
-            Piece::UnpackAscii => &[Piece::AsciiScratch],
-            Piece::F32Bits | Piece::BitsF32 | Piece::F64Bits | Piece::BitsF64 => &[Piece::FloatBits],
-            Piece::Header
-            | Piece::HeaderBits
-            | Piece::Gap
-            | Piece::ReadPad
-            | Piece::Sender
-            | Piece::Empty
-            | Piece::ReadScratch
-            | Piece::StreamInstanceLists
-            | Piece::DeltaSent
-            | Piece::DeltaKept
-            | Piece::DeltaWords
-            | Piece::OnFull
-            | Piece::BroadcastScratch
-            | Piece::EmptyList
-            | Piece::EmptyHandle
-            | Piece::Handles
-            | Piece::AppendBits
-            | Piece::Peek
-            | Piece::HalfSqrt2
-            | Piece::Sqrt2
-            | Piece::PackUnit
-            | Piece::UnpackUnit
-            | Piece::PackAscii
-            | Piece::AsciiScratch
-            | Piece::FloatBits
-            | Piece::MapTemplates
-            | Piece::BoolRows => &[],
-        }
+        if self == Piece::AppendTo && settings.delta { APPEND_TO_DELTA_NEEDS } else { self.spec().needs }
     }
 
-    /// How Luau runs the piece, if it is a function: natively when a message's writing or
-    /// reading passes through it, interpreted when it only sets up a stream or reports an error.
-    /// The coded count functions run only for a count past a few thousand, but are native.
-    ///
-    /// Measured: interpreted, a long count took five times as long to read or write (180
-    /// against 37 ns).
+    /// How Luau runs the piece, if it is a function.
     fn compile(self) -> Compile {
-        match self {
-            Piece::IsEmpty
-            | Piece::Finish
-            | Piece::Broadcast
-            | Piece::AppendTo
-            | Piece::AppendBits
-            | Piece::WriteCoded
-            | Piece::Peek
-            | Piece::ReadCoded
-            | Piece::PackCFrame
-            | Piece::UnpackRotation
-            | Piece::PackUnit
-            | Piece::UnpackUnit
-            | Piece::PackAscii
-            | Piece::UnpackAscii
-            | Piece::F32Bits
-            | Piece::BitsF32
-            | Piece::F64Bits
-            | Piece::BitsF64 => Compile::Native,
-            Piece::Header
-            | Piece::HeaderBits
-            | Piece::Gap
-            | Piece::ReadPad
-            | Piece::Sender
-            | Piece::Empty
-            | Piece::ReadScratch
-            | Piece::StreamInstanceLists
-            | Piece::DeltaSent
-            | Piece::DeltaKept
-            | Piece::DeltaWords
-            | Piece::Forget
-            | Piece::OnFull
-            | Piece::NewStream
-            | Piece::SetOnFull
-            | Piece::Fits
-            | Piece::Full
-            | Piece::BroadcastScratch
-            | Piece::Overflow
-            | Piece::EmptyList
-            | Piece::EmptyHandle
-            | Piece::Handles
-            | Piece::NewHandle
-            | Piece::StreamInstances
-            | Piece::HalfSqrt2
-            | Piece::Sqrt2
-            | Piece::AsciiScratch
-            | Piece::FloatBits
-            | Piece::MapTemplates
-            | Piece::BoolRows => Compile::Interpreted,
-        }
+        self.spec().compile
     }
 
     fn text(self, settings: &PieceSettings) -> Text {
-        match self {
-            Piece::Gap => Text::Number(settings.gap),
-            Piece::ReadPad => Text::Number(settings.read_pad),
-            Piece::Sender => Text::Number(settings.sender),
-            Piece::Header => Text::luau("local HEADER = 24\n"),
-            Piece::HeaderBits => Text::luau("local HEADER_BITS = 192\n"),
-            Piece::Empty => Text::luau("local EMPTY = buffer.create(0)\n"),
-            Piece::ReadScratch => Text::luau("local READ_SCRATCH = buffer.create(1024)\n"),
-            Piece::StreamInstanceLists => Text::luau(
-                "local STREAM_INSTANCES: { [Stream]: { any } } = setmetatable({}, { __mode = \"k\" }) :: any\n",
-            ),
-            // What each stream last sent of each delta event, by event name then field name.
-            Piece::DeltaSent => Text::luau(
-                "local DELTA_SENT: { [Stream]: { [string]: { [string]: any } } } = setmetatable({}, { __mode = \"k\" }) :: any\n",
-            ),
-            // What each sender's last message of each delta event held: by player on the
-            // server, under `true` on a client.
-            Piece::DeltaKept => Text::luau("local DELTA_KEPT: { [any]: { [string]: { [string]: any } } } = {}\n"),
-            // The words of flags a delta event's writer made for its lists that may go by item.
-            Piece::DeltaWords => Text::luau("local DELTA_WORDS: { number } = {}\n"),
-            // Drops what a player that left last sent of the delta events.
-            Piece::Forget => Text::luau("local function Forget(Player: any)\n\tDELTA_KEPT[Player] = nil\nend\n"),
-            Piece::OnFull => Text::luau("local OnFull: ((Stream: Stream) -> ())? = nil\n"),
-            Piece::NewStream => Text::luau(include_str!("templates/new_stream.luau")),
-            Piece::SetOnFull => Text::luau(include_str!("templates/set_on_full.luau")),
-            Piece::IsEmpty => Text::luau(include_str!("templates/is_empty.luau")),
-            Piece::Finish => Text::luau(include_str!("templates/finish.luau")),
-            Piece::Fits => Text::luau(include_str!("templates/fits.luau")),
-            Piece::Full => Text::luau(include_str!("templates/full.luau")),
-            Piece::BroadcastScratch => Text::luau("local BROADCAST = buffer.create(0)\n"),
-            Piece::Broadcast => Text::luau(include_str!("templates/broadcast.luau")),
-            Piece::Overflow => Text::luau(include_str!("templates/overflow.luau")),
-            Piece::AppendTo if settings.delta => Text::Luau(Cow::Owned(append_to_resetting_delta())),
-            Piece::AppendTo => Text::luau(include_str!("templates/append_to.luau")),
-            Piece::EmptyList => Text::luau("local EMPTY_LIST: { any } = table.freeze({} :: { any })\n"),
-            Piece::EmptyHandle => Text::luau("local EMPTY_HANDLE = InstanceHandle.new(nil)\n"),
-            Piece::Handles => {
-                Text::luau("local HANDLES: { [any]: InstanceHandle } = setmetatable({}, { __mode = \"k\" }) :: any\n")
+        match self.spec().body {
+            Body::Number(number) => Text::Number(number(settings)),
+            Body::Luau(_) if self == Piece::AppendTo && settings.delta => {
+                Text::Luau(Cow::Owned(append_to_resetting_delta()))
             }
-            Piece::NewHandle => Text::luau(include_str!("templates/new_handle.luau")),
-            Piece::StreamInstances => Text::luau(include_str!("templates/stream_instances.luau")),
-            Piece::AppendBits => Text::luau(include_str!("templates/append_bits.luau")),
-            Piece::WriteCoded => Text::luau(include_str!("templates/write_coded.luau")),
-            Piece::Peek => Text::luau(include_str!("templates/peek.luau")),
-            Piece::ReadCoded => Text::luau(include_str!("templates/read_coded.luau")),
-            Piece::HalfSqrt2 => Text::luau("local HALF_SQRT2 = 0.7071067811865476\n"),
-            Piece::Sqrt2 => Text::luau("local SQRT2 = 1.4142135623730951\n"),
-            Piece::PackCFrame => Text::luau(include_str!("templates/pack_cframe.luau")),
-            Piece::UnpackRotation => Text::luau(include_str!("templates/unpack_rotation.luau")),
-            Piece::PackUnit => Text::luau(include_str!("templates/pack_unit.luau")),
-            Piece::UnpackUnit => Text::luau(include_str!("templates/unpack_unit.luau")),
-            Piece::PackAscii => Text::luau(include_str!("templates/pack_ascii.luau")),
-            Piece::AsciiScratch => Text::luau("local ASCII_SCRATCH = buffer.create(64)\n"),
-            Piece::UnpackAscii => Text::luau(include_str!("templates/unpack_ascii.luau")),
-            Piece::FloatBits => Text::luau("local FLOAT_BITS = buffer.create(8)\n"),
-            Piece::F32Bits => Text::luau(include_str!("templates/f32_bits.luau")),
-            Piece::BitsF32 => Text::luau(include_str!("templates/bits_f32.luau")),
-            Piece::F64Bits => Text::luau(include_str!("templates/f64_bits.luau")),
-            Piece::BitsF64 => Text::luau(include_str!("templates/bits_f64.luau")),
-            Piece::MapTemplates => Text::luau(include_str!("templates/map_templates.luau")),
-            Piece::BoolRows => Text::luau(include_str!("templates/bool_rows.luau")),
+            Body::Luau(text) => Text::Luau(Cow::Borrowed(text)),
         }
     }
 }
 
 /// A set of pieces.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Pieces(u64);
+pub(crate) struct Pieces(u64);
 
 impl Pieces {
-    pub fn with(self, piece: Piece) -> Pieces {
+    /// These pieces and `piece`.
+    #[must_use]
+    pub(crate) fn with(self, piece: Piece) -> Pieces {
         Pieces(self.0 | (1 << piece as u32))
     }
 
-    pub fn contains(self, piece: Piece) -> bool {
+    /// Whether `piece` is in the set.
+    pub(crate) fn contains(self, piece: Piece) -> bool {
         self.0 & (1 << piece as u32) != 0
     }
 
     /// Whether code that used these pieces writes into a stream, and calls `OnFull` when it
     /// fills: what `SetOnFull` sets is used only then.
-    pub fn fills_streams(self) -> bool {
+    pub(crate) fn fills_streams(self) -> bool {
         self.contains(Piece::Full) || self.contains(Piece::Overflow)
     }
 
@@ -474,7 +715,7 @@ impl Pieces {
         // A piece's needs come before it, so going backwards meets a needed piece only after
         // everything that needs it.
         let mut pieces = self;
-        for piece in Piece::ALL.into_iter().rev() {
+        for piece in Piece::all().rev() {
             if pieces.contains(piece) {
                 for needed in piece.needs(settings) {
                     pieces = pieces.with(*needed);
@@ -487,11 +728,11 @@ impl Pieces {
 
 /// The statements that declare `used` and the pieces it needs, in order: a blank line around
 /// each piece longer than a line.
-pub fn declare<'a>(ast: &Ast<'a>, used: Pieces, settings: &PieceSettings) -> Vec<Stmt<'a>> {
+pub(crate) fn declare<'a>(ast: &Ast<'a>, used: Pieces, settings: &PieceSettings) -> Vec<Stmt<'a>> {
     let used = used.with_needs(settings);
     let mut out = Vec::new();
     let mut was_long = false;
-    for piece in Piece::ALL.into_iter().filter(|piece| used.contains(*piece)) {
+    for piece in Piece::all().filter(|piece| used.contains(*piece)) {
         let (statement, long) = match piece.text(settings) {
             Text::Luau(text) if piece.compile() == Compile::Native => {
                 (Stmt::Verbatim(format!("@native\n{text}").into()), true)
@@ -555,23 +796,22 @@ mod tests {
 
     #[test]
     fn every_piece_is_listed_once_in_order() {
-        for (index, piece) in Piece::ALL.into_iter().enumerate() {
-            assert_eq!(piece as usize, index, "{piece:?} is out of place in Piece::ALL");
+        for (index, piece) in Piece::all().enumerate() {
+            assert_eq!(piece as usize, index, "{piece:?} is out of place in SPECS");
         }
     }
 
     #[test]
     fn a_piece_declares_its_name_and_needs_exactly_the_pieces_its_luau_uses() {
         for settings in [PLAIN, DELTA] {
-            for piece in Piece::ALL {
+            for piece in Piece::all() {
                 let Text::Luau(text) = piece.text(&settings) else { continue };
                 let first = text.lines().next().expect("a piece has text");
                 let declared = first.strip_prefix("local function ").or_else(|| first.strip_prefix("local "));
                 let declared = declared.and_then(|rest| identifiers(rest).next());
                 assert_eq!(declared, Some(piece.name()), "{piece:?} starts by declaring its name");
                 assert!(text.ends_with('\n'), "{piece:?} ends its last line");
-                let mut used: Vec<Piece> = Piece::ALL
-                    .into_iter()
+                let mut used: Vec<Piece> = Piece::all()
                     .filter(|other| *other != piece && identifiers(&code(&text)).any(|word| word == other.name()))
                     .collect();
                 let mut needs = piece.needs(&settings).to_vec();
@@ -585,7 +825,7 @@ mod tests {
     #[test]
     fn only_functions_are_compiled_natively() {
         for settings in [PLAIN, DELTA] {
-            for piece in Piece::ALL.into_iter().filter(|piece| piece.compile() == Compile::Native) {
+            for piece in Piece::all().filter(|piece| piece.compile() == Compile::Native) {
                 let Text::Luau(text) = piece.text(&settings) else { panic!("{piece:?} is a number, not a function") };
                 assert!(text.starts_with("local function "), "{piece:?} is a function, which `@native` can mark");
             }
@@ -612,7 +852,7 @@ mod tests {
     #[test]
     fn a_piece_comes_after_what_it_needs() {
         for settings in [PLAIN, DELTA] {
-            for piece in Piece::ALL {
+            for piece in Piece::all() {
                 for needed in piece.needs(&settings) {
                     assert!((*needed as usize) < piece as usize, "{needed:?} is declared before {piece:?}");
                 }
@@ -627,16 +867,27 @@ mod tests {
         let expected = [
             Piece::Header,
             Piece::HeaderBits,
+            Piece::HeaderCursor,
+            Piece::HeaderLimit,
+            Piece::HeaderTop,
+            Piece::HeaderInstances,
+            Piece::HeaderMark,
+            Piece::HeaderEnd,
+            Piece::EndSlack,
             Piece::Gap,
             Piece::Sender,
             Piece::StreamInstanceLists,
             Piece::OnFull,
             Piece::IsEmpty,
             Piece::Fits,
+            Piece::StreamCapacity,
+            Piece::StreamFullMessage,
+            Piece::CannotFitMessage,
             Piece::Full,
+            Piece::StreamInstances,
             Piece::AppendTo,
         ];
-        let declared: Vec<Piece> = Piece::ALL.into_iter().filter(|piece| all.contains(*piece)).collect();
+        let declared: Vec<Piece> = Piece::all().filter(|piece| all.contains(*piece)).collect();
         assert_eq!(declared, expected);
     }
 }

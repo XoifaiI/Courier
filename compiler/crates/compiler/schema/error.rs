@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use super::{AttributeName, AttributePlace, CALL_ID, MAX_SIZE, MAX_WEIGHT, UNION_TAG};
+use super::{AttributeName, AttributePlace, CALL_ID, MAX_BOUND, MAX_DEGREES, MAX_WEIGHT, MIN_DEGREES, UNION_TAG};
 
 /// A place in a schema. `file` is the file's index among those compiled together. A span
 /// prints as `line:column`; whoever reports it names the file.
@@ -19,6 +19,15 @@ impl fmt::Display for Span {
     }
 }
 
+/// A mistake in schema text and where it was found.
+#[derive(Debug, thiserror::Error)]
+#[error("{span}: {error}")]
+pub struct SchemaFailure {
+    pub span: Span,
+    pub error: SchemaError,
+}
+
+/// What is wrong with a schema's text.
 #[derive(Debug, thiserror::Error)]
 pub enum SchemaError {
     #[error("unexpected character '{0}'")]
@@ -51,9 +60,9 @@ pub enum SchemaError {
     IntRange { min: f64, max: f64 },
     #[error("{kind} needs finite min below max and a step from above 0 to max - min, got {min}..{max}, {step}")]
     QuantizedRange { kind: &'static str, min: f64, max: f64, step: f64 },
-    #[error("an error in degrees must be 0.001 to 45, got {0}")]
+    #[error("an error in degrees must be {MIN_DEGREES} to {MAX_DEGREES}, got {0}")]
     Degrees(f64),
-    #[error("a size needs whole numbers from 0 to {MAX_SIZE} with min at most max, got {min}..{max}")]
+    #[error("a size needs whole numbers from 0 to {MAX_BOUND} with min at most max, got {min}..{max}")]
     Size { min: f64, max: f64 },
     #[error("a type is optional once")]
     OptionalTwice,
@@ -116,4 +125,11 @@ pub enum SchemaError {
     WeightTwice,
     #[error("a weight must be a positive number up to {MAX_WEIGHT}, got {0}")]
     Weight(f64),
+}
+
+impl SchemaError {
+    /// This mistake, found at `span`.
+    pub fn at(self, span: Span) -> SchemaFailure {
+        SchemaFailure { span, error: self }
+    }
 }
