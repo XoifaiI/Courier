@@ -57,6 +57,7 @@ type EventImpl = {
 	AddMiddleware: (self: Event, Middleware: Middleware) -> () -> (),
 	RunMiddlewares: (self: Event, Sender: Player?, Args: Args) -> (Call?, string?),
 	Handle: (self: Event, Handler: (...any) -> (), Sender: Player?, ...any) -> (),
+	HandleThroughMiddlewares: (self: Event, Handler: (...any) -> (), Sender: Player?, ...any) -> (),
 	Respond: (self: Event, Handler: (...any) -> ...any, Sender: Player?, CallId: number, ...any) -> (),
 	HandleInvoke: (self: Event, Handler: any, Sender: Player?, CallId: number, ...any) -> (),
 }

@@ -1,5 +1,10 @@
 --!strict
 
+--[=[
+	ByteNet: fires and listens for each test through ByteNet, for the Throughput and Attack runs.
+	It has no Dict or Strings test, so those are skipped.
+--]=]
+
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 

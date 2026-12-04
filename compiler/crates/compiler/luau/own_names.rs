@@ -2,19 +2,18 @@
 //! table `Weapon_NAMES`, and the locals that hold a message's fields. Each is printed as it is
 //! spelled, unless something else the module uses already has that name: a runtime function,
 //! a fixed local, a temporary, a Luau library, or an earlier symbol spelled alike. Then it
-//! takes the first free `Name_1`, `Name_2` and so on, so a name made from a schema's can never
-//! hide what the generated code calls.
+//! takes the first free `Name_1`, `Name_2` and so on, so a name made from a schema's names can
+//! never hide what the generated code calls.
 //!
 //! Symbols are settled first, in the order they were made, so a field local also stays clear
 //! of every symbol. Other names are collected from everything the module prints except type
 //! text, and from every identifier in its verbatim templates, so a template's names never need
-//! listing by hand. A large module holds millions of names, so one walk finds the fields, from
-//! the parameters and locals that declare them, and every other name is only compared with
-//! the module's own.
+//! listing by hand. One walk finds the fields, from the parameters and locals that declare
+//! them, and every other name is only compared with the module's own.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use super::ast::{Arena, Branch, Expr, Name, Stmt, TypedName};
+use super::ast::{Arena, Branch, Declaration, Expr, Name, Stmt, TypedName};
 
 /// How the module's own names are printed, where that is not as they are spelled.
 pub struct OwnNames<'a> {
@@ -43,7 +42,7 @@ fn temp_shape(name: &str) -> Option<(char, u32)> {
 struct Taken<'o> {
     own: &'o HashSet<&'o str>,
     /// For each first byte, the lengths an own name or one of its numbered names can have:
-    /// most names fail this, and are passed by.
+    /// most names fail this, and are passed by. A length of 63 or more shares one bit.
     lengths: [u64; 256],
     /// The own names shaped like a temporary, such as `S12`, as its letter and number.
     temp_shaped: HashSet<(char, u32)>,
@@ -107,9 +106,9 @@ enum Found<'p, 'a> {
     Template(&'p str),
 }
 
-/// Finds the names of parameters, or of locals declared without values.
-fn typed_names<'p, 'a>(typed: &[TypedName<'a>], each: &mut impl FnMut(Found<'p, 'a>)) {
-    for TypedName { name, .. } in typed {
+/// Finds the names of a function's parameters.
+fn parameter_names<'p, 'a>(parameters: &[TypedName<'a>], each: &mut impl FnMut(Found<'p, 'a>)) {
+    for TypedName { name, .. } in parameters {
         each(Found::Declared(*name));
     }
 }
@@ -124,7 +123,11 @@ fn statements<'p, 'a>(block: &'p [Stmt<'a>], each: &mut impl FnMut(Found<'p, 'a>
                     each(Found::Declared(*name));
                 }
             }
-            Stmt::Declare(declared) => typed_names(declared, each),
+            Stmt::Declare(declared) => {
+                for Declaration { name, .. } in declared {
+                    each(Found::Declared(*name));
+                }
+            }
             Stmt::For { variable: name, from: _, to: _, body } => {
                 each(Found::Declared(*name));
                 statements(body, each);
@@ -135,10 +138,10 @@ fn statements<'p, 'a>(block: &'p [Stmt<'a>], each: &mut impl FnMut(Found<'p, 'a>
                 }
                 statements(body, each);
             }
-            Stmt::Function { name, parameters: declared, body, .. } => {
+            Stmt::Function { name, function } => {
                 each(Found::Declared(*name));
-                typed_names(declared, each);
-                statements(body, each);
+                parameter_names(&function.parameters, each);
+                statements(&function.body, each);
             }
             Stmt::If { branches, otherwise } => {
                 for Branch { body, .. } in branches {
@@ -152,8 +155,7 @@ fn statements<'p, 'a>(block: &'p [Stmt<'a>], each: &mut impl FnMut(Found<'p, 'a>
             Stmt::Verbatim(text) => each(Found::Template(text)),
             Stmt::Assign(..)
             | Stmt::Compound(..)
-            | Stmt::Call(_)
-            | Stmt::CallLines(_)
+            | Stmt::Call { .. }
             | Stmt::Return(_)
             | Stmt::Break
             | Stmt::TypeAlias { .. }
@@ -163,11 +165,11 @@ fn statements<'p, 'a>(block: &'p [Stmt<'a>], each: &mut impl FnMut(Found<'p, 'a>
     }
 }
 
-/// Calls `each` with everything the module `block` finds, in its functions and its own
-/// statements.
+/// Calls `each` for every declared name and template in the arena's function expressions and in
+/// `block`.
 fn walk<'p, 'a>(arena: &'p Arena<'a>, block: &'p [Stmt<'a>], each: &mut impl FnMut(Found<'p, 'a>)) {
     for function in &arena.functions {
-        typed_names(&function.parameters, each);
+        parameter_names(&function.parameters, each);
         statements(&function.body, each);
     }
     statements(block, each);
@@ -216,6 +218,7 @@ impl<'a> OwnNames<'a> {
         }
 
         let mut chosen: HashSet<String> = HashSet::new();
+        // None keeps the spelling `text`; otherwise the first free numbered name.
         let mut choose = |text: &str| -> Option<String> {
             if !taken.names.contains(text) && chosen.insert(text.to_string()) {
                 return None;
@@ -258,7 +261,7 @@ impl<'a> OwnNames<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::luau::{Ast, Compile, TypedName, local};
+    use crate::luau::{Ast, Compile, Function, TypedName, local};
 
     #[test]
     fn a_taken_name_moves_to_the_first_number_nothing_else_uses() {
@@ -266,16 +269,18 @@ mod tests {
         let block = vec![
             Stmt::Verbatim("local Stream_2 = 1".into()),
             Stmt::Function {
-                compile: Compile::Interpreted,
                 name: Name::Fixed("Write"),
-                parameters: vec![
-                    TypedName::new(Name::Fixed("Stream"), "buffer"),
-                    TypedName::new(Name::Field("Stream"), "number"),
-                    TypedName::new(Name::Field("Stream_1"), "number"),
-                    TypedName::new(Name::Field("Kind"), "number"),
-                ],
-                returns: Some("()".into()),
-                body: vec![local(Name::Fixed("Cursor"), ast.name(Name::Field("Kind")))],
+                function: Function::new(
+                    Compile::Interpreted,
+                    vec![
+                        TypedName::new(Name::Fixed("Stream"), "buffer"),
+                        TypedName::new(Name::Field("Stream"), "number"),
+                        TypedName::new(Name::Field("Stream_1"), "number"),
+                        TypedName::new(Name::Field("Kind"), "number"),
+                    ],
+                    Some("()".into()),
+                    vec![local(Name::Fixed("Cursor"), ast.name(Name::Field("Kind")))],
+                ),
             },
         ];
         let arena = ast.finish();
@@ -291,14 +296,13 @@ mod tests {
         let block = vec![
             Stmt::Verbatim("local Kind_1 = 1".into()),
             Stmt::Function {
-                compile: Compile::Interpreted,
                 name: Name::Fixed("Write"),
-                parameters: vec![
-                    TypedName::new(Name::Fixed("Kind"), "number"),
-                    TypedName::new(Name::Field("Kind"), "number"),
-                ],
-                returns: Some("()".into()),
-                body: Vec::new(),
+                function: Function::new(
+                    Compile::Interpreted,
+                    vec![TypedName::new(Name::Fixed("Kind"), "number"), TypedName::new(Name::Field("Kind"), "number")],
+                    Some("()".into()),
+                    Vec::new(),
+                ),
             },
         ];
         let arena = ast.finish();
@@ -309,11 +313,13 @@ mod tests {
     fn a_field_shaped_like_a_temporary_moves_only_when_the_temporary_exists() {
         let ast = Ast::default();
         let block = vec![Stmt::Function {
-            compile: Compile::Interpreted,
             name: Name::Fixed("Write"),
-            parameters: vec![TypedName::new(Name::Field("S12"), "number"), TypedName::new(Name::Field("V3"), "number")],
-            returns: Some("()".into()),
-            body: vec![local(Name::Temp('S', 12), ast.number(0))],
+            function: Function::new(
+                Compile::Interpreted,
+                vec![TypedName::new(Name::Field("S12"), "number"), TypedName::new(Name::Field("V3"), "number")],
+                Some("()".into()),
+                vec![local(Name::Temp('S', 12), ast.number(0))],
+            ),
         }];
         let arena = ast.finish();
         let names = OwnNames::of(&arena, &block);
@@ -333,11 +339,13 @@ mod tests {
         let block = vec![
             Stmt::Verbatim("local function ReadCoded() end".into()),
             Stmt::Function {
-                compile: Compile::Interpreted,
                 name: Name::Symbol(coded),
-                parameters: vec![TypedName::new(Name::Field("ReadA_NAMES"), "number")],
-                returns: Some("()".into()),
-                body: Vec::new(),
+                function: Function::new(
+                    Compile::Interpreted,
+                    vec![TypedName::new(Name::Field("ReadA_NAMES"), "number")],
+                    Some("()".into()),
+                    Vec::new(),
+                ),
             },
         ];
         let arena = ast.finish();

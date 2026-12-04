@@ -1,5 +1,5 @@
-//! Strings and buffers. Their bytes fill the stream from the back: `Top` is where the last
-//! ones start, and `Limit` is how far the bits from the front may go.
+//! Strings and buffers. Their bytes fill the stream from the back: `Top` is where the bytes
+//! written so far start, and `Limit` is how far the bits from the front may go.
 
 use super::read::{ReadContext, Reader};
 use super::write::{Context, Writer};
@@ -8,7 +8,7 @@ use crate::layout::{BytesKind, Count, PathId, ascii_bytes};
 use crate::luau::builtins::{BUFFER_COPY, BUFFER_CREATE, READSTRING, RSHIFT, WRITESTRING};
 use crate::luau::{Ast, Block, ExprId, Name, Stmt, assign, decrease, local, when};
 
-/// The bytes `characters` of ASCII take, as Luau: `ascii_bytes` at run time.
+/// The Luau expression for `ascii_bytes(characters)`, for counts known only at run time.
 fn ascii_length(ast: &Ast, characters: ExprId) -> ExprId {
     ast.floor_div(ast.add(ast.mul(characters, ast.number(7)), ast.number(7)), ast.number(8))
 }
@@ -44,7 +44,7 @@ impl<'a> Writer<'_, '_, 'a> {
             BytesKind::Buffer => ast.invoke(BUFFER_COPY, [self.stream(), at, value, ast.number(0), length]),
             BytesKind::Ascii => panic!("ASCII is packed by `write_bytes`"),
         };
-        Stmt::Call(copy)
+        ast.run(copy)
     }
 
     /// Writes the string, ASCII or buffer at `path`, `total` long, to the back of the stream,
@@ -109,7 +109,7 @@ impl<'a> Reader<'_, '_, 'a> {
         } else {
             length
         };
-        // Already checked for every item at once when the list was validated.
+        // Skipped when the caller has already bounded every item's bytes at once.
         if !context.checked {
             let front = match context.head_end {
                 Some(end) => ast.name(end),
@@ -121,8 +121,8 @@ impl<'a> Reader<'_, '_, 'a> {
         out.push(decrease(ast.fixed("ByteCursor"), bytes));
         match kind {
             BytesKind::String => {
-                // Any bytes, as a Luau string holds: encrypted, compressed or binary text
-                // arrives as it was sent.
+                // Any bytes, as a Luau string holds: encrypted, compressed or binary data
+                // arrives as sent.
                 out.push(local(value, ast.invoke(READSTRING, [self.source(), ast.fixed("ByteCursor"), bytes])));
             }
             BytesKind::Ascii => {
@@ -135,7 +135,7 @@ impl<'a> Reader<'_, '_, 'a> {
                     BUFFER_COPY,
                     [ast.name(value), ast.number(0), self.source(), ast.fixed("ByteCursor"), bytes],
                 );
-                out.push(Stmt::Call(copy));
+                out.push(ast.run(copy));
             }
         }
     }

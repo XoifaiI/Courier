@@ -5,11 +5,16 @@
 //! The order works on atoms: runs of leaves that stay together, such as a double's two words
 //! or a vector's three axes, given by their widths.
 
-/// The widest head whose leaves are ordered. A wider one keeps its fields' order: it may be
-/// written in segments of 16 words (`codegen::message::segments`), and ordering would move values
-/// computed together, such as a CFrame's position and rotation, into different segments, keeping
-/// more of them in locals at once than Luau's 200 allow.
-pub const MAX_ARRANGED_BITS: u32 = 512;
+use super::types::{WORD_BITS, offset_in_word};
+
+/// How many words each segment of a large head covers, at least (`codegen::message::segments`).
+pub const SEGMENT_WORDS: u32 = 16;
+
+/// The widest head whose leaves are ordered: one segment. A wider one keeps its fields' order,
+/// since ordering would move values computed together, such as a CFrame's position and
+/// rotation, into different segments, keeping more of them in locals at once than
+/// `luau::limits::MAX_LOCALS` allows.
+pub const MAX_ARRANGED_BITS: u32 = SEGMENT_WORDS * WORD_BITS;
 
 /// The order to place atoms of these widths in, from bit `offset`, as indices. Each word is
 /// filled in turn. An atom of a word or more starts a word when one starts. Otherwise the
@@ -18,25 +23,25 @@ pub const MAX_ARRANGED_BITS: u32 = 512;
 /// filled as far as it can be, and the narrowest atom left crosses into the next.
 pub fn arrange(widths: &[u32], offset: u32) -> Vec<usize> {
     let mut left: Vec<usize> = (0..widths.len()).collect();
-    let mut out = Vec::with_capacity(widths.len());
+    let mut order = Vec::with_capacity(widths.len());
     let mut position = offset;
     while !left.is_empty() {
-        let room = 32 - position % 32;
+        let room = WORD_BITS - offset_in_word(position);
         let total: u32 = left.iter().map(|&atom| widths[atom]).sum();
         if total <= room {
             // The rest fits in this word: widest first from a word's start, else narrowest
             // first, so they end on its end.
-            let narrowest_first = room < 32;
+            let narrowest_first = room < WORD_BITS;
             left.sort_by_key(|&atom| if narrowest_first { widths[atom] } else { u32::MAX - widths[atom] });
-            out.extend(left);
+            order.extend(left);
             break;
         }
-        if room == 32
-            && let Some(at) = left.iter().position(|&atom| widths[atom] >= 32)
+        if room == WORD_BITS
+            && let Some(at) = left.iter().position(|&atom| widths[atom] >= WORD_BITS)
         {
             let atom = left.remove(at);
             position += widths[atom];
-            out.push(atom);
+            order.push(atom);
             continue;
         }
         let mut fill = fullest_fill(widths, &left, room);
@@ -44,15 +49,17 @@ pub fn arrange(widths: &[u32], offset: u32) -> Vec<usize> {
         fill.sort_by_key(|&atom| widths[atom]);
         left.retain(|atom| !fill.contains(atom));
         position += filled;
-        out.extend(fill);
+        order.extend(fill);
         if filled < room {
-            let at = (0..left.len()).min_by_key(|&at| widths[left[at]]).expect("atoms are left past the room");
+            let at = (0..left.len())
+                .min_by_key(|&at| widths[left[at]])
+                .expect("the atoms left take more than the room, so the fill left one over");
             let atom = left.remove(at);
             position += widths[atom];
-            out.push(atom);
+            order.push(atom);
         }
     }
-    out
+    order
 }
 
 /// The atoms of `left` that fill as much of `room` bits as they can, preferring wider atoms,
@@ -84,6 +91,7 @@ fn fullest_fill(widths: &[u32], left: &[usize], room: u32) -> Vec<usize> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::types::word_of;
     use super::*;
 
     /// How many word boundaries the atoms cross, placed in `order` from `offset`, counting an
@@ -94,8 +102,12 @@ mod tests {
         for &atom in order {
             let width = widths[atom];
             let end = position + width - 1;
-            let whole = if width >= 32 && position.is_multiple_of(32) { width.div_ceil(32) - 1 } else { 0 };
-            crossed += end / 32 - position / 32 - whole;
+            let whole = if width >= WORD_BITS && position.is_multiple_of(WORD_BITS) {
+                width.div_ceil(WORD_BITS) - 1
+            } else {
+                0
+            };
+            crossed += word_of(end) - word_of(position) - whole;
             position += width;
         }
         crossed

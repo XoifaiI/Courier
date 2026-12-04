@@ -16,7 +16,7 @@ impl Schema<'_> {
     }
 
     /// Writes the declared types in the order declared, then the events, then the functions, one
-    /// declaration a line.
+    /// declaration per line.
     fn write(&self, out: &mut String) -> fmt::Result {
         for declaration in &self.declarations {
             self.write_declaration(out, *declaration)?;
@@ -188,7 +188,7 @@ fn write_bytes_type(out: &mut String, built_in: BuiltInType, bounds: Bounds) -> 
     Ok(())
 }
 
-/// Count bounds as written in brackets: `4`, `..4` or `2..4`; nothing when unbounded.
+/// Count bounds as written inside `[]` or `()`: `4`, `..4` or `2..4`; nothing when unbounded.
 struct BoundsText(Bounds);
 
 impl fmt::Display for BoundsText {

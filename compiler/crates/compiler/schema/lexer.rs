@@ -1,9 +1,10 @@
 //! Splits schema text into tokens, each with the line and column it starts at. `--` starts a
-//! comment that runs to the end of the line. Columns count bytes from the start of the line.
+//! comment that runs to the end of the line. Columns count bytes, from 1.
 
 use super::keyword::Keyword;
-use crate::error::{SchemaError, Span};
+use super::{SchemaError, Span};
 
+/// One piece of schema text.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Token<'s> {
     /// A word of letters, digits and `_` that does not start with a digit, and is not a keyword.
@@ -41,11 +42,12 @@ impl<'s> Token<'s> {
     }
 }
 
-/// A token and where it starts.
+/// A token, where it starts, and how many bytes of the source it takes (none for the end).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpannedToken<'s> {
     pub token: Token<'s>,
     pub span: Span,
+    pub length: u32,
 }
 
 /// Tried before numbers, so `->` is not read as a minus sign.
@@ -63,6 +65,7 @@ pub fn tokenize(source: &str) -> Result<Vec<SpannedToken<'_>>, (Span, SchemaErro
 /// A character no token starts with, or a number that does not parse (a lone `-`).
 pub fn tokenize_file(source: &str, file: u32) -> Result<Vec<SpannedToken<'_>>, (Span, SchemaError)> {
     let bytes = source.as_bytes();
+    // About one token per four bytes.
     let mut tokens = Vec::with_capacity(source.len() / 4);
     let mut index = 0;
     let mut line = 1;
@@ -84,30 +87,45 @@ pub fn tokenize_file(source: &str, file: u32) -> Result<Vec<SpannedToken<'_>>, (
         } else if rest.starts_with("--") {
             index += rest.find('\n').unwrap_or(rest.len());
         } else if let Some(symbol) = SYMBOLS.iter().find(|symbol| rest.starts_with(**symbol)) {
-            tokens.push(SpannedToken { token: Token::Symbol(symbol), span });
+            tokens.push(SpannedToken { token: Token::Symbol(symbol), span, length: symbol.len() as u32 });
             index += symbol.len();
-        } else if byte.is_ascii_alphabetic() || byte == b'_' {
-            let length = rest.bytes().take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_').count();
+        } else if starts_word(byte) {
+            let length = rest.bytes().take_while(|byte| continues_word(*byte)).count();
             let word = &rest[..length];
             let token = match Keyword::from_text(word) {
                 Some(keyword) => Token::Keyword(keyword),
                 None => Token::Name(word),
             };
-            tokens.push(SpannedToken { token, span });
+            tokens.push(SpannedToken { token, span, length: length as u32 });
             index += length;
         } else if byte.is_ascii_digit() || byte == b'-' {
             let length = number_length(rest.as_bytes());
             let text = &rest[..length];
             let number = text.parse().map_err(|_| (span, SchemaError::NotANumber(text.to_string())))?;
-            tokens.push(SpannedToken { token: Token::Number(number), span });
+            tokens.push(SpannedToken { token: Token::Number(number), span, length: length as u32 });
             index += length;
         } else {
             let character = rest.chars().next().expect("`rest` is not empty while `index` is inside `source`");
             return Err((span, SchemaError::UnexpectedCharacter(character)));
         }
     }
-    tokens.push(SpannedToken { token: Token::End, span: span_at(index, line, line_start) });
+    tokens.push(SpannedToken { token: Token::End, span: span_at(index, line, line_start), length: 0 });
     Ok(tokens)
+}
+
+/// Whether `text` is one whole word, which the lexer reads as a name or a keyword.
+pub fn is_word(text: &str) -> bool {
+    text.bytes().next().is_some_and(starts_word) && text.bytes().all(continues_word)
+}
+
+/// Whether a word may start with `byte`: an ASCII letter or `_`.
+fn starts_word(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_'
+}
+
+/// Whether a word may go on with `byte`: an ASCII letter, digit or `_`.
+fn continues_word(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
 /// The length of the number at the start of `bytes`, whose first byte is a digit or `-`. A `.`

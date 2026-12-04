@@ -1,12 +1,13 @@
-//! The module's declarations: the schema's types, the tables of enum and union names, and
-//! the handler tables. The names of those tables are made here too, for the code that reads
-//! them. A name table is declared only where code used it, so it is declared after the code
-//! is made (`lookup_tables`): readers use an enum's names, and writers the index tables.
+//! The type and table declarations of a generated module: aliases for the schema's types, the
+//! handler tables, and the tables of enum and union names. This module also makes the names of
+//! the name tables, for the code that uses them. A name table is declared only if the generated
+//! code uses it, so `lookup_tables` runs after the code is made. Readers use an enum's array of
+//! names, and writers use the index tables.
 
 use super::emitter::Emitter;
 use super::luau_types::{Perspective, handler_type, luau_type};
 use super::options::Mode;
-use crate::luau::{Ast, Entry, Name, Stmt, TableStyle, TypeBody, TypeField};
+use crate::luau::{Ast, Entry, Name, Stmt, TableStyle, TypeBody, TypeField, typed_local};
 use crate::schema::{Enum, Event, Schema, Side, Struct, UNION_TAG, Union};
 
 /// Enums and unions with at most this many names are matched by comparing names in turn;
@@ -20,8 +21,8 @@ pub fn is_matched_in_turn(count: usize) -> bool {
 }
 
 /// What the handlers of the events one side sends are called: their Luau type and the table
-/// that holds them. The other side receives those events, so a client's are handled in
-/// `ServerHandlers`.
+/// that holds them. The other side receives those events, so the events a client sends are
+/// handled in `ServerHandlers`.
 pub struct HandlerNames {
     pub type_name: &'static str,
     pub table: &'static str,
@@ -35,7 +36,9 @@ pub fn handler_names(from: Side) -> HandlerNames {
     }
 }
 
+/// The symbol kind of an enum's array of names (`ast.symbol`).
 const ENUM_NAMES: &str = "enum names";
+/// The symbol kind of the table from a large enum's or union's names to their indexes (`ast.symbol`).
 const INDEX_TABLE: &str = "index table";
 
 fn enum_names_text(declared: &Enum) -> String {
@@ -76,6 +79,8 @@ fn struct_alias<'a>(schema: &Schema, declared: &'a Struct) -> Stmt<'a> {
     alias(&declared.name, "", TypeBody::Fields(fields.collect()))
 }
 
+/// A union whose variants all lack fields is one table type, with the tag one of the names.
+/// Otherwise it is one table type per variant.
 fn union_alias<'a>(schema: &Schema, declared: &'a Union) -> Stmt<'a> {
     if declared.variants.iter().all(|variant| variant.fields.is_empty()) {
         let names: Vec<String> = declared.variants.iter().map(|variant| format!("\"{}\"", variant.name)).collect();
@@ -112,7 +117,7 @@ fn index_table<'a>(ast: &Ast<'a>, table: Name<'a>, keys: impl Iterator<Item = &'
     let entries =
         keys.enumerate().map(|(position, key)| Entry { key: Some(key.into()), value: ast.number(position as f64) });
     let value = ast.table(entries, TableStyle::EntryPerLine);
-    Stmt::Local { name: table, ty: Some("{ [string]: number }".into()), value: Some(value) }
+    typed_local(table, "{ [string]: number }", value)
 }
 
 /// The tables of enum and union names the module's code used, once all of it is made: an
@@ -126,7 +131,7 @@ pub fn lookup_tables<'a>(emitter: &Emitter<'_, 'a>) -> Vec<Stmt<'a>> {
             let names = declared.values.iter().map(|value| Entry { key: None, value: ast.string(value.as_ref()) });
             let table = ast.table(names, TableStyle::EntryPerLine);
             let array_type = format!("{{ {} }}", declared.name);
-            out.push(Stmt::Local { name: enum_names(ast, declared), ty: Some(array_type.into()), value: Some(table) });
+            out.push(typed_local(enum_names(ast, declared), array_type, table));
         }
         if ast.has_symbol(INDEX_TABLE, index_table_text(&declared.name)) {
             let values = declared.values.iter().map(|value| value.as_ref());
@@ -163,14 +168,14 @@ fn handler_declarations<'a>(emitter: &Emitter<'_, 'a>, from: Side, mode: Mode) -
     // even when empty. An API module reads a side's table only for the events that side sends.
     if mode == Mode::Codec || !sent.is_empty() {
         let table = emitter.ast.table([], TableStyle::OneLine);
-        out.push(Stmt::Local { name: Name::Fixed(names.table), ty: Some(names.type_name.into()), value: Some(table) });
+        out.push(typed_local(Name::Fixed(names.table), names.type_name, table));
     }
     out.push(Stmt::Blank);
     out
 }
 
 /// The types and tables the writers and readers use. `side` is the side an API module runs
-/// on, which holds only the handlers of what the other side sends; a codec has none.
+/// on, which holds only the handlers of what the other side sends; a codec has no side.
 pub fn declarations<'a>(emitter: &Emitter<'_, 'a>, mode: Mode, side: Option<Side>) -> Vec<Stmt<'a>> {
     let schema = emitter.schema;
     let mut out = vec![alias("Stream", "", TypeBody::Inline("buffer".into())), Stmt::Blank];

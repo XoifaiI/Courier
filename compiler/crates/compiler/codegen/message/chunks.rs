@@ -1,18 +1,21 @@
-//! Chunked lists: a list of one small leaf, `size` items at a time summed as the digits of one
-//! number in base `max + 1`. Ten values of 0..2 take 16 bits as a chunk, not 20 at 2 bits each.
+//! Chunked lists: a list of one small leaf, `size` items at a time packed as the digits of one
+//! number in base `max + 1`. Ten values from 0 to 2 take 16 bits as one chunk (base 3), not 20
+//! at 2 bits each.
 //!
 //! A last chunk of fewer items takes fewer bits; the `CHUNK_BITS_<base>` table holds how many
 //! for each count.
 
-use super::accumulator::Accumulator;
+use super::accumulator::{Accumulator, bits_below_cursor};
 use super::arrays::Items;
 use super::read::{ReadContext, Reader};
 use super::values::Stores;
 use super::write::{Context, WriteLocals, Writer, number};
 use crate::codegen::emitter::Emitter;
 use crate::layout::{Chunk, Count, NodeId, Tail, mask};
-use crate::luau::builtins::{BAND, LSHIFT, READU8, READU32, RSHIFT, TABLE_CREATE, WRITEU32};
-use crate::luau::{Ast, BinOp, Block, Entry, ExprId, Name, Stmt, TableStyle, assign, increase, local, when};
+use crate::luau::builtins::{BAND, LSHIFT, READU32, RSHIFT, TABLE_CREATE, WRITEU32};
+use crate::luau::{
+    Ast, Block, Entry, ExprId, Name, Stmt, TableStyle, assign, increase, local, scale, typed_local, when,
+};
 
 /// The name of the table of bits per count of a chunk with this base.
 fn chunk_table<'a>(ast: &Ast<'a>, chunk: Chunk) -> Name<'a> {
@@ -25,14 +28,14 @@ fn fills_chunks(count: Count, chunk: Chunk) -> bool {
     count.max().is_none_or(|max| max >= chunk.size)
 }
 
-/// The locals a writer sums a chunk's digits in.
+/// The locals a writer packs a chunk's digits in.
 #[derive(Clone, Copy)]
 struct SumLocals<'a> {
-    /// The digits so far.
+    /// The number packed so far.
     sum: Name<'a>,
     /// The place value of the next digit.
     place: Name<'a>,
-    /// How many digits the sum holds.
+    /// How many digits `sum` holds.
     filled: Name<'a>,
 }
 
@@ -47,7 +50,7 @@ struct SplitLocals<'a> {
     digit_position: Name<'a>,
     /// The digits not yet taken.
     sum: Name<'a>,
-    /// The sum without its lowest digit.
+    /// `sum` without its lowest digit.
     rest: Name<'a>,
 }
 
@@ -88,11 +91,7 @@ pub fn chunk_tables<'a>(emitter: &Emitter<'_, 'a>) -> Vec<Stmt<'a>> {
             let entries: Vec<Entry> = (0..chunk.size)
                 .map(|count| Entry { key: None, value: ast.number(chunk.partial_bits(count)) })
                 .collect();
-            Stmt::Local {
-                name: chunk_table(ast, chunk),
-                ty: Some("{ number }".into()),
-                value: Some(ast.table(entries, TableStyle::OneLine)),
-            }
+            typed_local(chunk_table(ast, chunk), "{ number }", ast.table(entries, TableStyle::OneLine))
         })
         .collect();
     if !out.is_empty() {
@@ -102,8 +101,8 @@ pub fn chunk_tables<'a>(emitter: &Emitter<'_, 'a>) -> Vec<Stmt<'a>> {
 }
 
 impl<'a> Writer<'_, '_, 'a> {
-    /// The loop body that adds an item to the chunk being summed and, when chunks are whole,
-    /// writes the chunk once it is full.
+    /// The loop body that adds an item to the chunk being packed and, when `word` is given
+    /// (the list can hold whole chunks), writes the chunk through it once it is full.
     fn add_digit(
         &self,
         element: NodeId,
@@ -121,7 +120,7 @@ impl<'a> Writer<'_, '_, 'a> {
             out.extend(self.store_leaves(element, &locals, context, Stores::ALL));
             let digit = ast.name(locals.leaves[0]);
             out.push(increase(ast.name(sum.sum), ast.mul(digit, ast.name(sum.place))));
-            out.push(Stmt::Compound(ast.name(sum.place), BinOp::Mul, ast.number(chunk.base as f64)));
+            out.push(scale(ast.name(sum.place), ast.number(chunk.base as f64)));
             if let Some(word) = word {
                 out.push(increase(ast.name(sum.filled), ast.number(1)));
                 let room = ast.number((1u64 << chunk.bits) as f64);
@@ -153,8 +152,7 @@ impl<'a> Writer<'_, '_, 'a> {
         let byte = emitter.temp('B');
         let low = || ast.invoke(BAND, [self.cursor(), ast.number(7)]);
         let scale = || ast.invoke(LSHIFT, [ast.number(1), low()]);
-        let written = ast.invoke(READU8, [self.stream(), ast.name(byte)]);
-        let below = ast.invoke(BAND, [written, ast.sub(scale(), ast.number(1))]);
+        let below = bits_below_cursor(self, byte, scale());
         let scaled = ast.mul(ast.name(sum.sum), scale());
         vec![
             number(width, ast.index(table, ast.add(items.total, ast.number(1)))),
@@ -164,7 +162,7 @@ impl<'a> Writer<'_, '_, 'a> {
                 local(sum.place, ast.number(1)),
                 Stmt::For { variable: items.position, from: ast.number(1), to: items.total, body },
                 local(byte, ast.floor_div(self.cursor(), ast.number(8))),
-                Stmt::Call(ast.invoke(WRITEU32, [self.stream(), ast.name(byte), ast.add(scaled, below)])),
+                ast.run(ast.invoke(WRITEU32, [self.stream(), ast.name(byte), ast.add(scaled, below)])),
             ]),
             increase(self.cursor(), ast.name(width)),
         ]
@@ -183,10 +181,10 @@ impl<'a> Writer<'_, '_, 'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let table = ast.name(chunk_table(ast, chunk));
         let partial_width = ast.index(table, ast.add(ast.name(sum.filled), ast.number(1)));
-        let mut partial = vec![Stmt::Local { name: width, ty: Some("number".into()), value: Some(partial_width) }];
+        let mut partial = vec![number(width, partial_width)];
         let room = ast.invoke(LSHIFT, [ast.number(1), ast.name(width)]);
         partial.extend(word.add(self, ast.name(sum.sum), room, ast.name(width)));
-        let (chunks, all) = (emitter.temp('K'), emitter.temp('W'));
+        let (chunks, all) = (emitter.temp('K'), emitter.temp('T'));
         let mut block = word.open(self);
         block.extend([
             local(sum.sum, ast.number(0)),
@@ -218,7 +216,7 @@ impl<'a> Writer<'_, '_, 'a> {
         let emitter = self.emitter;
         let word = fills_chunks(count, chunk).then(|| Accumulator::new(self));
         let sum = SumLocals { sum: emitter.temp('R'), place: emitter.temp('L'), filled: emitter.temp('N') };
-        let width = emitter.temp('W');
+        let width = emitter.temp('H');
         let body = self.add_digit(element, chunk, items, context, sum, word);
         match word {
             None => self.write_partial_chunk(chunk, items, sum, width, body),
@@ -235,7 +233,7 @@ impl<'a> Reader<'_, '_, 'a> {
         ast.invoke(RSHIFT, [word, ast.invoke(BAND, [self.cursor(), ast.number(7)])])
     }
 
-    /// Takes `count` digits off the sum, lowest first, into the list.
+    /// Takes `count` digits off `split.sum`, lowest first, into the list.
     fn take_digits(
         &self,
         context: ReadContext<'a>,
@@ -262,7 +260,7 @@ impl<'a> Reader<'_, '_, 'a> {
             ],
         }];
         if self.checks_values() {
-            // A sum too large for its digits is not one a writer made.
+            // Digits left over mean the chunk was not made by a writer.
             out.push(when(ast.ne(ast.name(split.sum), ast.number(0)), vec![self.refuse()]));
         }
         out
@@ -279,19 +277,11 @@ impl<'a> Reader<'_, '_, 'a> {
     ) -> Block<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let table = ast.name(chunk_table(ast, chunk));
-        let (rest, width) = (emitter.temp('N'), emitter.temp('W'));
+        let (rest, width) = (emitter.temp('N'), emitter.temp('H'));
         let partial_mask = ast.sub(ast.invoke(LSHIFT, [ast.number(1), ast.name(width)]), ast.number(1));
         let mut last = vec![
-            Stmt::Local {
-                name: width,
-                ty: Some("number".into()),
-                value: Some(ast.index(table, ast.add(ast.name(rest), ast.number(1)))),
-            },
-            Stmt::Local {
-                name: split.sum,
-                ty: Some("number".into()),
-                value: Some(ast.invoke(BAND, [self.window(), partial_mask])),
-            },
+            number(width, ast.index(table, ast.add(ast.name(rest), ast.number(1)))),
+            number(split.sum, ast.invoke(BAND, [self.window(), partial_mask])),
             increase(self.cursor(), ast.name(width)),
         ];
         last.extend(self.take_digits(context, element, chunk, split, ast.name(rest)));
@@ -316,7 +306,7 @@ impl<'a> Reader<'_, '_, 'a> {
             Some(whole) => chunk_bits(ast, chunk, total, whole),
             None => ast.index(table, ast.add(total, ast.number(1))),
         };
-        let width = emitter.temp('W');
+        let width = emitter.temp('H');
         let split = SplitLocals {
             list,
             filled: emitter.temp('I'),

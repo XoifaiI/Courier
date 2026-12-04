@@ -9,17 +9,22 @@
 	receives, or Reject the call
 
 	Call ids are 16 bit and count up across every peer; a new call skips an id whose call is still
-	waiting for its results, and fails only when all of that peer's ids are waiting. A player's
-	streams are kept for as long as their pending calls are. Invoke takes the request's writer and
-	its values rather than a closure made for each call: 79 against 95 ns an invoke
+	waiting for its results, and fails only when all of that peer's ids are waiting. When a player
+	leaves, their streams go and each of their waiting calls fails with "the player left". Invoke
+	takes the request's writer and its values rather than a closure made for each call.
+	Measured: 79 ns an invoke this way against 95 ns with a closure made for each call
 
-	Flush walks StreamList, the players' streams in an array, by index: 671 ns a Heartbeat for 16
-	players, against 795 walking the PlayerStreams map. PlayerList holds each one's player at the
-	same index, so Flush sends without looking a stream up; Send, which a full stream calls, does. Each remote is read with its own reader,
-	which knows only that remote's events
+	StreamList holds the players' streams in an array and PlayerList holds each one's player at the
+	same index, so Flush walks them by index and sends without looking a stream up. The generated
+	code reads both arrays directly. Send, which a full stream calls, looks the owner up in
+	StreamOwner. Measured: 671 ns a Heartbeat for 16 players walking StreamList, against 795 ns
+	walking the PlayerStreams map. Each remote is read with its own reader, which knows only that
+	remote's events
 
-	Set Config before requiring the schema. ReliableCapacity is how much a stream holds before it
-	sends early, and MaxFrameBytes is the biggest frame the server will read from a client
+	ReliableCapacity and UnreliableCapacity are read when streams are made: a player's as they join,
+	a client's when the schema binds. The other Config fields are read each time they are used.
+	ReliableCapacity is how much a stream holds before it sends early, and MaxFrameBytes is the
+	biggest frame the server will read from a client
 
 	The server makes the remotes when the schema binds and listens on them before parenting them,
 	so a client never finds a remote nobody listens to. It marks them with the schema's hash, and a
@@ -287,14 +292,18 @@ function EventProto.Handle(self: Event, Handler: (...any) -> (), Sender: Player?
 		end
 		return
 	end
+	Spawn(self.HandleThroughMiddlewares, self, Handler, Sender, ...)
+end
+
+function EventProto.HandleThroughMiddlewares(self: Event, Handler: (...any) -> (), Sender: Player?, ...: any)
 	local Context = self:RunMiddlewares(Sender, self.Pack(...))
 	if Context == nil then
 		return
 	end
 	if Sender then
-		Spawn(Handler, Sender, self.Unpack(Context.Args))
+		Handler(Sender, self.Unpack(Context.Args))
 	else
-		Spawn(Handler, self.Unpack(Context.Args))
+		Handler(self.Unpack(Context.Args))
 	end
 end
 

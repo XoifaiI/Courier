@@ -12,8 +12,8 @@ use crate::sizes::{DOES_NOT_LAY_OUT, Size, bits_text, field_changed_flag_bits, m
 use crate::source::{lsp_position, token_width};
 
 /// The index of the last token of the field type that starts at `start`. The type ends before the
-/// next `,` outside its brackets, `}`, `@` (its attributes) or end of file, or before a `)` that
-/// does not close a bracket of its own.
+/// next `,` outside its `(` and `[`, `}`, `@` (its attributes) or end of file, or before a `)` that
+/// does not close a `(` of its own.
 fn type_end(tokens: &[SpannedToken], start: usize) -> usize {
     let mut depth = 0;
     let mut last = start;
@@ -21,7 +21,7 @@ fn type_end(tokens: &[SpannedToken], start: usize) -> usize {
         match token {
             Token::Symbol("(" | "[") => depth += 1,
             Token::Symbol(")" | "]") if depth > 0 => depth -= 1,
-            // Inside brackets a comma separates the type's arguments, as in `float(0..1, 0.5)`.
+            // Inside `(` or `[`, a comma separates the type's arguments, as in `float(0..1, 0.5)`.
             Token::Symbol(",") if depth > 0 => {}
             Token::Symbol("," | "}" | ")" | "@") | Token::End => break,
             Token::Name(_) | Token::Keyword(_) | Token::Number(_) | Token::Symbol(_) => {}
@@ -59,11 +59,11 @@ fn message_hint(layout: &Layout, message: &EventLayout) -> String {
     short_size_text(Size::new(message_min_bits(layout, message), layout::varies(layout, message.node)))
 }
 
-/// A hint placed just after `token`.
+/// A hint placed just after `after`.
 fn hint_after(text: &str, after: SpannedToken, label: String) -> InlayHint {
     let span = after.span;
     InlayHint {
-        position: lsp_position(text, Span { column: span.column + token_width(&after.token), ..span }),
+        position: lsp_position(text, Span { column: span.column + token_width(&after), ..span }),
         label: InlayHintLabel::String(label),
         kind: None,
         text_edits: None,
@@ -75,8 +75,8 @@ fn hint_after(text: &str, after: SpannedToken, label: String) -> InlayHint {
 }
 
 /// A hint after each field's type with its bits, and after each event or function name with its
-/// messages' bits (`, reply ` between a function's request and reply). None when the unit does not
-/// lay out.
+/// messages' bits (`, reply ` between a function's request and reply). Empty when the unit does not lay
+/// out.
 pub fn inlay_hints_unit(files: &[SourceFile], current: usize) -> Vec<InlayHint> {
     let Some(text) = files.get(current).map(|file| file.text) else { return Vec::new() };
     let (Ok(tokens), Ok(schema)) = (tokenize(text), parse_unit(files)) else { return Vec::new() };

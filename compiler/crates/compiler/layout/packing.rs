@@ -4,9 +4,12 @@
 //! as the digits of one number in base 5 take 5 bits, not 6. Grouping works on a node's
 //! leaves; chunking works on the items of a list of one small leaf.
 
+use std::mem;
+
 use super::numbers::bits_for;
 
-/// A group's number stays below this, so it is exact in a double.
+/// A group's product is at most this, so its number, which is below the product, is exact in a
+/// double.
 pub const MAX_PRODUCT: u64 = 1 << 52;
 
 /// The widest value added to a word accumulator at once, such as a chunk or a packed item. The
@@ -15,9 +18,9 @@ pub const MAX_PRODUCT: u64 = 1 << 52;
 pub const MAX_ADDED_BITS: u32 = 21;
 
 /// Whether a leaf for `0..=max` wastes at least a 64th of its bits' values.
-fn candidate(max: u64) -> bool {
-    let held = 1u64 << bits_for(max);
-    max > 0 && (held - (max + 1)) * 64 >= held
+fn wastes_values(max: u64) -> bool {
+    let capacity = 1u64 << bits_for(max);
+    max > 0 && (capacity - (max + 1)) * 64 >= capacity
 }
 
 /// `size` items of a list, sent as the digits of one number in `base`, in `bits` bits.
@@ -31,7 +34,7 @@ pub struct Chunk {
 impl Chunk {
     /// The largest chunk of items in `0..=max`, if chunks save bits.
     pub fn new(max: u64) -> Option<Chunk> {
-        if !candidate(max) {
+        if !wastes_values(max) {
             return None;
         }
         let base = max + 1;
@@ -65,19 +68,19 @@ pub fn group_bits(product: u64) -> u32 {
 const MAX_EXACT: usize = 14;
 
 /// Groups of the leaves with these maximums, as indices in order. Of every way to split the
-/// leaves that waste bits into groups below `MAX_PRODUCT`, it picks the fewest bits, then the
+/// leaves that waste bits into groups of product at most `MAX_PRODUCT`, it picks the fewest bits, then the
 /// fewest leaves grouped, since each is a division to read. Past `MAX_EXACT` such leaves, a
 /// group takes them in order until the next would pass `MAX_PRODUCT`.
 pub fn groups(maxes: &[u64]) -> Vec<Vec<usize>> {
-    let candidates: Vec<usize> = (0..maxes.len()).filter(|&index| candidate(maxes[index])).collect();
-    let mut found = if candidates.len() <= MAX_EXACT {
+    let candidates: Vec<usize> = (0..maxes.len()).filter(|&index| wastes_values(maxes[index])).collect();
+    let mut grouped = if candidates.len() <= MAX_EXACT {
         exact_groups(maxes, &candidates)
     } else {
         greedy_groups(maxes, &candidates)
     };
-    found.retain(|members| saves_bits(maxes, members));
-    found.sort();
-    found
+    grouped.retain(|members| saves_bits(maxes, members));
+    grouped.sort();
+    grouped
 }
 
 /// Whether the members take fewer bits as one group than apart.
@@ -100,6 +103,7 @@ struct Cost {
 #[derive(Debug, Clone, Copy)]
 struct Split {
     cost: Cost,
+    /// The members of the group, as a bit mask over `candidates`.
     group: usize,
 }
 
@@ -163,20 +167,20 @@ fn exact_groups(maxes: &[u64], candidates: &[usize]) -> Vec<Vec<usize>> {
 /// Groups taken in order: a group closes when the next leaf would take its product past
 /// `MAX_PRODUCT`.
 fn greedy_groups(maxes: &[u64], candidates: &[usize]) -> Vec<Vec<usize>> {
-    let mut found: Vec<Vec<usize>> = Vec::new();
+    let mut grouped: Vec<Vec<usize>> = Vec::new();
     let mut members: Vec<usize> = Vec::new();
     let mut product = 1u64;
     for &index in candidates {
         let base = maxes[index] + 1;
         if u128::from(product) * u128::from(base) > u128::from(MAX_PRODUCT) {
-            found.push(std::mem::take(&mut members));
+            grouped.push(mem::take(&mut members));
             product = 1;
         }
         members.push(index);
         product *= base;
     }
-    found.push(members);
-    found
+    grouped.push(members);
+    grouped
 }
 
 #[cfg(test)]
@@ -236,7 +240,7 @@ mod tests {
 
     /// The groups taken in order, those that save bits.
     fn greedy_kept(maxes: &[u64]) -> Vec<Vec<usize>> {
-        let candidates: Vec<usize> = (0..maxes.len()).filter(|&index| candidate(maxes[index])).collect();
+        let candidates: Vec<usize> = (0..maxes.len()).filter(|&index| wastes_values(maxes[index])).collect();
         let mut found = greedy_groups(maxes, &candidates);
         found.retain(|members| saves_bits(maxes, members));
         found
@@ -244,8 +248,8 @@ mod tests {
 
     #[test]
     fn finds_the_fewest_bits() {
-        // Each split in order took a bit more; the fewest bits were found by trying every
-        // split of the leaves, apart from this code.
+        // Grouping in order takes a bit more than the fewest, which a separate brute force over
+        // every split of the leaves found.
         let cases: [(&[u64], u32, u32); 7] = [
             (&[1_048_581, 99_999, 24, 6, 1_048_581, 2], 67, 66),
             (&[999, 999, 1_048_581, 33_554_439], 66, 65),

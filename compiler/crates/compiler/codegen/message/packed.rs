@@ -43,14 +43,14 @@ struct Packing<'n, 'a> {
     lowest_top: Name<'a>,
 }
 
-/// How many strings with a length each item of these tails has.
+/// How many of `tails` are strings or buffers that can hold bytes: a fixed length of 0 holds none.
 fn string_count(tails: &[Tail]) -> u32 {
     tails.iter().filter(|tail| matches!(tail, Tail::Bytes { count, .. } if !matches!(count, Count::Fixed(0)))).count()
         as u32
 }
 
 /// How many items of `bits` each a packed list adds to its word in one loop step: as many as
-/// stay within `MAX_ADDED_BITS` summed.
+/// fit in `MAX_ADDED_BITS` bits together.
 fn items_per_step(bits: u32) -> u32 {
     MAX_ADDED_BITS / bits
 }
@@ -105,10 +105,11 @@ impl<'a> Writer<'_, '_, 'a> {
     }
 
     /// Copies `bytes` below `Top`, the first highest, checking once that they all fit.
-    /// Copying each as it came, one more check per string, wrote Bench's 500 strings in 26.8 µs
-    /// against 25.7 interpreted, the same natively. Gathering strings for one `table.concat`
-    /// made a new string of them all for every message: Bench's Strings ran 17% slower in
-    /// Studio and allocated 15 KB a message.
+    ///
+    /// Measured: Copying each string as it came, with one more check per string, wrote Bench's
+    /// 500 strings in 26.8 µs against 25.7 interpreted, and the same natively. Gathering the
+    /// strings for one `table.concat` ran Bench's Strings 17% slower in Studio and allocated
+    /// 15 KB a message.
     fn copy_strings(&self, packing: &Packing<'_, 'a>, bytes: &[ItemBytes]) -> Block<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let Some((last, earlier)) = bytes.split_last() else { return Vec::new() };
@@ -144,7 +145,7 @@ impl<'a> Writer<'_, '_, 'a> {
                 out.extend(self.counts(node, &locals, context));
                 out.extend(self.store_leaves(node, &locals, context, Stores::ALL));
                 if node_bits > 0 {
-                    let value = emitter.temp('W');
+                    let value = emitter.temp('V');
                     out.push(number(value, self.word_values(node, &locals, None).swap_remove(0)));
                     let weight = (1u64 << shift) as f64;
                     terms.push(if shift == 0 { ast.name(value) } else { ast.mul(ast.name(value), ast.number(weight)) });
@@ -184,7 +185,7 @@ impl<'a> Writer<'_, '_, 'a> {
             emitter.bind(base, Binding::Local(each));
             let back = f64::from(factor - 1 - at);
             let last = ast.mul(ast.name(step), ast.number(factor));
-            let index = if back == 0.0 { last } else { ast.minus(last, back) };
+            let index = ast.minus(last, back);
             body.push(local(each, ast.index(emitter.read(items.path), index)));
             let item = self.packed_item(packing, true);
             body.extend(item.statements);
@@ -212,8 +213,8 @@ impl<'a> Writer<'_, '_, 'a> {
     /// value), packed, with their strings. `iterate` wraps one item's statements in the loop
     /// over the items. A list (`items`) of very small items packs several per loop step.
     ///
-    /// `Limit` moves down to the strings once, after the loop; each string is checked against
-    /// `lowest_top`, worked out once before it.
+    /// `Limit` moves down to the strings once, after the loop. `lowest_top` is worked out once,
+    /// before the loop, and each string is checked against it.
     pub(super) fn write_packed_with_strings(
         &self,
         parts: &[ItemPart],

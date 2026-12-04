@@ -1,5 +1,12 @@
 --!strict
 
+--[=[
+	Libraries: the libraries the Throughput and Attack runs can drive, each through an adapter in
+	this folder that fires a test's payload and listens for it on the server. A library is
+	available when its vendored copy exists; fetch.sh makes them. A library whose Tests list omits
+	a test is skipped for that test.
+--]=]
+
 export type Library = {
 	Tests: { string },
 	Fire: { [string]: (Value: any) -> () },
@@ -52,12 +59,6 @@ local ENTRIES: { [string]: Entry } = {
 		Vendor = "netraycompile",
 		Load = function(): Library
 			return require("@self/NetRayCompile")
-		end,
-	},
-	Packet = {
-		Vendor = "packet",
-		Load = function(): Library
-			return require("@self/Packet")
 		end,
 	},
 	PakNet = {

@@ -1,7 +1,7 @@
-//! Names a schema can't use, because Luau, the generated code or the schema's own built-in types
-//! already do. The schema language's own keywords (`Keyword`) are not among them: only Luau's
-//! are. A field may take any other name: the generated code renames a field's local whose name it
-//! already uses (`luau::OwnNames`).
+//! Names a schema may not declare: Luau keywords, type names Luau or the generated code uses, and
+//! built-in type names. The schema language's own keywords (`Keyword`) are allowed as names. A field
+//! may take any other name: the generated code renames a field's local whose name it already uses
+//! (`luau::OwnNames`).
 
 use super::built_in_type::{BuiltInType, SizedInt};
 

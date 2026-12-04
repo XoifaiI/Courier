@@ -13,11 +13,14 @@ pub(crate) struct Declaration<'s> {
 }
 
 /// The kind of declaration whose name is the token at `index`, when the token before it is a
-/// declaring keyword.
+/// declaring keyword that is not itself a name: in `event union from`, `union` names the event
+/// and declares nothing.
 pub(crate) fn declared_kind(tokens: &[SpannedToken], index: usize) -> Option<DeclarationKind> {
     let previous = index.checked_sub(1)?;
     let Token::Keyword(Keyword::Declaration(kind)) = tokens[previous].token else { return None };
-    Some(kind)
+    let is_declaring = |spanned: &&SpannedToken| matches!(spanned.token, Token::Keyword(Keyword::Declaration(_)));
+    let keywords_before = tokens[..previous].iter().rev().take_while(is_declaring).count();
+    (keywords_before % 2 == 0).then_some(kind)
 }
 
 /// Whether the token at `index` names a field: a name followed by `:`.
@@ -28,7 +31,7 @@ pub(crate) fn is_field_name(tokens: &[SpannedToken], index: usize) -> bool {
 /// Every declaration in a file's tokens, in order.
 pub(crate) fn declarations<'s>(tokens: &[SpannedToken<'s>]) -> Vec<Declaration<'s>> {
     let mut found = Vec::new();
-    for (index, SpannedToken { token, span }) in tokens.iter().enumerate().skip(1) {
+    for (index, SpannedToken { token, span, .. }) in tokens.iter().enumerate().skip(1) {
         if let Some(name) = token.word()
             && let Some(kind) = declared_kind(tokens, index)
         {
@@ -81,8 +84,10 @@ fn field_owner<'s>(tokens: &[SpannedToken<'s>], index: usize) -> Option<FieldOwn
     let mut depth = 0;
     for before in 0..index {
         match tokens[before].token {
-            Token::Keyword(Keyword::Declaration(kind)) if depth == 0 => {
-                if let Some(name) = tokens.get(before + 1).and_then(|next| next.token.word()) {
+            Token::Keyword(Keyword::Declaration(_)) if depth == 0 => {
+                if let Some(kind) = declared_kind(tokens, before + 1)
+                    && let Some(name) = tokens.get(before + 1).and_then(|next| next.token.word())
+                {
                     declaration = Some((kind, name));
                     variant = None;
                     in_results = false;
@@ -201,6 +206,16 @@ mod tests {
         assert_eq!(use_of("At"), Some(NameUse::Field { owner: FieldOwner::Event("Hit"), name: "At" }));
         assert_eq!(use_of("Question"), Some(NameUse::Field { owner: FieldOwner::Arguments("Ask"), name: "Question" }));
         assert_eq!(use_of("Answer"), Some(NameUse::Field { owner: FieldOwner::Results("Ask"), name: "Answer" }));
+    }
+
+    #[test]
+    fn a_keyword_may_name_a_declaration() {
+        let tokens = tokenize("event union from Server { X: u8 }").expect("the schema tokenizes");
+        let found: Vec<(DeclarationKind, &str)> =
+            declarations(&tokens).iter().map(|declared| (declared.kind, declared.name)).collect();
+        assert_eq!(found, [(DeclarationKind::Event, "union")]);
+        let field = NameUse::Field { owner: FieldOwner::Event("union"), name: "X" };
+        assert_eq!(name_use(&tokens, find(&tokens, "X", 0)), Some(field));
     }
 
     #[test]

@@ -356,7 +356,9 @@ pub(crate) fn serve() -> Result<(), ServerError> {
             Message::Response(_) => {}
         }
     }
-    drop(io_threads);
+    // The writer thread sends what is queued, the shutdown reply last, once the connection is gone.
+    drop(connection);
+    io_threads.join()?;
     Ok(())
 }
 

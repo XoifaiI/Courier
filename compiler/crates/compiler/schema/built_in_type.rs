@@ -7,8 +7,8 @@
 
 use std::fmt;
 
+use super::SchemaError;
 use super::types::Type;
-use crate::error::SchemaError;
 
 /// A built-in type with a name of its own. The sized integers are a family of names, `SizedInt`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

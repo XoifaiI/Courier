@@ -44,11 +44,8 @@ impl Bounds {
     }
 }
 
-/// What a list's attributes say of it. A writer refuses a list that breaks `@sorted` or
-/// `@distinct`, and a server refuses one from a client; a sorted list is sent as the gaps
-/// between its items. A list of structs
-/// with `@soa` is held as a struct of lists, `columns`, and sent as any other list. A list
-/// with `@view` reaches its receiver as a `view` that reads each item when asked.
+/// Which attributes a list carries: `@sorted`, `@distinct`, `@soa` (`columns`) and `@view`.
+/// What each means is in `AttributeName`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ListForm {
     pub sorted: bool,
@@ -82,8 +79,8 @@ pub enum Type<'s> {
         max: i64,
         wraps: bool,
     },
-    /// `float(min..max, step)`: a number from `min` to `max`, sent as the nearest multiple of
-    /// `step` above `min`.
+    /// `float(min..max, step)`: a number from `min` to `max`, sent as the nearest value of
+    /// the form `min + k * step`.
     Float {
         min: f64,
         max: f64,
@@ -185,6 +182,7 @@ pub enum Role {
     Reply(FunctionId),
 }
 
+/// An event, declared or made from a function by `Schema::desugar`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Event<'s> {
     pub name: Name<'s>,
@@ -202,6 +200,7 @@ pub struct Event<'s> {
     pub delta: bool,
 }
 
+/// A function as declared: a call from `from` with `arguments`, answered with `results`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Function<'s> {
     pub name: Name<'s>,
@@ -213,7 +212,7 @@ pub struct Function<'s> {
     pub results: Vec<Field<'s>>,
 }
 
-/// An enum, with its values in the order declared. It has at least two.
+/// An enum, with its values in the order declared. It has at least one.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Enum<'s> {
     pub name: Name<'s>,
@@ -234,7 +233,7 @@ pub struct Variant<'s> {
     pub fields: Vec<Field<'s>>,
 }
 
-/// A union: a value is one of its variants. It has at least two.
+/// A union: a value is one of its variants. It has at least one.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Union<'s> {
     pub name: Name<'s>,
@@ -264,7 +263,8 @@ pub const RESULT_ERROR: &str = "Error";
 pub const ERROR_REASON: &str = "Reason";
 /// The most bytes an `ERROR_REASON` may hold.
 pub const REASON_LENGTH: u32 = 200;
-/// The largest count a size bound may name.
+/// The largest count a bound on an array's length, a map's entries or a string's or buffer's bytes
+/// may name.
 pub const MAX_SIZE: u32 = 16_777_215;
 
 /// The name of the event that carries a function's reply.
@@ -277,6 +277,8 @@ pub(super) fn result_union_name(function: &str) -> String {
     format!("{function}Result")
 }
 
+/// Everything a unit declares. Types, enums, structs, unions, events and functions refer to each
+/// other by id into these lists.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Schema<'s> {
     /// Every type a field uses, each once.
@@ -323,12 +325,11 @@ impl<'s> Schema<'s> {
         TypeId(self.types.len() as u32 - 1)
     }
 
-    /// Whether a delta event leaves out a field of this type when it is unchanged, its
-    /// receiver keeping the last value: when Luau's `==` compares two values for what they
-    /// hold (not a table, whose insides may change, nor a buffer or an Instance), and a value
-    /// takes more than the one bit its flag would. A bare bool is always sent. So is a list,
-    /// unless it is a plain list of such values or bools (`delta_lists`): its items are then
-    /// compared one by one, and a list of the same count may send only those that changed.
+    /// Whether a delta event may leave out a field of this type while it is unchanged, its
+    /// receiver keeping the last value. True for a type Luau's `==` compares by value (not a
+    /// table, buffer or Instance) that takes more than the one bit its flag costs. A bare bool is
+    /// always sent. A list qualifies only as `delta_lists` says: its items are then compared one
+    /// by one, and a list of the same count may send only those that changed.
     pub fn delta_keeps(&self, ty: TypeId) -> bool {
         match self.ty(ty) {
             Type::Optional(inner) => matches!(self.ty(*inner), Type::Bool) || self.delta_keeps(*inner),

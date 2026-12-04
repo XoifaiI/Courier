@@ -1,6 +1,5 @@
-//! The Luau types the generated code declares and annotates with: of schema types, handlers
-//! and middleware calls. Types only; the tables the module declares are named in
-//! `declarations`.
+//! The Luau types, as strings, of schema types, handlers and middleware calls. `declarations`
+//! emits the declarations that use them.
 
 use super::options::Mode;
 use crate::luau::{Name, TypedName};
@@ -33,6 +32,7 @@ pub fn luau_type(schema: &Schema, ty: TypeId, perspective: Perspective) -> Strin
         Type::Union(id) => schema.union(*id).name.to_string(),
         Type::Optional(inner) => {
             let inner = luau_type(schema, *inner, perspective);
+            // Not marked a second time: a receiver's instance is already `Class?`.
             if inner.ends_with('?') { inner } else { format!("{inner}?") }
         }
         // A receiver's view: `Read` returns an item's fields, or the item when not a struct.

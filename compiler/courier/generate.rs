@@ -19,14 +19,9 @@ const BUNDLED_RUNTIME: [(&str, &str); 4] = [
     ("Courier/Types.luau", include_str!("../../src/Types.luau")),
 ];
 
-/// Lines in the init.luau Courier writes: now, and before each side had a module of its own. An
-/// init.luau with neither was written by someone else, and is never overwritten.
-const GENERATED_INIT_MARKERS: [&str; 2] = ["require(\"@self/Server\")", "require(\"@self/Implementation\")"];
-
-/// The one module an API had before each side had its own, which a module compiled again no
-/// longer needs, and a line in every one Courier wrote.
-const FORMER_IMPLEMENTATION: &str = "Implementation.luau";
-const FORMER_IMPLEMENTATION_MARKER: &str = "Courier.Bind(";
+/// A line in every init.luau Courier writes. An init.luau without it was written by someone
+/// else, and is never overwritten.
+const GENERATED_INIT_MARKER: &str = "require(\"@self/Server\")";
 
 /// Line `line` of `source`, with a `^` under `column` on the line below. `column` counts bytes
 /// from 1, as compiler spans do; one past the line's end, or inside a character, puts the caret
@@ -57,19 +52,14 @@ fn write_if_changed(path: &Path, text: &str) -> Result<(), Error> {
 }
 
 /// Writes a module's files into the folder `output`, and the runtime beside them when it is
-/// bundled. A module written before each side had its own loses its former implementation.
+/// bundled.
 fn write_module(output: &Path, files: &[File], runtime: &Runtime) -> Result<(), Error> {
     let init = output.join("init.luau");
-    let ours = |text: &str| GENERATED_INIT_MARKERS.iter().any(|marker| text.contains(marker));
-    if std::fs::read_to_string(&init).is_ok_and(|text| !ours(&text)) {
+    if std::fs::read_to_string(&init).is_ok_and(|text| !text.contains(GENERATED_INIT_MARKER)) {
         return Err(Error::NotOurs { path: init });
     }
     for file in files {
         write_if_changed(&output.join(file.path), &file.text)?;
-    }
-    let former = output.join(FORMER_IMPLEMENTATION);
-    if std::fs::read_to_string(&former).is_ok_and(|text| text.contains(FORMER_IMPLEMENTATION_MARKER)) {
-        std::fs::remove_file(&former).map_err(|source| Error::Write { path: former, source })?;
     }
     match runtime {
         Runtime::Bundled => {
@@ -152,25 +142,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_module_compiled_again_loses_its_former_implementation_and_keeps_others_files() {
+    fn a_module_courier_wrote_is_written_again_and_others_are_left_alone() {
         let root = std::env::temp_dir().join(format!("courier-generate-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let (ours, theirs) = (root.join("Ours"), root.join("Theirs"));
         for folder in [&ours, &theirs] {
             std::fs::create_dir_all(folder).expect("the folder is made");
         }
-        let former_init = "local Implementation = require(\"@self/Implementation\")\n";
-        std::fs::write(ours.join("init.luau"), former_init).expect("written");
-        std::fs::write(ours.join(FORMER_IMPLEMENTATION), "Courier.Bind({})\n").expect("written");
+        let init = "local Server = require(\"@self/Server\")\n";
+        std::fs::write(ours.join("init.luau"), format!("-- an older build\n{init}")).expect("written");
         std::fs::write(theirs.join("init.luau"), "return {}\n").expect("written");
-        std::fs::write(theirs.join(FORMER_IMPLEMENTATION), "return {}\n").expect("written");
-        let files = [File { path: "init.luau", text: "require(\"@self/Server\")\n".into() }];
+        let files = [File { path: "init.luau", text: init.into() }];
         let runtime = Runtime::Expression("nil".into());
 
         write_module(&ours, &files, &runtime).expect("a module Courier wrote is written again");
-        assert!(!ours.join(FORMER_IMPLEMENTATION).exists(), "the former implementation is gone");
+        assert_eq!(std::fs::read_to_string(ours.join("init.luau")).expect("read"), init);
         assert!(matches!(write_module(&theirs, &files, &runtime), Err(Error::NotOurs { .. })));
-        assert!(theirs.join(FORMER_IMPLEMENTATION).exists(), "a folder that is not ours is left alone");
+        assert_eq!(std::fs::read_to_string(theirs.join("init.luau")).expect("read"), "return {}\n");
         let _ = std::fs::remove_dir_all(&root);
     }
 

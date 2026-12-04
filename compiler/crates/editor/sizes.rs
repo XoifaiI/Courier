@@ -1,7 +1,9 @@
 //! How each type and message is sent, in words: the size text hover, inlay hints and completion
-//! show. Every number in it comes from the compiler's layout, so it matches what courier builds: a
-//! type's size from `layout::measure`, which lays out one value of it alone, and what a field's
-//! event adds around it, such as a delta event's changed flag, from the event's own layout.
+//! show. The sizes come from the compiler's layout, so they match what courier builds: a type's
+//! size from `layout::measure`, which lays out one value of it alone, and what a field's event adds
+//! around it, such as a delta event's changed flag, from the event's own layout. The wording is
+//! fixed here, including the 7 bits of ASCII characters and the up to 7 bits of padding before an
+//! aligned tail.
 
 use courier_compiler::layout::{self, EventLayout, Layout, LeafKind, Measure, Shape, Tail};
 use courier_compiler::schema::{
@@ -124,15 +126,6 @@ fn collection_text(noun: &str, measured: Measure, bounds: Bounds, items: &str) -
     }
 }
 
-/// Whether the layout pads a list of a fixed count: it starts on a byte, after up to 7 bits of
-/// padding. The measure does not say so, but it shows: a fixed list that is not sorted varies in
-/// size only when its items do or when it is padded, so one that varies while its items do not
-/// is padded. (A chunked list measures no size per item, and is never padded.)
-fn is_padded(bounds: Bounds, form: ListForm, measured: Measure) -> bool {
-    let is_fixed = bounds.fixed().is_some();
-    is_fixed && !form.sorted && measured.per_item.is_some() && measured.variable && !measured.item_varies
-}
-
 /// How a list's items are sent. The layout measures each item of a plain list; a sorted list is
 /// sent as gaps, and a list of one small value in chunks, so neither has a size per item.
 fn list_items_text(form: ListForm, per_item: Option<u32>, item_varies: bool) -> String {
@@ -148,11 +141,11 @@ fn list_items_text(form: ListForm, per_item: Option<u32>, item_varies: bool) -> 
 /// How a value of type `ty` is sent, in words.
 pub(crate) fn type_text(schema: &Schema, ty: TypeId) -> String {
     let Ok(measured) = layout::measure(schema, ty) else { return DOES_NOT_LAY_OUT.to_string() };
-    let Measure { bits, min_bits, variable, per_item, item_varies } = measured;
+    let Measure { bits, min_bits, variable, per_item, item_varies, padded } = measured;
     match schema.ty(ty) {
         &Type::Array { bounds, form, .. } => {
             let mut items = list_items_text(form, per_item, item_varies);
-            if is_padded(bounds, form, measured) {
+            if padded {
                 items.push_str(", starting on a byte");
             }
             collection_text("list", measured, bounds, &items)
@@ -261,7 +254,7 @@ fn delta_send(layout: &Layout, message: &EventLayout, field: &str) -> Option<Del
     let Shape::Tail(slot) = layout.shape(shaped.shape) else { return None };
     let Tail::Optional { present, node: inner, delta: true, .. } = *layout.tail(node, *slot) else { return None };
     let by_item = layout.leaves(inner).iter().find(|leaf| leaf.kind == LeafKind::ByItem);
-    Some(DeltaSend { flag_bits: layout.leaf(node, present).bits, by_item_bits: by_item.map(|leaf| leaf.bits) })
+    Some(DeltaSend { flag_bits: layout.leaf(node, present).bits(), by_item_bits: by_item.map(|leaf| leaf.bits()) })
 }
 
 /// How the field `field` of `owner` is sent, as `delta_send` says. Only an event's field can be
@@ -358,8 +351,8 @@ fn find_declared_type(schema: &Schema, name: &str) -> Option<DeclaredType> {
 }
 
 /// Gives every declared struct, union and enum a type id, so the layout can measure it by one
-/// even when no field uses it. Interning only adds to `Schema::types`, so the events lay out as
-/// before. Call it once, after parsing, before `declaration_size` or `declaration_text`.
+/// even when no field uses it. Interning only adds to `Schema::types`, so it does not change how
+/// the events lay out. Call it once, after parsing, before `declaration_size` or `declaration_text`.
 pub(crate) fn intern_declared_types(schema: &mut Schema) {
     for index in 0..schema.structs.len() {
         schema.intern(Type::Struct(StructId(index as u32)));
@@ -483,7 +476,7 @@ event Types from Client {
             ("Maybe", "a presence bit; when present, 8 bits"),
             ("Upto", "a list of up to 10: a 4 bit count, then 8 bits per item"),
             ("Four", "a list of exactly 4: 8 bits per item"),
-            ("Any", "a list with no bound: a count of at least 3 bits, then 8 bits per item"),
+            ("Any", "a list with no bound: a count of at least 3 bits, then 8 bits per item, starting on a byte"),
             ("Fixed", "exactly 4 bytes, in the byte section"),
             ("One", "exactly 1 byte, in the byte section"),
             ("Short", "a 5 bit length, then its bytes in the byte section"),

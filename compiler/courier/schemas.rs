@@ -41,7 +41,7 @@ fn is_schema_file(path: &Path) -> bool {
     is_schema(path) && path.is_file()
 }
 
-/// The file name of `path`, or nothing for a path that has none.
+/// The file name of `path`, or an empty string for a path that has none.
 pub(crate) fn file_name(path: &Path) -> String {
     path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned())
 }
@@ -52,7 +52,7 @@ pub(crate) fn file_names(schemas: &[PathBuf]) -> String {
     names.join(", ")
 }
 
-/// The folder `path` is in, or nothing for a path that has none.
+/// The folder `path` is in, or an empty path for a path that has none.
 fn folder_of(path: &Path) -> PathBuf {
     path.parent().map_or_else(PathBuf::new, Path::to_path_buf)
 }

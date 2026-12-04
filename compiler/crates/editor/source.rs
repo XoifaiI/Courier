@@ -5,7 +5,7 @@
 //! lines from one and columns in bytes from one.
 
 use courier_compiler::Span;
-use courier_compiler::schema::{SourceFile, SpannedToken, Token, tokenize_file};
+use courier_compiler::schema::{SourceFile, SpannedToken, tokenize_file};
 use lsp_types::{Position, Range};
 
 /// One file's tokens, each with where it starts.
@@ -35,16 +35,10 @@ pub(crate) fn span_at(text: &str, position: Position) -> Span {
     Span { file: 0, line: position.line + 1, column: byte_column as u32 + 1 }
 }
 
-/// How many columns `token` takes in the source. A number is measured as Rust prints it, which
-/// can differ from how it was written.
-pub(crate) fn token_width(token: &Token) -> u32 {
-    match token {
-        Token::Name(name) => name.len() as u32,
-        Token::Keyword(keyword) => keyword.text().len() as u32,
-        Token::Symbol(symbol) => symbol.len() as u32,
-        Token::Number(number) => number.to_string().len() as u32,
-        Token::End => 1,
-    }
+/// How many columns `spanned` takes in the source: at least one, so the end of a file can be
+/// pointed at.
+pub(crate) fn token_width(spanned: &SpannedToken) -> u32 {
+    spanned.length.max(1)
 }
 
 /// The range of `length` columns from `span`, on its line.
@@ -56,14 +50,15 @@ pub(crate) fn lsp_range(text: &str, span: Span, length: u32) -> Range {
 
 /// The range of the token that starts at `span`, or of one column when no token starts there.
 pub(crate) fn token_range(text: &str, tokens: &[SpannedToken], span: Span) -> Range {
-    let length = tokens.iter().find(|spanned| spanned.span == span).map_or(1, |spanned| token_width(&spanned.token));
+    let length = tokens.iter().find(|spanned| spanned.span == span).map_or(1, token_width);
     lsp_range(text, span, length)
 }
 
 /// The index of the token under `span`.
 pub(crate) fn token_at(tokens: &[SpannedToken], span: Span) -> Option<usize> {
-    tokens.iter().position(|SpannedToken { token, span: start }| {
-        start.line == span.line && start.column <= span.column && span.column < start.column + token_width(token)
+    tokens.iter().position(|spanned| {
+        let start = spanned.span;
+        start.line == span.line && start.column <= span.column && span.column < start.column + token_width(spanned)
     })
 }
 
@@ -71,11 +66,12 @@ pub(crate) fn token_at(tokens: &[SpannedToken], span: Span) -> Option<usize> {
 /// cursor at the end of a word finds the word.
 pub(crate) fn name_at(text: &str, tokens: &[SpannedToken], position: Position) -> Option<usize> {
     let span = span_at(text, position);
-    tokens.iter().position(|SpannedToken { token, span: start }| {
-        token.word().is_some()
+    tokens.iter().position(|spanned| {
+        let start = spanned.span;
+        spanned.token.word().is_some()
             && start.line == span.line
             && start.column <= span.column
-            && span.column <= start.column + token_width(token)
+            && span.column <= start.column + token_width(spanned)
     })
 }
 
@@ -87,7 +83,7 @@ pub(crate) fn tokenize_unit<'s>(files: &[SourceFile<'s>]) -> Vec<FileTokens<'s>>
 
 #[cfg(test)]
 mod tests {
-    use courier_compiler::schema::tokenize;
+    use courier_compiler::schema::{Token, tokenize};
 
     use super::*;
 
@@ -121,5 +117,9 @@ mod tests {
         let tokens = tokenize(HIT).expect("the schema tokenizes");
         let damage = Span { file: 0, line: 1, column: 25 };
         assert_eq!(token_range(HIT, &tokens, damage), Range::new(Position::new(0, 24), Position::new(0, 30)));
+        let step = "float(0..1, 0.10)";
+        let tokens = tokenize(step).expect("the type tokenizes");
+        let tenth = Span { file: 0, line: 1, column: 13 };
+        assert_eq!(token_range(step, &tokens, tenth), Range::new(Position::new(0, 12), Position::new(0, 16)));
     }
 }

@@ -58,8 +58,8 @@ fn layout_error(files: &[SourceFile], tokens: &[FileTokens], path: &str, message
             found = field;
         }
     }
-    let SpannedToken { token, span } = &tokens[found];
-    FileError { file, range: lsp_range(files[file].text, *span, token_width(token)), message }
+    let spanned = &tokens[found];
+    FileError { file, range: lsp_range(files[file].text, spanned.span, token_width(spanned)), message }
 }
 
 /// The unit's first error: the compiler's, placed in its file at the token it is about.
@@ -120,7 +120,7 @@ mod tests {
         assert!(shown.value.starts_with("**Weapon**"));
         let files = [
             SourceFile::new("A.courier", "event Hit from Server { W: Weapon }"),
-            SourceFile::new("B.courier", "enum Weapon { Sword }"),
+            SourceFile::new("B.courier", "enum Weapon {}"),
         ];
         let found = diagnose_unit(&files);
         assert!(found[0].is_empty());

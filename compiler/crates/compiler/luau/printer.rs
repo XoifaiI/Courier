@@ -3,20 +3,29 @@
 use std::fmt::Write as _;
 
 use super::ast::{
-    Arena, BinOp, Branch, Compile, Entry, Expr, ExprId, Name, Stmt, TableStyle, TypeBody, TypeField, TypedName,
+    Arena, BinOp, Branch, Call, CallStyle, Compile, Declaration, Entry, Expr, ExprId, Function, Name, Stmt, TableStyle,
+    TypeBody, TypeField,
 };
 use super::own_names::OwnNames;
 
-/// Precedences beside `binary_precedence`: a unary operator binds tighter than any binary
-/// one, an atom never needs parentheses, and an if-expression or function binds loosest of
-/// all. A cast's `::` binds tighter than every operator, so what it casts is printed as an
-/// atom; the cast itself is still wrapped wherever it is an operand, since what follows its
-/// type could read as more of the type (`X :: T < 3` as a generic).
-const UNARY: u8 = 7;
-const ATOM: u8 = 10;
+/// What is wrapped in parentheses wherever it is an operand: an if-expression, a function and a
+/// cast. A cast is wrapped because what follows its type could read as more of the type
+/// (`X :: T < 3` as a generic).
 const LOOSEST: u8 = 0;
 
-/// How tightly a binary operator binds, in Luau's order.
+/// A unary operator: `not`, `#` or a negative number. It binds tighter than any binary
+/// operator.
+const UNARY: u8 = 7;
+
+/// A literal, table or `...`. It needs no parentheses as an operand, but needs them where it is
+/// called or indexed (`("x"):len()`). A cast prints its operand at least this tight.
+const SIMPLE: u8 = 9;
+
+/// A name, field, index or call. It needs parentheses nowhere.
+const PREFIX: u8 = 10;
+
+/// How tightly a binary operator binds, in Luau's order. 4 is Luau's `..`, which generated code
+/// does not use.
 fn binary_precedence(op: BinOp) -> u8 {
     match op {
         BinOp::Or => 1,
@@ -27,13 +36,15 @@ fn binary_precedence(op: BinOp) -> u8 {
     }
 }
 
-/// Whether `a op (b op c)` equals `(a op b) op c`, so the right side needs no parentheses at
-/// the same precedence.
+/// Whether `a op (b op c)` is taken to equal `(a op b) op c`, so the right side needs no
+/// parentheses at the same precedence. For `+` and `*` on numbers that holds exactly only while
+/// every value is a whole number below 2^53.
 fn is_associative(op: BinOp) -> bool {
     matches!(op, BinOp::Add | BinOp::Mul | BinOp::Or | BinOp::And)
 }
 
-/// A number as Luau source: a whole number without a fraction.
+/// A number as Luau source: a whole number without a fraction. A value that is not finite
+/// prints as `inf` or `NaN`, which Luau does not read as a number.
 pub fn number(value: f64) -> String {
     if value.fract() == 0.0 && value.abs() < 1e15 { format!("{}", value as i64) } else { format!("{value:?}") }
 }
@@ -102,15 +113,15 @@ impl Printer<'_, '_> {
         self.separated(names, |printer, name| printer.name(*name));
     }
 
-    fn parameters(&mut self, parameters: &[TypedName]) {
+    /// A function's parameters and return type: `(A: T, ...: any): R`.
+    fn signature(&mut self, function: &Function) {
         self.out.push('(');
-        self.separated(parameters, |printer, parameter| printer.typed(parameter.name, &parameter.ty));
+        self.separated(&function.parameters, |printer, parameter| printer.typed(parameter.name, &parameter.ty));
+        if function.vararg {
+            self.out.push_str(if function.parameters.is_empty() { "...: any" } else { ", ...: any" });
+        }
         self.out.push(')');
-    }
-
-    /// `: type` after a function's parameters, if it has a return type.
-    fn returns(&mut self, returns: Option<&str>) {
-        if let Some(returns) = returns {
+        if let Some(returns) = &function.returns {
             let _ = write!(self.out, ": {returns}");
         }
     }
@@ -143,10 +154,8 @@ impl Printer<'_, '_> {
                 if let Some(ty) = ty {
                     let _ = write!(self.out, ": {ty}");
                 }
-                if let Some(value) = value {
-                    self.out.push_str(" = ");
-                    self.expr(*value, depth);
-                }
+                self.out.push_str(" = ");
+                self.expr(*value, depth);
                 self.out.push('\n');
             }
             Stmt::Locals { names, ty, value } => {
@@ -161,7 +170,10 @@ impl Printer<'_, '_> {
             }
             Stmt::Declare(declared) => {
                 self.out.push_str("local ");
-                self.separated(declared, |printer, declared| printer.typed(declared.name, &declared.ty));
+                self.separated(declared, |printer, Declaration { name, ty }| match ty {
+                    Some(ty) => printer.typed(*name, ty),
+                    None => printer.name(*name),
+                });
                 self.out.push('\n');
             }
             Stmt::Assign(targets, values) => {
@@ -172,15 +184,15 @@ impl Printer<'_, '_> {
             }
             Stmt::Compound(target, op, value) => {
                 self.expr(*target, depth);
-                let _ = write!(self.out, " {}= ", op.symbol());
+                let _ = write!(self.out, " {} ", op.symbol());
                 self.expr(*value, depth);
                 self.out.push('\n');
             }
-            Stmt::Call(call) => {
-                self.expr(*call, depth);
+            Stmt::Call { call, style: CallStyle::OneLine } => {
+                self.call(call, depth);
                 self.out.push('\n');
             }
-            Stmt::CallLines(call) => self.call_lines(*call, depth),
+            Stmt::Call { call, style: CallStyle::ArgumentPerLine } => self.call_per_line(call, depth),
             Stmt::If { branches, otherwise } => {
                 for (position, Branch { condition, body }) in branches.iter().enumerate() {
                     if position > 0 {
@@ -236,17 +248,16 @@ impl Printer<'_, '_> {
                 self.out.push('\n');
             }
             Stmt::Break => self.out.push_str("break\n"),
-            Stmt::Function { compile, name, parameters, returns, body } => {
-                if *compile == Compile::Native {
+            Stmt::Function { name, function } => {
+                if function.compile == Compile::Native {
                     self.out.push_str("@native\n");
                     self.indent(depth);
                 }
                 self.out.push_str("local function ");
                 self.name(*name);
-                self.parameters(parameters);
-                self.returns(returns.as_deref());
+                self.signature(function);
                 self.out.push('\n');
-                self.body(body, depth);
+                self.body(&function.body, depth);
             }
             Stmt::TypeAlias { name, generics, body } => match body {
                 TypeBody::Inline(ty) => {
@@ -268,40 +279,28 @@ impl Printer<'_, '_> {
         }
     }
 
-    /// A call with each argument on its own line.
-    fn call_lines(&mut self, call: ExprId, depth: usize) {
-        let arena = self.arena;
-        let arguments = match arena.expr(call) {
-            Expr::Call(callee, arguments) => {
-                self.operand(*callee, ATOM, depth);
-                arena.list(arguments)
-            }
-            Expr::Method(object, method, arguments) => {
-                self.operand(*object, ATOM, depth);
+    /// What a call is made on: `callee` or `object:method`.
+    fn call_target(&mut self, call: &Call, depth: usize) {
+        match call {
+            Call::Function { callee, .. } => self.operand(*callee, PREFIX, depth),
+            Call::Method { object, method, .. } => {
+                self.operand(*object, PREFIX, depth);
                 let _ = write!(self.out, ":{method}");
-                arena.list(arguments)
             }
-            Expr::Name(_)
-            | Expr::Field(..)
-            | Expr::Index(..)
-            | Expr::Number(_)
-            | Expr::Hex(_)
-            | Expr::Str(_)
-            | Expr::Nil
-            | Expr::Bool(_)
-            | Expr::Vararg
-            | Expr::Binary(..)
-            | Expr::Not(_)
-            | Expr::Length(_)
-            | Expr::If { .. }
-            | Expr::Table(..)
-            | Expr::Cast(..)
-            | Expr::Function(_) => {
-                self.expr(call, depth);
-                self.out.push('\n');
-                return;
-            }
-        };
+        }
+    }
+
+    fn call(&mut self, call: &Call, depth: usize) {
+        self.call_target(call, depth);
+        self.out.push('(');
+        self.list(self.arena.list(call.arguments()), depth);
+        self.out.push(')');
+    }
+
+    /// A call with each argument on its own line.
+    fn call_per_line(&mut self, call: &Call, depth: usize) {
+        self.call_target(call, depth);
+        let arguments = self.arena.list(call.arguments());
         if arguments.is_empty() {
             self.out.push_str("()\n");
             return;
@@ -323,18 +322,14 @@ impl Printer<'_, '_> {
             Expr::Not(_) | Expr::Length(_) => UNARY,
             Expr::If { .. } | Expr::Cast(..) | Expr::Function(_) => LOOSEST,
             Expr::Number(value) if *value < 0.0 => UNARY,
-            Expr::Name(_)
-            | Expr::Field(..)
-            | Expr::Index(..)
-            | Expr::Call(..)
-            | Expr::Method(..)
-            | Expr::Number(_)
+            Expr::Number(_)
             | Expr::Hex(_)
             | Expr::Str(_)
             | Expr::Nil
             | Expr::Bool(_)
             | Expr::Vararg
-            | Expr::Table(..) => ATOM,
+            | Expr::Table(..) => SIMPLE,
+            Expr::Name(_) | Expr::Field(..) | Expr::Index(..) | Expr::Call(_) => PREFIX,
         }
     }
 
@@ -354,28 +349,17 @@ impl Printer<'_, '_> {
         match arena.expr(id) {
             Expr::Name(name) => self.name(*name),
             Expr::Field(object, field) => {
-                self.operand(*object, ATOM, depth);
+                self.operand(*object, PREFIX, depth);
                 self.out.push('.');
                 self.out.push_str(field);
             }
             Expr::Index(object, key) => {
-                self.operand(*object, ATOM, depth);
+                self.operand(*object, PREFIX, depth);
                 self.out.push('[');
                 self.expr(*key, depth);
                 self.out.push(']');
             }
-            Expr::Call(callee, arguments) => {
-                self.operand(*callee, ATOM, depth);
-                self.out.push('(');
-                self.list(arena.list(arguments), depth);
-                self.out.push(')');
-            }
-            Expr::Method(object, method, arguments) => {
-                self.operand(*object, ATOM, depth);
-                let _ = write!(self.out, ":{method}(");
-                self.list(arena.list(arguments), depth);
-                self.out.push(')');
-            }
+            Expr::Call(call) => self.call(call, depth),
             Expr::Number(value) => self.out.push_str(&number(*value)),
             Expr::Hex(value) => {
                 let _ = write!(self.out, "0x{value:X}");
@@ -417,17 +401,16 @@ impl Printer<'_, '_> {
             }
             Expr::Table(entries, style) => self.table(arena.entries(entries), *style, depth),
             Expr::Cast(inner, ty) => {
-                self.operand(*inner, ATOM, depth);
+                self.operand(*inner, SIMPLE, depth);
                 let _ = write!(self.out, " :: {ty}");
             }
-            Expr::Function(index) => {
-                let function = arena.function_at(*index);
+            Expr::Function(id) => {
+                let function = arena.function_at(*id);
                 if function.compile == Compile::Native {
                     self.out.push_str("@native ");
                 }
                 self.out.push_str("function");
-                self.parameters(&function.parameters);
-                self.returns(function.returns.as_deref());
+                self.signature(function);
                 self.out.push('\n');
                 self.block(&function.body, depth + 1);
                 self.indent(depth);
@@ -483,7 +466,7 @@ pub fn print(arena: &Arena, block: &[Stmt]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::luau::ast::{Ast, Entry, TypedName, local};
+    use crate::luau::ast::{Ast, Entry, TypedName, decrease, increase, local, scale};
 
     fn printed(build: impl FnOnce(&Ast<'static>) -> Vec<Stmt<'static>>) -> String {
         let ast = Ast::default();
@@ -500,6 +483,28 @@ mod tests {
             vec![local(Name::Fixed("X"), scaled), local(Name::Fixed("Y"), chain), local(Name::Fixed("Z"), nested)]
         });
         assert_eq!(text, "local X = (A + 1) * 8\nlocal Y = A + B * 4 + C\nlocal Z = A - (B - C)\n");
+    }
+
+    #[test]
+    fn literals_are_wrapped_where_they_are_called_or_indexed() {
+        let text = printed(|ast| {
+            let length = ast.method(ast.string("x"), "len", []);
+            let empty = ast.field(ast.table([], TableStyle::OneLine), "X");
+            let first = ast.index(ast.vararg(), ast.number(1));
+            let named = ast.method(ast.field(ast.fixed("A"), "B"), "C", []);
+            let cast = ast.cast(ast.number(5), "number");
+            vec![
+                local(Name::Fixed("L"), length),
+                local(Name::Fixed("E"), empty),
+                local(Name::Fixed("F"), first),
+                local(Name::Fixed("N"), named),
+                local(Name::Fixed("C"), cast),
+            ]
+        });
+        assert_eq!(
+            text,
+            "local L = (\"x\"):len()\nlocal E = ({}).X\nlocal F = (...)[1]\nlocal N = A.B:C()\nlocal C = 5 :: number\n"
+        );
     }
 
     #[test]
@@ -536,13 +541,8 @@ mod tests {
             let body = || vec![Stmt::Return(vec![ast.fixed("A")])];
             let parameters = || vec![TypedName::new(Name::Fixed("A"), "number")];
             let closure = ast.function(Compile::Native, parameters(), Some("number".into()), body());
-            let local_function = Stmt::Function {
-                compile: Compile::Native,
-                name: Name::Fixed("Read"),
-                parameters: parameters(),
-                returns: Some("number".into()),
-                body: body(),
-            };
+            let function = Function::new(Compile::Native, parameters(), Some("number".into()), body());
+            let local_function = Stmt::Function { name: Name::Fixed("Read"), function };
             vec![Stmt::Do(vec![local_function]), local(Name::Fixed("F"), closure)]
         });
         assert_eq!(
@@ -566,13 +566,8 @@ mod tests {
     fn a_function_with_no_return_type_prints_none() {
         let text = printed(|ast| {
             let closure = ast.function(Compile::Interpreted, Vec::new(), None, Vec::new());
-            let local_function = Stmt::Function {
-                compile: Compile::Interpreted,
-                name: Name::Fixed("F"),
-                parameters: Vec::new(),
-                returns: None,
-                body: Vec::new(),
-            };
+            let function = Function::new(Compile::Interpreted, Vec::new(), None, Vec::new());
+            let local_function = Stmt::Function { name: Name::Fixed("F"), function };
             vec![local_function, local(Name::Fixed("G"), closure)]
         });
         assert_eq!(text, "local function F()\nend\nlocal G = function()\nend\n");
@@ -588,8 +583,76 @@ mod tests {
     fn methods_and_fields_print_on_their_object() {
         let text = printed(|ast| {
             let handle = ast.method(ast.field(ast.fixed("EVENTS"), "Hit"), "Handle", [ast.fixed("Handler"), ast.nil()]);
-            vec![Stmt::Call(handle)]
+            vec![ast.run(handle)]
         });
         assert_eq!(text, "EVENTS.Hit:Handle(Handler, nil)\n");
+    }
+
+    #[test]
+    fn a_vararg_follows_the_parameters() {
+        let text = printed(|_| {
+            let parameters = vec![TypedName::new(Name::Fixed("A"), "number")];
+            let with = Function::new(Compile::Interpreted, parameters, None, Vec::new()).with_vararg();
+            let alone = Function::new(Compile::Interpreted, Vec::new(), None, Vec::new()).with_vararg();
+            vec![
+                Stmt::Function { name: Name::Fixed("F"), function: with },
+                Stmt::Function { name: Name::Fixed("G"), function: alone },
+            ]
+        });
+        assert_eq!(
+            text,
+            "local function F(A: number, ...: any)
+end
+local function G(...: any)
+end
+"
+        );
+    }
+
+    #[test]
+    fn call_statements_print_on_one_line_or_an_argument_to_a_line() {
+        let text = printed(|ast| {
+            let one = ast.invoke("F", [ast.number(1), ast.number(2)]);
+            let many = ast.method(ast.fixed("O"), "M", [ast.number(1), ast.number(2)]);
+            let none = ast.invoke("G", []);
+            vec![
+                ast.run(one),
+                ast.call_statement(many, CallStyle::ArgumentPerLine),
+                ast.call_statement(none, CallStyle::ArgumentPerLine),
+            ]
+        });
+        assert_eq!(
+            text,
+            "F(1, 2)
+O:M(
+	1,
+	2
+)
+G()
+"
+        );
+    }
+
+    #[test]
+    fn declarations_and_compound_assignments_print() {
+        let text = printed(|ast| {
+            vec![
+                Stmt::Declare(vec![
+                    Declaration::typed(Name::Fixed("A"), "number"),
+                    Declaration::untyped(Name::Fixed("B")),
+                ]),
+                increase(ast.fixed("A"), ast.number(1)),
+                decrease(ast.fixed("A"), ast.number(2)),
+                scale(ast.fixed("A"), ast.number(3)),
+            ]
+        });
+        assert_eq!(
+            text,
+            "local A: number, B
+A += 1
+A -= 2
+A *= 3
+"
+        );
     }
 }

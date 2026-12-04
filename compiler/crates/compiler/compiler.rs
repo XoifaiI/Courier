@@ -9,4 +9,6 @@ mod luau;
 pub mod schema;
 
 pub use compile::{compile, compile_schema};
-pub use error::{Error, LayoutError, SchemaError, Span};
+pub use error::Error;
+pub use layout::LayoutError;
+pub use schema::{SchemaError, Span};

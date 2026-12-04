@@ -1,5 +1,9 @@
 --!strict
 
+--[=[
+	Zap: fires and listens for each test through Zap, for the Throughput and Attack runs.
+--]=]
+
 local RunService = game:GetService("RunService")
 
 local TESTS = { "Booleans", "Dict", "Entities", "Numbers", "Strings", "Vectors" }

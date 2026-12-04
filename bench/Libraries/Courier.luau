@@ -1,5 +1,11 @@
 --!strict
 
+--[=[
+	Courier: fires and listens for each test through Courier, for the Throughput and Attack runs.
+	It raises Config.MaxFrameBytes to 16777216 before the generated module is required, so the
+	Attack run meets Courier with a larger frame limit than its default.
+--]=]
+
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local TESTS = { "Booleans", "Dict", "Entities", "Numbers", "Strings", "Vectors" }

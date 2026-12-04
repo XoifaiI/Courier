@@ -4,9 +4,18 @@
 use super::CARRY;
 use super::write::Writer;
 use crate::luau::builtins::{BAND, FLOOR, LSHIFT, READU8, WRITEU32};
-use crate::luau::{BinOp, Block, ExprId, Name, Stmt, assign, decrease, increase, local, when};
+use crate::luau::{BinOp, Block, ExprId, Name, Stmt, assign, decrease, increase, local, scale, when};
 
-/// The Luau locals of an accumulator.
+/// The bits already written below the cursor in its byte `byte`: that byte kept below `scale`,
+/// which is `2 ^ (cursor bits into its byte)`. A word written from the cursor's byte starts
+/// with them, so it does not erase them.
+pub(super) fn bits_below_cursor<'a>(writer: &Writer<'_, '_, 'a>, byte: Name<'a>, scale: ExprId) -> ExprId {
+    let ast = writer.emitter.ast;
+    let written = ast.invoke(READU8, [writer.stream(), ast.name(byte)]);
+    ast.invoke(BAND, [written, ast.sub(scale, ast.number(1))])
+}
+
+/// A 32-bit word filled a few bits at a time, held in four Luau locals.
 #[derive(Clone, Copy)]
 pub(super) struct Accumulator<'a> {
     /// Where the word is written.
@@ -34,8 +43,7 @@ impl<'a> Accumulator<'a> {
     /// written, so the word starts with them.
     pub(super) fn open(&self, writer: &Writer<'_, '_, 'a>) -> Block<'a> {
         let ast = writer.emitter.ast;
-        let written = ast.invoke(READU8, [writer.stream(), ast.name(self.byte)]);
-        let below = ast.invoke(BAND, [written, ast.sub(ast.name(self.scale), ast.number(1))]);
+        let below = bits_below_cursor(writer, self.byte, ast.name(self.scale));
         vec![
             local(self.byte, ast.floor_div(writer.cursor(), ast.number(8))),
             local(self.fill, ast.invoke(BAND, [writer.cursor(), ast.number(7)])),
@@ -48,16 +56,16 @@ impl<'a> Accumulator<'a> {
     pub(super) fn add(&self, writer: &Writer<'_, '_, 'a>, value: ExprId, room: ExprId, bits: ExprId) -> Block<'a> {
         let ast = writer.emitter.ast;
         let full = vec![
-            Stmt::Call(ast.invoke(WRITEU32, [writer.stream(), ast.name(self.byte), ast.name(self.word)])),
+            ast.run(ast.invoke(WRITEU32, [writer.stream(), ast.name(self.byte), ast.name(self.word)])),
             increase(ast.name(self.byte), ast.number(4)),
             // What did not fit in the word just written starts the next one.
             assign(ast.name(self.word), ast.invoke(FLOOR, [ast.mul(ast.name(self.word), ast.number(CARRY))])),
-            Stmt::Compound(ast.name(self.scale), BinOp::Mul, ast.number(CARRY)),
+            scale(ast.name(self.scale), ast.number(CARRY)),
             decrease(ast.name(self.fill), ast.number(32)),
         ];
         vec![
             increase(ast.name(self.word), ast.mul(value, ast.name(self.scale))),
-            Stmt::Compound(ast.name(self.scale), BinOp::Mul, room),
+            scale(ast.name(self.scale), room),
             increase(ast.name(self.fill), bits),
             when(ast.binary(BinOp::Le, ast.number(32), ast.name(self.fill)), full),
         ]
@@ -67,6 +75,6 @@ impl<'a> Accumulator<'a> {
     /// overwrites that.
     pub(super) fn close(&self, writer: &Writer<'_, '_, 'a>) -> Stmt<'a> {
         let ast = writer.emitter.ast;
-        Stmt::Call(ast.invoke(WRITEU32, [writer.stream(), ast.name(self.byte), ast.name(self.word)]))
+        ast.run(ast.invoke(WRITEU32, [writer.stream(), ast.name(self.byte), ast.name(self.word)]))
     }
 }

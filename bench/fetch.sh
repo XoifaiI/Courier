@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
+# Vendors every library the bench compares, at pinned versions, into vendor/ (git-ignored), with
+# the limits the bench needs raised, compiles each code generator's schema from schemas/, then
+# runs codec.sh for the Codec run. Needs git, gh, curl and unzip, and Courier's release build.
+# It downloads the Windows builds of Blink and Zap, so it runs on Windows only.
 set -euo pipefail
 cd "$(dirname "$0")"
 
 LYNC_COMMIT=3dbcbd3
 QUICKNET_COMMIT=edba9a2
 BLINK_VERSION=v0.18.9
-BLINKBLOX_VERSION=v1.3.1
+BLINKBLOX_VERSION=v1.6.3
 ZAP_VERSION=v0.6.29
 NETRAY_VERSION=v0.2.0
 SQUASH_VERSION=v5.0.0
@@ -34,6 +38,9 @@ cp -r "$WORK/quicknet/src" vendor/quicknet
 cp "$WORK/quicknet/LICENSE" vendor/quicknet.LICENSE
 sed -i -e 's/MaxCallsPerFrame = 100,/MaxCallsPerFrame = 65535,/' \
 	-e 's/MaxPacketSize = 50000,/MaxPacketSize = 2000000,/' vendor/quicknet/Config.luau
+for Raised in 'MaxCallsPerFrame = 65535,' 'MaxPacketSize = 2000000,'; do
+	grep -qF "$Raised" vendor/quicknet/Config.luau || { echo "QuickNet's Config no longer has the line that sets ${Raised%% *}" >&2; exit 1; }
+done
 
 Clone Data-Oriented-House/Squash squash "$SQUASH_VERSION"
 rm -rf vendor/squash
@@ -84,12 +91,6 @@ cp "$WORK/lemonsignal/LICENSE" vendor/paknet-lemonsignal.LICENSE
 cp "$WORK/typed-promise/LICENSE" vendor/paknet-typed-promise.LICENSE
 cp "$WORK/promise/LICENSE" vendor/paknet-promise.LICENSE
 
-if [ -d vendor/packet ]; then
-	sed -i 's/if bytes > 8_000 then/if bytes > 2_000_000_000 then/' vendor/packet/init.luau
-else
-	echo "vendor/packet is missing, so Packet is left out"
-fi
-
 gh release download "$BLINK_VERSION" --repo 1Axen/blink -p "blink-windows-x86_64.tar.gz" -D "$WORK"
 tar xzf "$WORK/blink-windows-x86_64.tar.gz" -C "$WORK"
 rm -rf vendor/blink
@@ -98,7 +99,7 @@ rm -rf vendor/blink
 gh release download "$BLINKBLOX_VERSION" --repo XopoIII/BlinkBlox -p "blinkblox-windows-x86_64.tar.gz" -D "$WORK"
 tar xzf "$WORK/blinkblox-windows-x86_64.tar.gz" -C "$WORK"
 rm -rf vendor/blinkblox
-(cd schemas && "$WORK/blinkblox.exe" Bench.blinkblox. -y -q)
+(cd schemas && "$WORK/blinkblox.exe" Bench.blinkblox -y -q)
 curl -fsSL "https://raw.githubusercontent.com/XopoIII/BlinkBlox/$BLINKBLOX_VERSION/LICENSE" -o vendor/blinkblox.LICENSE
 
 gh release download "$ZAP_VERSION" --repo red-blox/zap -p "zap-${ZAP_VERSION#v}-windows-x86_64.zip" -D "$WORK"
@@ -117,3 +118,5 @@ cp "$WORK/netray/LICENSE" vendor/netraycompile.LICENSE
 
 ../compiler/target/release/courier.exe --runtime 'game:GetService("ReplicatedStorage"):WaitForChild("Courier")' schemas/Bench.courier vendor/net
 rm -rf "$WORK"
+
+bash codec.sh

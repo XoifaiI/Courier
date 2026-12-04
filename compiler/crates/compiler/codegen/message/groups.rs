@@ -1,5 +1,5 @@
-//! Groups: small values that share bits as the digits of one number. Three values of 0..4
-//! take 7 bits as `a + 5b + 25c`, not 9 as three fields of 3 bits each.
+//! Groups: small values that share bits as the digits of one number. Three values from 0
+//! to 4 take 7 bits as `a + 5b + 25c`, not 9 as three fields of 3 bits each.
 //!
 //! A group of more than 32 bits is kept in two leaves, its low and high words.
 
@@ -9,10 +9,11 @@ use super::write::{Writer, number};
 use super::{CARRY, WORD};
 use crate::layout::{LeafSlot, NodeId};
 use crate::luau::builtins::FLOOR;
-use crate::luau::{Block, ExprId, Name, Stmt, assign, local, when};
+use crate::luau::{Block, ExprId, Name, assign, local, when};
 
 impl<'a> Writer<'_, '_, 'a> {
-    /// Sums each included group's digits into its leaves. A group is included by its low leaf.
+    /// Packs each included group's digits into its leaves. A group is included by its low leaf.
+    /// A leaf with `predeclared` set already has its local, so it is assigned, not declared.
     pub(super) fn store_groups(
         &self,
         node: NodeId,
@@ -22,22 +23,22 @@ impl<'a> Writer<'_, '_, 'a> {
     ) -> Block<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let mut out = Vec::new();
-        for group in emitter.layout.groups(node).iter().filter(|group| include(group.low.0 as usize)) {
+        for group in emitter.layout.groups(node).iter().filter(|group| include(group.low.index())) {
             let terms: Vec<ExprId> = group
                 .members
                 .iter()
                 .map(|member| {
-                    let value = ast.name(locals[member.0 as usize]);
-                    let digit = emitter.layout.leaf(node, *member).digit.expect("a group's member is a digit");
+                    let value = ast.name(locals[member.index()]);
+                    let digit = emitter.layout.leaf(node, *member).digit().expect("a group's member is a digit");
                     if digit.place == 1 { value } else { ast.mul(value, ast.number(digit.place as f64)) }
                 })
                 .collect();
             let packed = ast.sum(terms);
-            let low = group.low.0 as usize;
+            let low = group.low.index();
             match group.high {
                 None => out.push(self.bind(low, locals, packed, predeclared)),
                 Some(high) => {
-                    let high = high.0 as usize;
+                    let high = high.index();
                     let whole = emitter.temp('R');
                     out.push(number(whole, packed));
                     let high_word = ast.invoke(FLOOR, [ast.mul(ast.name(whole), ast.number(CARRY))]);
@@ -59,8 +60,9 @@ pub(super) struct GroupReads<'a> {
 }
 
 impl<'a> Reader<'_, '_, 'a> {
-    /// Splits each group back into its digits, refusing a sum past the group's largest where
-    /// the reader checks values.
+    /// Splits each group back into its digits, refusing a packed number above the group's
+    /// largest where the reader checks values.
+    ///
     /// `part` reads a low or high leaf; `only` picks one group, for a wide head.
     pub(super) fn group_reads(
         &self,
@@ -81,22 +83,22 @@ impl<'a> Reader<'_, '_, 'a> {
                 Some(high) => ast.add(part(group.low), ast.mul(part(high), ast.number(WORD))),
             };
             let mut quotient = emitter.temp('R');
-            out.push(Stmt::Local { name: quotient, ty: Some("number".into()), value: Some(packed) });
+            out.push(number(quotient, packed));
             if self.checks_values() {
                 out.push(when(ast.gt(ast.name(quotient), ast.number((group.product - 1) as f64)), refuse()));
             }
             for (member_index, member) in group.members.iter().enumerate() {
-                let digit = emitter.layout.leaf(node, *member).digit.expect("a group's member is a digit");
+                let digit = emitter.layout.leaf(node, *member).digit().expect("a group's member is a digit");
                 if member_index + 1 == group.members.len() {
-                    digits[member.0 as usize] = Some(ast.name(quotient));
+                    digits[member.index()] = Some(ast.name(quotient));
                     break;
                 }
                 let next = emitter.temp('Q');
-                // `//` by the base: a floor of the product with the rounded-up reciprocal split
-                // three digits in 18.5 ns against 19.6, too little to see in a reader.
+                // Floor division by the base. Measured: a multiplication by a rounded-up
+                // reciprocal split three digits in 18.5 ns against 19.6, not worth the extra code.
                 out.push(local(next, ast.floor_div(ast.name(quotient), ast.number(digit.base as f64))));
                 let rest = ast.sub(ast.name(quotient), ast.mul(ast.name(next), ast.number(digit.base as f64)));
-                digits[member.0 as usize] = Some(rest);
+                digits[member.index()] = Some(rest);
                 quotient = next;
             }
         }
@@ -104,6 +106,7 @@ impl<'a> Reader<'_, '_, 'a> {
     }
 
     /// Reads a node's groups into their members' locals, once its low and high leaves are read.
+    /// Returns one block for the whole head, or one per group when the head is read in segments.
     pub(super) fn read_groups(
         &self,
         context: ReadContext<'a>,
@@ -121,7 +124,7 @@ impl<'a> Reader<'_, '_, 'a> {
         };
         let mut out = Vec::new();
         for pass in passes {
-            let part = |slot: LeafSlot| ast.name(locals[slot.0 as usize]);
+            let part = |slot: LeafSlot| ast.name(locals[slot.index()]);
             let GroupReads { statements: mut split, digits } =
                 self.group_reads(node, part, || vec![self.refuse()], pass);
             for ((leaf, name), digit) in leaves.iter().zip(locals).zip(digits) {

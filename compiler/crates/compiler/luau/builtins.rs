@@ -1,7 +1,6 @@
 //! The Luau globals and library functions, and the Roblox datatype members, that generated
-//! code uses, spelled as they are printed: `typeof`, `buffer.readu8`, `Vector3.new`. Each is
-//! used by that fixed name, so `OwnNames` keeps the module's own names clear of its first part
-//! (`buffer`).
+//! code uses, spelled as they are printed: `typeof`, `buffer.readu8`, `Vector3.new`.
+//! `OwnNames` keeps the module's own names clear of the first part of each (`buffer`, `bit32`).
 
 pub const BAND: &str = "bit32.band";
 pub const BOR: &str = "bit32.bor";
@@ -31,23 +30,22 @@ pub const BUFFER_CREATE: &str = "buffer.create";
 pub const BUFFER_FILL: &str = "buffer.fill";
 pub const BUFFER_LEN: &str = "buffer.len";
 
-pub const ABS: &str = "math.abs";
 pub const FLOOR: &str = "math.floor";
 pub const MAX: &str = "math.max";
 pub const MIN: &str = "math.min";
 pub const ROUND: &str = "math.round";
 
 pub const TABLE_CREATE: &str = "table.create";
-/// Rather than `#`: Bench's 500 strings wrote 9.7% slower natively with `#`, 4% faster
+/// `string.len` is used rather than `#`.
+///
+/// Measured: Bench's 500 strings wrote 9.7% slower natively with `#`, and 4% faster
 /// interpreted.
 pub const STRING_LEN: &str = "string.len";
 pub const TABLE_CLONE: &str = "table.clone";
-
-pub const STRING_SUB: &str = "string.sub";
+pub const TABLE_MOVE: &str = "table.move";
 
 pub const TYPEOF: &str = "typeof";
 pub const ERROR: &str = "error";
 pub const REQUIRE: &str = "require";
 pub const VECTOR3_NEW: &str = "Vector3.new";
-pub const VECTOR3_ZERO: &str = "Vector3.zero";
 pub const CFRAME_NEW: &str = "CFrame.new";

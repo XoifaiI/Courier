@@ -11,23 +11,13 @@
 //!   level of a chain of operators, so `A + B + C + D` holds three.
 //! - A numeric or generic `for` holds three registers of its own for the whole loop.
 //!
-//! How a generator stays inside them:
+//! `check` measures a finished chunk, so a function over the limits is an error naming it,
+//! rather than Luau that fails to load. `Usage::of` measures one function.
 //!
-//! - Keep few values alive at once. Read a value where it is used rather than into a local
-//!   up front, and end locals' lives with `Stmt::Do` where a reader can see it, as each
-//!   segment of a wide head does.
-//! - Plan a part from the layout before its code exists, against a share of `MAX_LOCALS`
-//!   that leaves room for the code around it, as `segments::is_wide` plans a head.
-//! - Choose between two forms of a function by measuring the first with `Usage::of`, as the
-//!   module keeps its functions in locals and moves them into tables only when that does
-//!   not fit.
-//! - `check` the finished chunk. A function over the limits is then an error naming it,
-//!   rather than Luau that fails to load.
-//!
-//! The counts follow the Luau compiler closely but not exactly: where they differ, they
-//! count more than the compiler, so a function that fits here loads.
+//! The counts follow the Luau compiler closely but not exactly. The tests' cases were checked
+//! by hand against `luau.exe` 0.748.
 
-use super::ast::{Ast, BinOp, Block, Branch, Expr, ExprId, Name, Stmt, TypedName};
+use super::ast::{Ast, BinOp, Block, Branch, Call, Declaration, Expr, ExprId, Function, Name, Stmt, TypedName};
 
 /// The most locals, parameters included, a function may have alive at once.
 pub const MAX_LOCALS: u32 = 200;
@@ -234,8 +224,8 @@ impl<'t, 'a> Walker<'t, 'a> {
     }
 
     /// Measures a function inside this one, on its own, and counts what it captures.
-    fn nested(&mut self, name: String, parameters: &[TypedName<'a>], body: &Block<'a>) {
-        let measured = measure(self.ast, parameters, body);
+    fn nested(&mut self, name: String, function: &Function<'a>) {
+        let measured = measure(self.ast, &function.parameters, &function.body);
         if !measured.usage.fits() {
             self.oversized.push(Oversized { function: Some(name), usage: measured.usage });
         }
@@ -292,7 +282,7 @@ impl<'t, 'a> Walker<'t, 'a> {
     fn statement(&mut self, statement: &Stmt<'a>) {
         match statement {
             Stmt::Local { name, ty: _, value } => {
-                let needed = value.map_or(0, |value| self.value(value));
+                let needed = self.value(*value);
                 self.needs(needed.saturating_sub(1));
                 self.declare(*name);
             }
@@ -304,7 +294,7 @@ impl<'t, 'a> Walker<'t, 'a> {
                 }
             }
             Stmt::Declare(declared) => {
-                for TypedName { name, .. } in declared {
+                for Declaration { name, .. } in declared {
                     self.declare(*name);
                 }
             }
@@ -317,8 +307,8 @@ impl<'t, 'a> Walker<'t, 'a> {
                 let value_needs = self.operand(*value);
                 self.needs(target_needs + value_needs + 1);
             }
-            Stmt::Call(call) | Stmt::CallLines(call) => {
-                let needed = self.value(*call);
+            Stmt::Call { call, .. } => {
+                let needed = self.call(call);
                 self.needs(needed);
             }
             Stmt::If { branches, otherwise } => {
@@ -365,9 +355,9 @@ impl<'t, 'a> Walker<'t, 'a> {
                 let needed = self.values(values);
                 self.needs(needed);
             }
-            Stmt::Function { name, parameters, body, .. } => {
+            Stmt::Function { name, function } => {
                 self.declare(*name);
-                self.nested(self.ast.name_text(*name), parameters, body);
+                self.nested(self.ast.name_text(*name), function);
             }
             // A template's top-level locals are taken to live to the end of the block, as
             // its functions capture them.
@@ -427,8 +417,7 @@ impl<'t, 'a> Walker<'t, 'a> {
             }
             Expr::Field(object, _) => self.operand(object),
             Expr::Index(object, key) => self.operand(object) + self.operand(key),
-            Expr::Call(..)
-            | Expr::Method(..)
+            Expr::Call(_)
             | Expr::Number(_)
             | Expr::Hex(_)
             | Expr::Str(_)
@@ -451,8 +440,7 @@ impl<'t, 'a> Walker<'t, 'a> {
             Expr::Name(name) => self.ast.name_text(name),
             Expr::Field(object, field) => format!("{}.{field}", self.target_text(object)),
             Expr::Index(object, _) => format!("{}[]", self.target_text(object)),
-            Expr::Call(..)
-            | Expr::Method(..)
+            Expr::Call(_)
             | Expr::Number(_)
             | Expr::Hex(_)
             | Expr::Str(_)
@@ -496,16 +484,7 @@ impl<'t, 'a> Walker<'t, 'a> {
                 let key_needs = self.operand(key);
                 1 + object_needs.max(object_needs.min(1) + key_needs)
             }
-            Expr::Call(callee, arguments) => {
-                let callee_needs = self.value(callee);
-                let arguments = self.ast.list(&arguments);
-                callee_needs.max(1 + self.values(&arguments))
-            }
-            Expr::Method(object, _, arguments) => {
-                let object_needs = self.value(object);
-                let arguments = self.ast.list(&arguments);
-                object_needs.max(2 + self.values(&arguments))
-            }
+            Expr::Call(call) => self.call(&call),
             Expr::Binary(op, left, right) => self.binary(op, left, right),
             Expr::Not(inner) | Expr::Length(inner) => 1 + self.operand(inner),
             Expr::Cast(inner, _) => self.value(inner),
@@ -536,11 +515,27 @@ impl<'t, 'a> Walker<'t, 'a> {
                 }
                 1 + keyed.max(batch)
             }
-            Expr::Function(index) => {
-                let function = self.ast.function_at(index);
+            Expr::Function(id) => {
+                let function = self.ast.function_at(id);
                 let name = self.function_name.take().unwrap_or_else(|| "a function expression".into());
-                self.nested(name, &function.parameters, &function.body);
+                self.nested(name, &function);
                 1
+            }
+        }
+    }
+
+    /// Registers a call needs: its callee or object, then its arguments in consecutive registers.
+    /// A method call holds one more for the object it passes as the first argument.
+    fn call(&mut self, call: &Call<'a>) -> u32 {
+        let arguments = self.ast.list(call.arguments());
+        match call {
+            Call::Function { callee, .. } => {
+                let callee_needs = self.value(*callee);
+                callee_needs.max(1 + self.values(&arguments))
+            }
+            Call::Method { object, .. } => {
+                let object_needs = self.value(*object);
+                object_needs.max(2 + self.values(&arguments))
             }
         }
     }
@@ -550,7 +545,7 @@ impl<'t, 'a> Walker<'t, 'a> {
     fn binary(&mut self, op: BinOp, left: ExprId, right: ExprId) -> u32 {
         let left_needs = self.operand(left);
         let right_needs = self.operand(right);
-        let held = left_needs.min(1);
+        let left_held = left_needs.min(1);
         match op {
             BinOp::And | BinOp::Or => 1 + left_needs.max(right_needs),
             BinOp::Lt
@@ -561,16 +556,16 @@ impl<'t, 'a> Walker<'t, 'a> {
             | BinOp::Add
             | BinOp::Sub
             | BinOp::Mul
-            | BinOp::FloorDiv => 1 + left_needs.max(held + right_needs),
+            | BinOp::FloorDiv => 1 + left_needs.max(left_held + right_needs),
         }
     }
 }
 
-/// Measures one function on its own. Its parameters are its first locals; `...` is not one.
+/// Measures one function on its own. Its parameters are its first locals; a vararg is not one.
 fn measure<'a>(ast: &Ast<'a>, parameters: &[TypedName<'a>], body: &Block<'a>) -> Measured<'a> {
     let mut walker = Walker::new(ast);
     walker.open_block();
-    for parameter in parameters.iter().filter(|parameter| !parameter.is_vararg()) {
+    for parameter in parameters {
         walker.declare(parameter.name);
     }
     walker.block(body);
@@ -642,7 +637,7 @@ mod tests {
         assert_eq!(template_local("type function PickCall(Union: type)"), None);
     }
 
-    // The cases below match what `luau.exe` 0.748 loads and refuses.
+    // The cases below were checked by hand against what `luau.exe` 0.748 loads and refuses.
 
     #[test]
     fn locals_that_die_early_free_their_registers() {
@@ -650,7 +645,7 @@ mod tests {
         let mut body = Vec::new();
         for index in 0..300 {
             body.push(local(Name::Temp('A', index), ast.add(ast.fixed("X"), ast.number(index))));
-            body.push(Stmt::Call(ast.invoke("print", [ast.name(Name::Temp('A', index))])));
+            body.push(ast.run(ast.invoke("print", [ast.name(Name::Temp('A', index))])));
         }
         assert!(Usage::of(&ast, &[parameter("X")], &body).fits());
     }
@@ -679,13 +674,13 @@ mod tests {
         let ast = Ast::default();
         let mut body = locals(&ast, 150);
         let arguments: Vec<ExprId> = (0..110).map(|index| ast.add(ast.fixed("X"), ast.number(index))).collect();
-        body.push(Stmt::Call(ast.invoke("print", arguments)));
+        body.push(ast.run(ast.invoke("print", arguments)));
         body.push(Stmt::Return(vec![ast.sum(names(&ast, 150))]));
         assert!(!Usage::of(&ast, &[parameter("X")], &body).fits());
 
         let ast = Ast::default();
         let mut body = locals(&ast, 150);
-        body.push(Stmt::Call(ast.invoke("print", (0..60).map(|index| ast.number(index)))));
+        body.push(ast.run(ast.invoke("print", (0..60).map(|index| ast.number(index)))));
         body.push(Stmt::Return(vec![ast.name(Name::Temp('A', 0))]));
         assert!(Usage::of(&ast, &[parameter("X")], &body).fits());
     }
@@ -716,7 +711,7 @@ mod tests {
                 variable: Name::Fixed("I"),
                 from: ast.number(1),
                 to: ast.number(10),
-                body: vec![Stmt::Call(ast.invoke("print", [ast.fixed("A")])), local(Name::Fixed("B"), ast.fixed("X"))],
+                body: vec![ast.run(ast.invoke("print", [ast.fixed("A")])), local(Name::Fixed("B"), ast.fixed("X"))],
             },
         ];
         let usage = Usage::of(&ast, &[parameter("X")], &body);
@@ -729,13 +724,8 @@ mod tests {
         let ast = Ast::default();
         let mut inner = locals(&ast, 210);
         inner.push(Stmt::Return(vec![ast.sum(names(&ast, 210))]));
-        let chunk = vec![Stmt::Function {
-            compile: Compile::Interpreted,
-            name: Name::Fixed("Big"),
-            parameters: vec![parameter("X")],
-            returns: Some("number".into()),
-            body: inner,
-        }];
+        let function = Function::new(Compile::Interpreted, vec![parameter("X")], Some("number".into()), inner);
+        let chunk = vec![Stmt::Function { name: Name::Fixed("Big"), function }];
         let found = check(&ast, &chunk);
         assert_eq!(found.iter().map(|oversized| oversized.function.as_deref()).collect::<Vec<_>>(), [Some("Big")]);
     }

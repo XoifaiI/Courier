@@ -5,19 +5,20 @@ use super::BITS_PAST_CURSOR;
 use super::HeadCheck;
 use super::packed::ItemPart;
 use super::read::{ReadContext, ReadLocals, Reader};
-use super::write::{Context, Writer};
+use super::sorted::is_float_key;
+use super::write::{Context, Writer, number};
 use crate::codegen::emitter::Binding;
 use crate::codegen::pieces::Piece;
-use crate::layout::{Count, Leaf, NodeId, PathId};
+use crate::layout::{Count, NodeId, PathId};
 use crate::luau::builtins::{BAND, COUNTLZ, MIN, READU32, RSHIFT, TABLE_CLONE};
-use crate::luau::{Block, ExprId, Name, Stmt, TableStyle, TypedName, assign, increase, local, when};
+use crate::luau::{Block, Declaration, ExprId, Name, Stmt, TableStyle, assign, increase, local, when};
 
 /// A new map is cloned from a template already sized for its count, so it does not grow as
 /// entries arrive. Templates go up to `2 ^ MAP_POWER` entries, each made when a map first
-/// needs it: all of them are 65 KB.
+/// needs it: all of them together are 65 KB.
 const MAP_POWER: u32 = 10;
 
-/// The power of two at or above `value`, as its exponent.
+/// The exponent of the power of two at or above `value`, which must be at least 1.
 fn ceil_log2(value: u32) -> u32 {
     32 - (value - 1).leading_zeros()
 }
@@ -50,27 +51,15 @@ impl<'a> Writer<'_, '_, 'a> {
     ) -> Block<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let total = count_local.unwrap_or_else(|| emitter.temp('C'));
-        let (min, max) = match count {
-            Count::Fixed(fixed) => (fixed, Some(fixed)),
-            Count::Head { min, max, .. } => (min, Some(max)),
-            Count::Coded { .. } => (0, None),
-        };
         let mut out = vec![
-            Stmt::Local { name: total, ty: Some("number".into()), value: Some(ast.number(0)) },
+            number(total, ast.number(0)),
             Stmt::ForIn {
                 names: vec![Name::Fixed("_")],
                 values: vec![ast.fixed("next"), emitter.read(path)],
                 body: vec![increase(ast.name(total), ast.number(1))],
             },
         ];
-        if min > 0 {
-            out.push(self.too_short(context, ast.name(total), min, path, "entries"));
-        }
-        if let Some(max) = max {
-            let message =
-                format!("Courier: {} has more entries than its schema maximum of {max}", self.place(context, path));
-            out.push(when(ast.gt(ast.name(total), ast.number(max)), vec![self.fail(message)]));
-        }
+        out.extend(self.check_count(context, ast.name(total), count, path, "entries"));
         out
     }
 
@@ -125,7 +114,7 @@ impl<'a> Reader<'_, '_, 'a> {
         if let Count::Fixed(fixed) = count {
             return template(ast.number(power.min(ceil_log2(fixed))));
         }
-        // `32 - countlz(total - 1)` is the power of two at or above `total`.
+        // `32 - countlz(total - 1)` is the exponent of the power of two at or above `total`.
         let mut index = ast.sub(ast.number(32), ast.invoke(COUNTLZ, [ast.sub(total, ast.number(1))]));
         if count.max().is_none_or(|max| max > 1 << power) {
             index = ast.invoke(MIN, [index, ast.number(power)]);
@@ -156,7 +145,7 @@ impl<'a> Reader<'_, '_, 'a> {
         };
         let (key_leaves, value_leaves) = (pairs(key, &key_locals), pairs(value, &value_locals));
         let declared =
-            key_leaves.iter().chain(&value_leaves).map(|(leaf, name)| TypedName::new(*name, self.leaf_type(leaf)));
+            key_leaves.iter().chain(&value_leaves).map(|(leaf, name)| Declaration::typed(*name, self.leaf_type(leaf)));
         out.push(Stmt::Declare(declared.collect()));
         let first_word =
             ast.invoke(RSHIFT, [ast.invoke(READU32, [self.source(), ast.fixed("Byte")]), ast.fixed("Shift")]);
@@ -170,7 +159,7 @@ impl<'a> Reader<'_, '_, 'a> {
         }
         for (leaf, name) in value_leaves {
             // The value's leaves sit above the key's in the word.
-            let shifted = Leaf { position: leaf.position + key_bits, ..leaf };
+            let shifted = leaf.moved_up(key_bits);
             body.extend(self.leaf_assign(context, &shifted, name));
         }
         out.push(Stmt::Do(body));
@@ -200,7 +189,7 @@ impl<'a> Reader<'_, '_, 'a> {
         let entry_bits = emitter.layout.node(key).min_bits + emitter.layout.node(value).min_bits;
         out.push(when(ast.gt(ast.mul(total, ast.number(entry_bits)), self.room()), vec![self.refuse()]));
         let create = || vec![local(map, ast.cast(self.map_table(count, total), "any"))];
-        let reading = self.check_and_create(context, &[key, value], total, create, out);
+        let reading = self.create_table_and_plan_reads(context, &[key, value], total, create, out);
         let mut body = Vec::new();
         let key_local = emitter.temp('K');
         let paired =
@@ -216,6 +205,10 @@ impl<'a> Reader<'_, '_, 'a> {
                 self.node_read(reading.context, value, head_check(reading.head_end), None, &mut body)
             }
         };
+        if self.checks_values() && is_float_key(emitter.layout, key) {
+            // A NaN key, which no table can hold.
+            body.push(when(ast.ne(ast.name(key_local), ast.name(key_local)), vec![self.refuse()]));
+        }
         let target = ast.index(ast.name(map), ast.name(key_local));
         if self.is_bare_instance(value) {
             // An instance that did not arrive leaves no entry.
@@ -224,6 +217,6 @@ impl<'a> Reader<'_, '_, 'a> {
             body.push(assign(target, read_value));
         }
         out.push(Stmt::For { variable: emitter.temp('I'), from: ast.number(1), to: total, body });
-        out.extend(self.check_unchecked_bytes(&reading));
+        out.extend(self.check_strings_end_at_heads(&reading));
     }
 }

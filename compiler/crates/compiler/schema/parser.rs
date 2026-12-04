@@ -45,7 +45,8 @@ use super::types::{
     ListForm, MAX_SIZE, MAX_SORTED_SPAN, MAX_WEIGHT, Role, Schema, Side, Struct, StructId, Type, TypeId, UNION_TAG,
     Union, UnionId, Variant, reply_event_name, result_union_name,
 };
-use crate::error::{Error, SchemaError, Span};
+use super::{SchemaError, Span};
+use crate::error::Error;
 
 /// The result of one parsing step. The error carries where it was found.
 type Parsed<T> = Result<T, (Span, SchemaError)>;
@@ -57,7 +58,7 @@ struct QuantizedRange {
     step: f64,
 }
 
-/// An attribute as written: its name, where, and the numbers in its brackets.
+/// An attribute as written: its name, where, and the numbers in its parentheses.
 struct Attribute {
     name: AttributeName,
     span: Span,
@@ -100,7 +101,7 @@ struct EventAttributes {
     delta: Option<Span>,
 }
 
-/// One file of a unit: its name, which messages use, and its text.
+/// One file of a unit: its name, which error messages show, and its text.
 #[derive(Debug, Clone, Copy)]
 pub struct SourceFile<'s> {
     pub name: &'s str,
@@ -149,7 +150,7 @@ fn tokenize_unit<'s>(files: &[SourceFile<'s>]) -> Parsed<Vec<SpannedToken<'s>>> 
     }
     // Only when there are no files at all.
     if tokens.is_empty() {
-        tokens.push(SpannedToken { token: Token::End, span: Span { file: 0, line: 1, column: 1 } });
+        tokens.push(SpannedToken { token: Token::End, span: Span { file: 0, line: 1, column: 1 }, length: 0 });
     }
     Ok(tokens)
 }
@@ -218,7 +219,10 @@ fn is_whole(number: f64) -> bool {
 }
 
 /// Whether values of this type can be told apart by `==` in Luau, as a map's keys and a
-/// `@distinct` list's items are: a bool, a number, an enum or a string.
+/// `@distinct` list's items are: a bool, a number, an enum or a string. A float qualifies although
+/// NaN is not equal to itself: a reader refuses a NaN map key, which no table can hold
+/// (`message::maps`), and a distinct list's repeat check passes a NaN item over (`message::sorted`,
+/// `message::write`).
 fn is_key_type(ty: &Type) -> bool {
     match ty {
         Type::Bool
@@ -286,7 +290,7 @@ impl<'s> Parser<'s> {
 
     fn expect_symbol(&mut self, symbol: &'static str) -> Parsed<Span> {
         match self.next() {
-            SpannedToken { token: Token::Symbol(found), span } if found == symbol => Ok(span),
+            SpannedToken { token: Token::Symbol(found), span, .. } if found == symbol => Ok(span),
             other => expected(other, format!("\"{symbol}\"")),
         }
     }
@@ -369,8 +373,8 @@ impl<'s> Parser<'s> {
             values.push(Cow::Borrowed(value));
             Ok(())
         })?;
-        if values.len() < 2 {
-            return Err((span, SchemaError::TooFewValues));
+        if values.is_empty() {
+            return Err((span, SchemaError::EmptyEnum));
         }
         self.schema.enums.push(Enum { name: Cow::Borrowed(name), values });
         self.schema.declarations.push(Declaration::Enum(id));
@@ -408,8 +412,8 @@ impl<'s> Parser<'s> {
             variants.push(Variant { name: Cow::Borrowed(variant), fields });
             Ok(())
         })?;
-        if variants.len() < 2 {
-            return Err((span, SchemaError::TooFewVariants));
+        if variants.is_empty() {
+            return Err((span, SchemaError::EmptyUnion));
         }
         self.schema.unions.push(Union { name: Cow::Borrowed(name), variants });
         self.schema.declarations.push(Declaration::Union(id));
@@ -461,11 +465,11 @@ impl<'s> Parser<'s> {
         if let Some(delta) = delta {
             return Err((delta, SchemaError::DeltaFunction));
         }
-        // The API passes the call id beside the arguments and the results, and the results
-        // become the fields of the result union's `Ok` variant.
         let arguments = self.fields(FieldsOf::Function)?;
         self.expect_symbol("->")?;
         let results = self.fields(FieldsOf::Function)?;
+        // A field named `CallId` would clash with the call id that `desugar` adds to the request and
+        // reply, and a result named `Kind` with the union tag of the result union's `Ok` variant.
         if arguments.iter().chain(&results).any(|field| field.name == CALL_ID) {
             return Err((span, SchemaError::CallIdField));
         }
@@ -580,8 +584,8 @@ impl<'s> Parser<'s> {
         Ok(attributes)
     }
 
-    /// A field's type with its attributes applied. `@sorted`, `@distinct` and `@soa` are facts
-    /// about the field's list, or the list inside its optional.
+    /// A field's type with its attributes applied. `@sorted`, `@distinct`, `@soa` and `@view`
+    /// are facts about the field's list, or the list inside its optional.
     fn field_attributes(&mut self, ty: TypeId, attributes: &[Attribute]) -> Parsed<TypeId> {
         let Some(first) = attributes.first() else { return Ok(ty) };
         let (list, optional) = match *self.schema.ty(ty) {
@@ -707,7 +711,7 @@ impl<'s> Parser<'s> {
         let max = self.expect_number()?;
         self.expect_symbol(",")?;
         let step = self.expect_number()?;
-        // Past `max - min` a step's one value above `min` would be past `max`.
+        // A step wider than `max - min` leaves no value above `min` that is within `max`.
         if !(min.is_finite() && max.is_finite() && min < max && step > 0.0 && step <= max - min) {
             return Err((span, SchemaError::QuantizedRange { kind: kind.text(), min, max, step }));
         }
@@ -722,7 +726,7 @@ impl<'s> Parser<'s> {
         Ok(range)
     }
 
-    /// The largest error a rotation or unit vector may be sent with, in degrees.
+    /// Reads the largest error, in degrees, a rotation or unit vector may be sent with.
     fn error_degrees(&mut self, span: Span) -> Parsed<f64> {
         let degrees = self.expect_number()?;
         if !(0.001..=45.0).contains(&degrees) {
@@ -982,7 +986,8 @@ struct T { Z: u8? }",
         assert!(matches!(error("struct S { A: u8 } event A from Server { X: map(S, u8) }"), SchemaError::MapKey));
         assert!(matches!(error("event A from Server { X: map(u8, u8?) }"), SchemaError::OptionalMapValues));
         assert!(matches!(error("event A from Server { end: u8 }"), SchemaError::KeywordField(_)));
-        assert!(matches!(error("enum E { A }"), SchemaError::TooFewValues));
+        assert!(matches!(error("enum E {}"), SchemaError::EmptyEnum));
+        assert!(matches!(error("union U {}"), SchemaError::EmptyUnion));
         assert!(matches!(error("struct S { A: S }"), SchemaError::HoldsItself(_)));
         assert!(matches!(error("union U { A { B: U[] }, C }"), SchemaError::HoldsItself(_)));
         assert!(matches!(error("event A from Server {} event A from Client {}"), SchemaError::AlreadyDeclared { .. }));

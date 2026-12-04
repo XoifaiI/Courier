@@ -1,5 +1,13 @@
 --!strict
 
+--[=[
+	Validate: whether a value a library delivered for a test is one that test could have sent, by
+	shape and size. Lists hold at most 1000 booleans or entities, 500 strings or vectors, or 2000
+	numbers. Maps hold at most 500 entries, and text at most 50 characters. Any Vector3 is valid,
+	NaN and infinity included, since a game may send them. The Attack run counts the deliveries
+	that fail it.
+--]=]
+
 local function Byte(Value: any): boolean
 	return type(Value) == "number" and Value == Value // 1 and Value >= 0 and Value <= 255
 end
@@ -8,12 +16,8 @@ local function Text(Value: any): boolean
 	return type(Value) == "string" and #Value <= 50
 end
 
-local function Finite(Value: number): boolean
-	return Value == Value and Value ~= math.huge and Value ~= -math.huge
-end
-
 local function Vector(Value: any): boolean
-	return typeof(Value) == "Vector3" and Finite(Value.X) and Finite(Value.Y) and Finite(Value.Z)
+	return typeof(Value) == "Vector3"
 end
 
 local function Entity(Value: any): boolean

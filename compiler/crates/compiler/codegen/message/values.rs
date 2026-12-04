@@ -9,17 +9,9 @@ use super::write::{Context, WriteLocals, Writer, number};
 use crate::codegen::declarations::{enum_names, index_table_name, is_matched_in_turn};
 use crate::codegen::pieces::Piece;
 use crate::layout::{Codec, Layout, Leaf, LeafKind, NodeId, PathId, bits_for, mask};
-use crate::luau::builtins::{ABS, BAND, MAX, MIN, ROUND};
-use crate::luau::{Ast, Block, ExprId, Name, Stmt, assign, increase, local, when};
+use crate::luau::builtins::{BAND, MAX, MIN, ROUND};
+use crate::luau::{Ast, Block, ExprId, Name, Stmt, assign, local, when};
 use crate::schema::{EnumId, Schema};
-
-/// The smallest number that becomes infinity as an f32: halfway between the largest f32 and
-/// 2^128. A finite number below it in size rounds to a finite f32.
-pub(super) const F32_LIMIT: f64 = 340_282_356_779_733_661_637_539_395_458_142_568_448.0;
-
-/// The exponent bits of an f32, and of the high word of an f64. All set means NaN or infinity.
-pub(super) const F32_EXPONENT: u64 = 0x7F80_0000;
-pub(super) const F64_EXPONENT: u64 = 0x7FF0_0000;
 
 /// The most stored values one range check takes: `math.max` is a fast call up to three
 /// arguments.
@@ -34,28 +26,14 @@ pub(super) struct Stores<'s> {
     pub(super) predeclared: &'s [bool],
     /// Keep full-width ints, f32s and f64s as plain numbers, for a direct buffer write.
     pub(super) raw: bool,
-    /// The raw f32s the caller checks to be finite itself, once for a whole list.
-    pub(super) summed: &'s dyn Fn(usize) -> bool,
 }
 
 fn every(_: usize) -> bool {
     true
 }
 
-fn none(_: usize) -> bool {
-    false
-}
-
 impl Stores<'static> {
-    pub(super) const ALL: Stores<'static> = Stores { include: &every, predeclared: &[], raw: false, summed: &none };
-}
-
-/// A check a read still needs.
-#[derive(Clone, Copy)]
-pub(super) enum Check<'a> {
-    Limit(Limit<'a>),
-    /// That the float read into this local is finite.
-    Finite(Name<'a>),
+    pub(super) const ALL: Stores<'static> = Stores { include: &every, predeclared: &[], raw: false };
 }
 
 /// A range check a read still needs: the local holding a stored value, and the largest the
@@ -66,10 +44,10 @@ pub(super) struct Limit<'a> {
     pub(super) max: u64,
 }
 
-/// A placed leaf read into its local, and the check it still needs.
+/// A placed leaf read into its local, and the range check it still needs.
 pub(super) struct LeafRead<'a> {
     pub(super) statements: Block<'a>,
-    pub(super) check: Option<Check<'a>>,
+    pub(super) check: Option<Limit<'a>>,
 }
 
 /// Range checks gathered in order, so that up to `LIMITS_TOGETHER` in a row with the same
@@ -78,13 +56,6 @@ pub(super) struct LeafRead<'a> {
 pub(super) struct LimitRun<'a> {
     max: u64,
     stored: Vec<Name<'a>>,
-}
-
-/// A float a writer stored as its bits, in `bits`: the f32's, or the high word of the f64's.
-pub(super) struct FloatBits<'a> {
-    bits: Name<'a>,
-    exponent: u64,
-    path: PathId,
 }
 
 /// Whether a writer works out a leaf's number before the stream is touched, in
@@ -113,7 +84,9 @@ pub(super) struct CFrameAxis {
     pub(super) axis: usize,
 }
 
-/// For each leaf, the cframe position axis it is, if it is one.
+/// For each leaf, the cframe position axis it is, if it is one. A cframe's position axes are the
+/// leaves whose path has the rotation's path as parent, and they come before the rotation's first
+/// part.
 pub(super) fn cframe_axes(layout: &Layout, node: NodeId) -> Vec<Option<CFrameAxis>> {
     let leaves = layout.leaves(node);
     let mut axes = vec![None; leaves.len()];
@@ -129,7 +102,8 @@ pub(super) fn cframe_axes(layout: &Layout, node: NodeId) -> Vec<Option<CFrameAxi
     axes
 }
 
-/// The largest of `terms`, in calls to `math.max` of at most three arguments, its fast calls.
+/// The largest of `terms`, as nested `math.max` calls of at most three arguments, which is the
+/// fast call. `terms` must not be empty.
 pub(super) fn largest(ast: &Ast<'_>, mut terms: Vec<ExprId>) -> ExprId {
     while terms.len() > LIMITS_TOGETHER {
         terms = terms.chunks(LIMITS_TOGETHER).map(|chunk| largest(ast, chunk.to_vec())).collect();
@@ -140,16 +114,11 @@ pub(super) fn largest(ast: &Ast<'_>, mut terms: Vec<ExprId>) -> ExprId {
     }
 }
 
-/// Whether any of `floats` is NaN or infinite: `x * 0` is 0 for a finite x and NaN otherwise,
-/// and a sum of finite f32s stays finite. Testing Bench's Input once, rather than each float's
-/// bits, read a message in 64 ns rather than 66 in Roblox.
-pub(super) fn any_non_finite<'a>(ast: &Ast<'a>, floats: &[Name<'a>]) -> ExprId {
-    let sum = ast.sum(floats.iter().map(|float| ast.name(*float)));
-    ast.ne(ast.mul(sum, ast.number(0)), ast.number(0))
-}
-
 /// Whether any of `stored`, which share a largest value, is above it. Several are checked with
-/// one `math.max`: a message of two rotations and a cframe took 4 to 6 ns less to read, of 255.
+/// one `math.max`.
+///
+/// Measured: a message of two rotations and a cframe took 4 to 6 ns less to read, of 255, with
+/// one `math.max`.
 pub(super) fn limit_exceeded<'a>(ast: &Ast<'a>, stored: &[Name<'a>], max: u64) -> ExprId {
     ast.gt(largest(ast, stored.iter().map(|name| ast.name(*name)).collect()), ast.number(max as f64))
 }
@@ -160,6 +129,7 @@ impl<'a> LimitRun<'a> {
         !self.stored.is_empty() && self.max == limit.max && self.stored.len() < LIMITS_TOGETHER
     }
 
+    /// Adds `limit` to the run. The run must be empty or `joins` must accept it.
     pub(super) fn push(&mut self, limit: Limit<'a>) {
         debug_assert!(
             self.stored.is_empty() || self.joins(limit),
@@ -229,7 +199,7 @@ impl<'a> Writer<'_, '_, 'a> {
 
     /// A flag's bit in its head word.
     fn flag_bit(&self, node: NodeId, slot: usize) -> ExprId {
-        self.emitter.ast.hex(1 << (self.emitter.layout.leaves(node)[slot].position % 32))
+        self.emitter.ast.hex(1 << self.emitter.layout.leaves(node)[slot].offset_in_word())
     }
 
     /// The stored number of each leaf `stores` includes, in its local.
@@ -255,14 +225,9 @@ impl<'a> Writer<'_, '_, 'a> {
             self.unpack(&targets, packed, &locals.leaves, stores.predeclared)
         };
         let mut out = Vec::new();
-        // Floats in a row are checked together after the last of them.
-        let mut floats = Vec::new();
         for (slot, leaf) in leaves.iter().enumerate() {
             if matches!(leaf.kind, LeafKind::Group { .. }) || !(stores.include)(slot) {
                 continue;
-            }
-            if !matches!(leaf.kind, LeafKind::Value(Codec::F32 | Codec::F64 { .. })) {
-                out.extend(self.finite_checks(context, &std::mem::take(&mut floats)));
             }
             let value = match axes[slot] {
                 Some(CFrameAxis { rotation, axis }) => {
@@ -277,14 +242,14 @@ impl<'a> Writer<'_, '_, 'a> {
                 None => emitter.read(leaf.path),
             };
             if is_stored_early(emitter.schema, leaf.kind) {
-                // `early_values` stored it. The read above is still made: it is the second
-                // read of the field, so `hoist` puts the field in a local, which an enum's
-                // chain of comparisons then reads rather than the field each time.
+                // `early_values` stored it. The read above is still made: it counts as the second
+                // read of the field, so `hoist` puts the field in a local, and an enum's chain of
+                // comparisons reads that local rather than the field each time.
                 continue;
             }
             let stored = match leaf.kind {
                 LeafKind::Value(_) => {
-                    out.extend(self.store_value(slot, leaf, value, &locals.leaves, context, stores, &mut floats));
+                    out.extend(self.store_value(slot, leaf, value, &locals.leaves, context, stores));
                     continue;
                 }
                 LeafKind::Count { min } => {
@@ -311,45 +276,12 @@ impl<'a> Writer<'_, '_, 'a> {
             };
             out.push(self.bind(slot, &locals.leaves, stored, stores.predeclared));
         }
-        out.extend(self.finite_checks(context, &floats));
         out.extend(self.store_groups(node, &locals.leaves, stores.include, stores.predeclared));
         out
     }
 
-    /// Fails unless every float in `floats`, stored in a row, is finite. Floats whose bits
-    /// share an exponent are tested at once, by the largest of their exponents, and only when
-    /// one is all set are they tested in turn to name it. In Roblox, Bench's Input, of six
-    /// f32s, wrote in 52 ns rather than 63, and its State of 64 positions in 1579 rather than
-    /// 1884. Floats apart are not: Wide's three f64s 20 fields apart, tested after the last,
-    /// took 8.8% more native code to write.
-    fn finite_checks(&self, context: Context, floats: &[FloatBits<'a>]) -> Block<'a> {
-        let ast = self.emitter.ast;
-        let mut out = Vec::new();
-        for exponent in [F32_EXPONENT, F64_EXPONENT] {
-            let shared: Vec<&FloatBits<'a>> = floats.iter().filter(|float| float.exponent == exponent).collect();
-            let each: Block<'a> = shared
-                .iter()
-                .map(|float| self.finite_bits(context, ast.name(float.bits), exponent, float.path))
-                .collect();
-            match shared[..] {
-                [] => {}
-                [_] => out.extend(each),
-                _ => {
-                    let exponents =
-                        shared.iter().map(|float| ast.invoke(BAND, [ast.name(float.bits), ast.hex(exponent)]));
-                    out.push(when(ast.eq(largest(ast, exponents.collect()), ast.hex(exponent)), each));
-                }
-            }
-        }
-        out
-    }
-
     /// Stores a value leaf's number in its local: declares it, or assigns it if predeclared.
-    /// A float stored as its bits is added to `floats`, to be checked to be finite.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "each is a different input of one leaf's store; a struct for this one call would only rename them"
-    )]
+    /// An `f32` or `f64` goes as it is, NaN and infinity included: a game may send `math.huge`.
     fn store_value(
         &self,
         slot: usize,
@@ -358,7 +290,6 @@ impl<'a> Writer<'_, '_, 'a> {
         locals: &[Name<'a>],
         context: Context,
         stores: Stores,
-        floats: &mut Vec<FloatBits<'a>>,
     ) -> Block<'a> {
         let ast = self.emitter.ast;
         let LeafKind::Value(codec) = leaf.kind else {
@@ -376,21 +307,9 @@ impl<'a> Writer<'_, '_, 'a> {
             Codec::Float { min, step, steps } => bind(self.stored_float(min, step, steps, value)),
             // An enum matched by comparing names is stored early, so this one is looked up.
             Codec::Enum { id, optional: false } => bind(self.enum_index(context, id, value, 0, leaf.path)),
-            Codec::F32 if stores.raw && (stores.summed)(slot) => bind(value),
-            Codec::F32 if stores.raw => vec![
-                self.bind(slot, locals, value, stores.predeclared),
-                self.finite_f32(context, ast.name(locals[slot]), leaf.path),
-            ],
-            Codec::F32 => {
-                floats.push(FloatBits { bits: locals[slot], exponent: F32_EXPONENT, path: leaf.path });
-                bind(self.emitter.call(Piece::F32Bits, [value]))
-            }
-            Codec::F64 { high: false } if stores.raw => vec![
-                self.bind(slot, locals, value, stores.predeclared),
-                self.finite_f64(context, ast.name(locals[slot]), leaf.path),
-            ],
+            Codec::F32 | Codec::F64 { high: false } if stores.raw => bind(value),
+            Codec::F32 => bind(self.emitter.call(Piece::F32Bits, [value])),
             Codec::F64 { high: false } => {
-                floats.push(FloatBits { bits: locals[slot + 1], exponent: F64_EXPONENT, path: leaf.path });
                 let targets = [Target::leaf(locals, slot), Target::leaf(locals, slot + 1)];
                 self.unpack(&targets, self.emitter.call(Piece::F64Bits, [value]), locals, stores.predeclared)
             }
@@ -414,31 +333,13 @@ impl<'a> Writer<'_, '_, 'a> {
     }
 
     /// The number a float is stored as: its step from `min`, clamped to its range.
+    ///
+    /// Measured: `math.round` and `math.floor(x + 0.5)` took the same time natively, and the
+    /// floor 6% longer interpreted.
     pub(super) fn stored_float(&self, min: f64, step: f64, steps: u64, value: ExprId) -> ExprId {
         let ast = self.emitter.ast;
         let scaled = ast.mul(ast.minus(value, min), ast.number(1.0 / step));
-        // `math.round` rather than `math.floor(x + 0.5)`: the two took the same time natively,
-        // and the floor 6% longer interpreted.
         ast.invoke(ROUND, [self.clamp(scaled, steps)])
-    }
-
-    /// The error raised for a float at `path` that is NaN or infinite.
-    fn fail_non_finite(&self, context: Context, path: PathId) -> Stmt<'a> {
-        self.fail(format!("Courier: {} must be a finite number, not NaN or infinity", self.place(context, path)))
-    }
-
-    /// Fails unless the float whose bits are `bits` is finite.
-    fn finite_bits(&self, context: Context, bits: ExprId, exponent: u64, path: PathId) -> Stmt<'a> {
-        let ast = self.emitter.ast;
-        let non_finite = ast.eq(ast.invoke(BAND, [bits, ast.hex(exponent)]), ast.hex(exponent));
-        when(non_finite, vec![self.fail_non_finite(context, path)])
-    }
-
-    /// Fails unless `value` stays finite as an f32. Written as `not (x < limit)` so NaN fails.
-    pub(super) fn finite_f32(&self, context: Context, value: ExprId, path: PathId) -> Stmt<'a> {
-        let ast = self.emitter.ast;
-        let non_finite = ast.not(ast.lt(ast.invoke(ABS, [value]), ast.number(F32_LIMIT)));
-        when(non_finite, vec![self.fail_non_finite(context, path)])
     }
 
     /// Fails if `PackUnit` found no direction, which it marks by a NaN `first` part.
@@ -447,12 +348,6 @@ impl<'a> Writer<'_, '_, 'a> {
         let message =
             format!("Courier: {} must be a direction: a finite vector that is not zero", self.place(context, path));
         when(ast.ne(first, first), vec![self.fail(message)])
-    }
-
-    /// Fails unless `value` is finite: `x - x` is NaN for NaN and infinity, and 0 otherwise.
-    fn finite_f64(&self, context: Context, value: ExprId, path: PathId) -> Stmt<'a> {
-        let ast = self.emitter.ast;
-        when(ast.ne(ast.sub(value, value), ast.number(0)), vec![self.fail_non_finite(context, path)])
     }
 
     /// The index of an enum value, plus `offset`.
@@ -473,8 +368,8 @@ impl<'a> Writer<'_, '_, 'a> {
         if offset == 0 { found } else { ast.add(found, ast.number(offset)) }
     }
 
-    /// `value == names[1] and offset or value == names[2] and offset + 1 or ... or
-    /// error(message)`, written as nested if-expressions.
+    /// `if value == names[1] then offset elseif value == names[2] then offset + 1 ... else
+    /// error(message)`, as nested if-expressions: the index of a name in a small enum or union.
     pub(super) fn chain(&self, names: &[&str], value: ExprId, offset: u32, message: String) -> ExprId {
         let ast = self.emitter.ast;
         let mut out = self.error(message);
@@ -509,9 +404,9 @@ impl<'a> Reader<'_, '_, 'a> {
     pub(super) fn leaf_value(&self, context: ReadContext<'a>, leaf: &Leaf, stored: ExprId) -> ExprId {
         let ast = self.emitter.ast;
         match leaf.kind {
-            LeafKind::Count { min } => ast.minus(stored, -f64::from(min)),
-            LeafKind::Value(Codec::Int { min, .. }) => ast.minus(stored, -(min as f64)),
-            LeafKind::Value(Codec::Float { min, step, .. }) => ast.minus(ast.mul(stored, ast.number(step)), -min),
+            LeafKind::Count { min } => ast.plus(stored, f64::from(min)),
+            LeafKind::Value(Codec::Int { min, .. }) => ast.plus(stored, min as f64),
+            LeafKind::Value(Codec::Float { min, step, .. }) => ast.plus(ast.mul(stored, ast.number(step)), min),
             LeafKind::Value(Codec::Enum { id, optional: false }) => {
                 ast.index(self.enum_names(id), ast.add(stored, ast.number(1)))
             }
@@ -539,51 +434,13 @@ impl<'a> Reader<'_, '_, 'a> {
         ast.name(enum_names(ast, self.emitter.schema.enumeration(id)))
     }
 
-    /// The test that refuses an f32 read alone, stored as `stored`: NaN or infinity. Its bits
-    /// are tested before they become a number, which took 248 bytes less native code than
-    /// testing the number; floats in a row are tested as numbers, at once.
-    pub(super) fn lone_non_finite(&self, context: ReadContext<'a>, leaf: &Leaf, stored: ExprId) -> ExprId {
-        let ast = self.emitter.ast;
-        if self.direct(context, leaf) == Some(Direct::F32) {
-            return ast.not(ast.lt(ast.invoke(ABS, [stored]), ast.number(F32_LIMIT)));
-        }
-        ast.eq(ast.invoke(BAND, [stored, ast.hex(F32_EXPONENT)]), ast.hex(F32_EXPONENT))
-    }
-
-    /// Reads an f32 with no f32 read beside it into its local, refusing NaN or infinity where
-    /// the reader checks values.
-    pub(super) fn lone_float_assign(&self, context: ReadContext<'a>, leaf: &Leaf, name: Name<'a>) -> Block<'a> {
-        let ast = self.emitter.ast;
-        if !self.checks_values() {
-            return vec![assign(ast.name(name), self.leaf_value(context, leaf, self.extract(context, leaf)))];
-        }
-        let stored = self.emitter.temp('S');
-        vec![
-            local(stored, self.extract(context, leaf)),
-            when(self.lone_non_finite(context, leaf, ast.name(stored)), vec![self.refuse()]),
-            assign(ast.name(name), self.leaf_value(context, leaf, ast.name(stored))),
-        ]
-    }
-
-    /// The test that refuses a double whose high word is `high`: NaN or infinity.
-    pub(super) fn non_finite_double(&self, high: ExprId) -> ExprId {
-        let ast = self.emitter.ast;
-        ast.eq(ast.invoke(BAND, [high, ast.hex(F64_EXPONENT)]), ast.hex(F64_EXPONENT))
-    }
-
     /// Reads a placed leaf into its local, refusing a value out of range.
     pub(super) fn leaf_assign(&self, context: ReadContext<'a>, leaf: &Leaf, name: Name<'a>) -> Block<'a> {
         let ast = self.emitter.ast;
-        if matches!(leaf.kind, LeafKind::Value(Codec::F32)) && context.sums.floats.is_none() {
-            return self.lone_float_assign(context, leaf, name);
-        }
         let LeafRead { mut statements, check } = self.leaf_read(context, leaf, name);
-        let refused = match check {
-            Some(Check::Limit(limit)) => limit_exceeded(ast, &[limit.stored], limit.max),
-            Some(Check::Finite(float)) => any_non_finite(ast, &[float]),
-            None => return statements,
-        };
-        statements.push(when(refused, vec![self.refuse()]));
+        if let Some(limit) = check {
+            statements.push(when(limit_exceeded(ast, &[limit.stored], limit.max), vec![self.refuse()]));
+        }
         statements
     }
 
@@ -598,36 +455,26 @@ impl<'a> Reader<'_, '_, 'a> {
         let whole_double = self.direct(context, leaf) == Some(Direct::F64);
         if matches!(leaf.kind, LeafKind::Value(Codec::F32)) || whole_double {
             let read = assign(target, self.leaf_value(context, leaf, self.extract(context, leaf)));
-            return match context.sums.floats {
-                // One check after the list's loop. An f32 adds itself: f32s cannot add up past
-                // an f64's range, and one multiply fewer an item read Bench's Vectors 11% faster
-                // interpreted. A double could, so it adds `x * 0`, 0 or NaN.
-                Some(sum) => {
-                    let term = if whole_double { ast.mul(target, ast.number(0)) } else { target };
-                    LeafRead { statements: vec![read, increase(ast.name(sum), term)], check: None }
-                }
-                None if self.checks_values() => LeafRead { statements: vec![read], check: Some(Check::Finite(name)) },
-                None => LeafRead { statements: vec![read], check: None },
-            };
+            return LeafRead { statements: vec![read], check: None };
         }
         let stored = emitter.temp('S');
         let unchecked = || LeafRead {
             statements: vec![assign(target, self.leaf_value(context, leaf, self.extract(context, leaf)))],
             check: None,
         };
-        if (context.checked || !self.checks_values()) && leaf.check_max.is_some() {
+        if (context.checked || !self.checks_values()) && leaf.check_max().is_some() {
             return unchecked();
         }
-        match leaf.check_max {
+        match leaf.check_max() {
             Some(max) => {
                 let stored_value = ast.name(stored);
                 let value = self.leaf_value(context, leaf, stored_value);
                 if value == stored_value {
                     let statements = vec![assign(target, self.extract(context, leaf))];
-                    return LeafRead { statements, check: Some(Check::Limit(Limit { stored: name, max })) };
+                    return LeafRead { statements, check: Some(Limit { stored: name, max }) };
                 }
                 let statements = vec![local(stored, self.extract(context, leaf)), assign(target, value)];
-                LeafRead { statements, check: Some(Check::Limit(Limit { stored, max })) }
+                LeafRead { statements, check: Some(Limit { stored, max }) }
             }
             None => unchecked(),
         }

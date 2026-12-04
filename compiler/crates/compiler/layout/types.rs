@@ -7,8 +7,9 @@
 
 use std::ops::Range;
 
-use super::numbers::IdCodes;
-use super::packing::Chunk;
+use super::id_codes::IdCodes;
+use super::numbers::mask;
+use super::packing::{Chunk, group_bits};
 use crate::ids::id;
 use crate::schema::{EnumId, Event, ListForm, Role, Side, UnionId};
 
@@ -26,15 +27,27 @@ id! {
     ShapeId,
     /// A group in `Layout::groups`.
     GroupId,
+    /// A leaf's index within its node.
+    LeafSlot,
+    /// A tail's index within its node.
+    TailSlot,
 }
 
-/// A leaf's index within its node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct LeafSlot(pub u32);
+/// The bits in a head word: heads are written and read as words of this many bits.
+pub const WORD_BITS: u32 = 32;
 
-/// A tail's index within its node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TailSlot(pub u32);
+/// The most bits a leaf takes: one head word.
+pub const MAX_LEAF_BITS: u32 = WORD_BITS;
+
+/// The head word that holds a bit position.
+pub fn word_of(position: u32) -> u32 {
+    position / WORD_BITS
+}
+
+/// How far into its head word a bit position is.
+pub fn offset_in_word(position: u32) -> u32 {
+    position % WORD_BITS
+}
 
 /// How a value becomes the whole number a leaf stores.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -47,7 +60,8 @@ pub enum Codec {
         span: u64,
         wraps: bool,
     },
-    /// Stored as the number of `step`s above `min`, at most `steps`.
+    /// Stored as the number of `step`s above `min`, at most `steps`. A value out of range is
+    /// clamped.
     Float {
         min: f64,
         step: f64,
@@ -118,29 +132,51 @@ pub struct Digit {
 pub struct Group {
     /// The product of the members' bases: the number is below it.
     pub product: u64,
-    pub bits: u32,
     /// The leaf holding the number's low 32 bits.
     pub low: LeafSlot,
     /// The leaf holding the bits above them, if there are any.
     pub high: Option<LeafSlot>,
+    /// The leaves packed into the number, the first as its lowest digit.
     pub members: Vec<LeafSlot>,
 }
 
-/// A whole number at a fixed bit position in its node's head.
+/// Where a leaf is stored: in bits of its own in the head, or as a digit of a group's number.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Placement {
+    Placed {
+        /// The bits it takes in the head.
+        bits: u32,
+        /// The bit it starts at, from the start of the node's head.
+        position: u32,
+        /// The largest value a writer stores, when `bits` could hold more: a reader refuses more.
+        check_max: Option<u64>,
+    },
+    /// Packed into a group, so it has no bits of its own.
+    Packed(Digit),
+}
+
+impl Group {
+    /// The bits of the number: those of a value below `product`.
+    pub fn bits(&self) -> u32 {
+        group_bits(self.product)
+    }
+}
+
+/// A whole number stored in its node's head.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Leaf {
     pub kind: LeafKind,
-    pub bits: u32,
-    /// The bit it starts at, from the start of the node's head.
-    pub position: u32,
-    /// The largest value a writer stores, when `bits` could hold more: a reader refuses more.
-    pub check_max: Option<u64>,
+    /// Where the value this leaf belongs to is found.
     pub path: PathId,
-    /// Set when the leaf is packed into a group; it then has no bits of its own.
-    pub digit: Option<Digit>,
+    pub(super) placement: Placement,
 }
 
 impl Leaf {
+    /// A leaf of `bits` bits at bit `position` of its head.
+    pub(super) fn placed(kind: LeafKind, path: PathId, bits: u32, position: u32, check_max: Option<u64>) -> Leaf {
+        Leaf { kind, path, placement: Placement::Placed { bits, position, check_max } }
+    }
+
     /// Whether the leaf is a single bit that is true or false.
     pub fn is_flag(&self) -> bool {
         matches!(self.kind, LeafKind::Presence | LeafKind::Changed | LeafKind::ByItem | LeafKind::Value(Codec::Bool))
@@ -148,7 +184,78 @@ impl Leaf {
 
     /// Whether the leaf has bits of its own, rather than being a digit of a group.
     pub fn is_placed(&self) -> bool {
-        self.digit.is_none()
+        matches!(self.placement, Placement::Placed { .. })
+    }
+
+    /// The bits it takes in the head: 0 when it is packed into a group.
+    pub fn bits(&self) -> u32 {
+        match self.placement {
+            Placement::Placed { bits, .. } => bits,
+            Placement::Packed(_) => 0,
+        }
+    }
+
+    /// The bit it starts at, from the start of the node's head: 0 when it is packed into a group.
+    pub fn position(&self) -> u32 {
+        match self.placement {
+            Placement::Placed { position, .. } => position,
+            Placement::Packed(_) => 0,
+        }
+    }
+
+    /// The largest value a writer stores, when the leaf's bits could hold more: a reader
+    /// refuses more.
+    pub fn check_max(&self) -> Option<u64> {
+        match self.placement {
+            Placement::Placed { check_max, .. } => check_max,
+            Placement::Packed(_) => None,
+        }
+    }
+
+    /// Where the leaf sits in its group's number, if it is packed into one.
+    pub fn digit(&self) -> Option<Digit> {
+        match self.placement {
+            Placement::Placed { .. } => None,
+            Placement::Packed(digit) => Some(digit),
+        }
+    }
+
+    /// The largest value the leaf holds.
+    pub fn max_value(&self) -> u64 {
+        match self.placement {
+            Placement::Placed { bits, check_max, .. } => check_max.unwrap_or_else(|| mask(bits)),
+            Placement::Packed(digit) => digit.base - 1,
+        }
+    }
+
+    /// The head word the leaf starts in.
+    pub fn word(&self) -> u32 {
+        word_of(self.position())
+    }
+
+    /// How far into that word the leaf starts.
+    pub fn offset_in_word(&self) -> u32 {
+        offset_in_word(self.position())
+    }
+
+    /// The leaf as it would be `bits` further along the head.
+    pub fn moved_up(&self, bits: u32) -> Leaf {
+        let mut moved = *self;
+        moved.place_at(self.position() + bits);
+        moved
+    }
+
+    /// Places the leaf at bit `position` of its head.
+    pub(super) fn place_at(&mut self, position: u32) {
+        let Placement::Placed { position: at, .. } = &mut self.placement else {
+            panic!("only a leaf with bits of its own is placed");
+        };
+        *at = position;
+    }
+
+    /// Packs the leaf into a group as `digit`, giving up its own bits.
+    pub(super) fn pack_into(&mut self, digit: Digit) {
+        self.placement = Placement::Packed(digit);
     }
 }
 
@@ -166,6 +273,7 @@ pub enum Count {
 }
 
 impl Count {
+    /// The largest count, or None when it is coded.
     pub fn max(self) -> Option<u32> {
         match self {
             Count::Fixed(fixed) => Some(fixed),
@@ -176,14 +284,16 @@ impl Count {
 }
 
 /// The bits of a sorted list's Exp-Golomb order, sent after its first item. The order is at
-/// least 1, as `ReadCoded` refuses a code with no low bits, and at most `MAX_SORTED_K`.
+/// least 1, as `ReadCoded` refuses a code with no low bits, and at most `MAX_SORTED_K`, which
+/// these bits hold.
 pub const SORTED_K_BITS: u32 = 5;
 
 /// The largest order a sorted list is sent with: a gap is below 2^31 (`MAX_SORTED_SPAN`), so
 /// the log of the mean gap is at most 30.
 pub const MAX_SORTED_K: u32 = 30;
 
-/// Bools in a list are packed eight to a byte once the list can hold this many.
+/// The bools in a byte. A list of bools is packed a byte at a time unless its fixed count is
+/// below this.
 pub const BOOLS_PER_BYTE: u32 = 8;
 
 /// What a `Tail::Bytes` holds.
@@ -250,8 +360,8 @@ pub enum Tail<'a> {
         path: PathId,
         kind: InstanceKind<'a>,
     },
-    /// A float, double or full-precision vector of an event whose floats take at least
-    /// `MIN_ALIGNED_BITS`, in a node of its own that starts on a byte: the writer pads the
+    /// A float, double or full-precision vector of an event whose floats take at least 64 bits
+    /// (`MIN_ALIGNED_BITS` in the builder), in a node of its own that starts on a byte: the writer pads the
     /// cursor with zero bits up to the next byte, and the value is written and read with one
     /// buffer call per axis rather than shifted into the head's words. Such fields follow one
     /// another, each a whole number of bytes, so only the first pads.
@@ -317,24 +427,26 @@ pub struct Path<'a> {
     pub field: Option<&'a str>,
 }
 
+/// One message, item, key, value, optional value or variant. Its `leaves`, `tails` and `groups`
+/// are ranges into the lists of the same name in `Layout`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Node {
     pub leaves: Range<u32>,
     pub tails: Range<u32>,
     pub groups: Range<u32>,
-    /// The head's bits, the event id before it included.
+    /// The head's bits, counting the event id that precedes it.
     pub bits: u32,
     /// The fewest bits the node takes in all, tails included.
     pub min_bits: u32,
     pub shape: ShapeId,
-    /// The path of the node's own value, that its leaves' and tails' paths start from.
+    /// The path of the node's own value; its leaves' and tails' paths descend from it.
     pub base: PathId,
 }
 
 impl Node {
     /// The 32-bit words its head spans.
     pub fn words(&self) -> u32 {
-        self.bits.div_ceil(32)
+        self.bits.div_ceil(WORD_BITS)
     }
 }
 
@@ -350,6 +462,13 @@ pub struct EventLayout {
     pub code_bits: u32,
     pub role: Role,
     pub node: NodeId,
+}
+
+impl EventLayout {
+    /// The id as sent, or None in a channel that sends no ids.
+    pub fn sent_id(&self) -> Option<u32> {
+        (self.code_bits > 0).then_some(self.code)
+    }
 }
 
 /// One of the two remotes each side sends over.
@@ -422,7 +541,7 @@ impl<'a> Layout<'a> {
     }
 
     pub fn leaf(&self, node: NodeId, slot: LeafSlot) -> &Leaf {
-        &self.leaves(node)[slot.0 as usize]
+        &self.leaves(node)[slot.index()]
     }
 
     pub fn groups(&self, node: NodeId) -> &[Group] {
@@ -435,7 +554,7 @@ impl<'a> Layout<'a> {
     }
 
     pub fn tail(&self, node: NodeId, slot: TailSlot) -> &Tail<'a> {
-        &self.tails(node)[slot.0 as usize]
+        &self.tails(node)[slot.index()]
     }
 
     pub fn shape(&self, id: ShapeId) -> &Shape {
@@ -484,9 +603,9 @@ impl<'a> Layout<'a> {
                 let real =
                     [x, y, z].iter().all(|leaf| matches!(leaf.kind, LeafKind::Value(Codec::F32)) && leaf.is_placed());
                 if real
-                    && x.position.is_multiple_of(8)
-                    && y.position == x.position + 32
-                    && z.position == x.position + 64
+                    && x.position().is_multiple_of(8)
+                    && y.position() == x.position() + 32
+                    && z.position() == x.position() + 64
                 {
                     out.push(*axes);
                 }
@@ -511,19 +630,19 @@ impl<'a> Layout<'a> {
         }
     }
 
-    /// Whether any tail of the node, or of a node inside it, is `found`.
-    pub fn any_tail(&self, node: NodeId, found: &impl Fn(&Tail) -> bool) -> bool {
-        self.tails(node).iter().any(|tail| self.tail_holds(tail, found))
+    /// Whether any tail of the node, or of a node inside it, satisfies `matches`.
+    pub fn any_tail(&self, node: NodeId, matches: &impl Fn(&Tail) -> bool) -> bool {
+        self.tails(node).iter().any(|tail| self.tail_holds(tail, matches))
     }
 
-    /// Whether the tail, or a tail inside it, is `found`.
-    pub fn tail_holds(&self, tail: &Tail, found: &impl Fn(&Tail) -> bool) -> bool {
-        found(tail) || self.tail_nodes(tail).into_iter().any(|inner| self.any_tail(inner, found))
+    /// Whether the tail, or a tail inside it, satisfies `matches`.
+    pub fn tail_holds(&self, tail: &Tail, matches: &impl Fn(&Tail) -> bool) -> bool {
+        matches(tail) || self.tail_nodes(tail).into_iter().any(|inner| self.any_tail(inner, matches))
     }
 
-    /// Whether any leaf of the node, or of a node inside it, is `found`.
-    pub fn any_leaf(&self, node: NodeId, found: &impl Fn(&Leaf) -> bool) -> bool {
-        self.leaves(node).iter().any(found)
-            || self.tails(node).iter().flat_map(|tail| self.tail_nodes(tail)).any(|inner| self.any_leaf(inner, found))
+    /// Whether any leaf of the node, or of a node inside it, satisfies `matches`.
+    pub fn any_leaf(&self, node: NodeId, matches: &impl Fn(&Leaf) -> bool) -> bool {
+        self.leaves(node).iter().any(matches)
+            || self.tails(node).iter().flat_map(|tail| self.tail_nodes(tail)).any(|inner| self.any_leaf(inner, matches))
     }
 }

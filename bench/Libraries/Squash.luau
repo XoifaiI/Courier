@@ -1,5 +1,10 @@
 --!strict
 
+--[=[
+	Squash: fires and listens for each test through Squash, for the Throughput and Attack runs.
+	Every write goes through one shared cursor with a capacity of 4096 bytes.
+--]=]
+
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 

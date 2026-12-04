@@ -1,4 +1,4 @@
-//! Hover: what a name's event, function, type or field costs to send.
+//! Hover: how many bits the event, function, type or field under the cursor takes to send.
 
 use courier_compiler::layout::{self, Layout};
 use courier_compiler::schema::{DeclarationKind, Schema, SourceFile, SpannedToken, parse_unit, tokenize};
@@ -48,10 +48,10 @@ pub fn hover_unit(files: &[SourceFile], current: usize, position: Position) -> O
     intern_declared_types(&mut schema);
     let layout = layout::layout(&schema).ok()?;
     let markdown = hover_markdown(&schema, &layout, &tokens, index)?;
-    let SpannedToken { token, span: start } = tokens[index];
+    let spanned = &tokens[index];
     Some(Hover {
         contents: HoverContents::Markup(MarkupContent { kind: MarkupKind::Markdown, value: markdown }),
-        range: Some(lsp_range(text, start, token_width(&token))),
+        range: Some(lsp_range(text, spanned.span, token_width(spanned))),
     })
 }
 
@@ -101,7 +101,7 @@ mod tests {
         let [tag] = layout.leaves(only_message(&layout).node) else {
             panic!("one leaf: the tag, with no presence bit")
         };
-        assert_eq!(value_hover(source), format!("{} bits, nil or one of 4 names", tag.bits));
+        assert_eq!(value_hover(source), format!("{} bits, nil or one of 4 names", tag.bits()));
     }
 
     #[test]
@@ -112,7 +112,7 @@ mod tests {
         let Tail::Array { count: Count::Head { leaf, min, max }, .. } = *only_tail(&layout) else {
             panic!("a list whose count is in the head")
         };
-        let count_bits = layout.leaf(only_message(&layout).node, leaf).bits;
+        let count_bits = layout.leaf(only_message(&layout).node, leaf).bits();
         let expected = format!("a list of {min} to {max}: a {count_bits} bit count, then 8 bits per item");
         assert_eq!(value_hover(source), expected);
     }
@@ -128,7 +128,10 @@ mod tests {
             let layout = layout::layout(&schema).expect("the schema lays out");
             let message = only_message(&layout);
             let count_bits = layout.node(message.node).min_bits - message.code_bits;
-            assert_eq!(value_hover(&source), expected.replace("{}", &count_bits.to_string()), "{field}");
+            let padded = matches!(only_tail(&layout), Tail::Array { padded: true, .. });
+            let padding = if padded { ", starting on a byte" } else { "" };
+            let expected = expected.replace("{}", &count_bits.to_string()) + padding;
+            assert_eq!(value_hover(&source), expected, "{field}");
         }
     }
 
@@ -138,7 +141,7 @@ mod tests {
         let schema = parse(source).expect("the schema parses");
         let layout = layout::layout(&schema).expect("the schema lays out");
         let Tail::Optional { present, delta: true, .. } = *only_tail(&layout) else { panic!("a delta field") };
-        let flag_bits = layout.leaf(only_message(&layout).node, present).bits;
+        let flag_bits = layout.leaf(only_message(&layout).node, present).bits();
         let sent = format!("a {flag_bits} bit changed flag; when changed, 8 bits");
         assert_eq!(value_hover(source), sent);
         let hovered = hover_unit(&[SourceFile::new("A.courier", source)], 0, Position::new(0, 6));
@@ -154,7 +157,7 @@ mod tests {
     }
 
     #[test]
-    fn a_fixed_list_says_it_is_padded_when_the_layout_pads_it() {
+    fn a_list_says_it_is_padded_when_the_layout_pads_it() {
         for (field, items) in [("u8[4]", "4: 8 bits"), ("u8[64]", "64: 8 bits"), ("f32[2]", "2: 32 bits")] {
             let source = format!("event Only from Server {{ Value: {field} }}");
             let schema = parse(&source).expect("the schema parses");

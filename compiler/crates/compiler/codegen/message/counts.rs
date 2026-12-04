@@ -6,19 +6,20 @@
 //! Small counts are short.
 
 use super::BITS_PAST_CURSOR;
+use super::accumulator::bits_below_cursor;
 use super::columns::Columns;
 use super::read::{ReadLocals, Reader};
 use super::write::{Context, WriteLocals, Writer};
 use crate::codegen::pieces::Piece;
 use crate::layout::{BytesKind, Count, NodeId, PathId, Tail};
 use crate::luau::builtins::{
-    BAND, BUFFER_LEN, COUNTLZ, COUNTRZ, EXTRACT, LSHIFT, MIN, READU8, READU32, RSHIFT, STRING_LEN, WRITEU32,
+    BAND, BUFFER_LEN, COUNTLZ, COUNTRZ, EXTRACT, LSHIFT, READU32, RSHIFT, STRING_LEN, WRITEU32,
 };
-use crate::luau::{BinOp, Block, ExprId, Name, Stmt, assign, increase, local, when, when_else};
+use crate::luau::{BinOp, Block, Declaration, ExprId, Name, Stmt, assign, increase, local, when, when_else};
 
 impl<'a> Writer<'_, '_, 'a> {
-    /// Each sent count into its local, clamped to the schema maximum, and checks that no
-    /// list is shorter than its schema minimum.
+    /// Stores each sent count in its local, and raises an error when a list, string or map
+    /// has fewer items than its schema minimum or more than its maximum.
     pub(super) fn counts(&self, node: NodeId, locals: &WriteLocals<'a>, context: Context) -> Block<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let mut out = Vec::new();
@@ -41,34 +42,51 @@ impl<'a> Writer<'_, '_, 'a> {
                 }
                 Tail::Optional { .. } | Tail::Union { .. } | Tail::Instance { .. } | Tail::Aligned { .. } => continue,
             };
-            match count {
-                Count::Fixed(0) => {}
-                Count::Fixed(fixed) => out.push(self.too_short(context, total, fixed, path, unit)),
-                Count::Head { min, max, .. } => {
-                    let sent = locals.counts[index].expect("a head count has a local");
-                    out.push(local(sent, ast.invoke(MIN, [total, ast.number(max)])));
-                    if min > 0 {
-                        out.push(self.too_short(context, ast.name(sent), min, path, unit));
-                    }
-                }
-                Count::Coded { .. } => {
-                    let sent = locals.counts[index].expect("a coded count has a local");
+            let total = match locals.counts[index] {
+                Some(sent) => {
                     out.push(local(sent, total));
+                    ast.name(sent)
                 }
-            }
+                None => total,
+            };
+            out.extend(self.check_count(context, total, count, path, unit));
         }
         out
     }
 
-    /// Raises an error when `count` is below the schema's `min` for the value at `path`.
-    pub(super) fn too_short(&self, context: Context, count: ExprId, min: u32, path: PathId, unit: &str) -> Stmt<'a> {
+    /// Raises an error when `total`, the number of `unit` in the value at `path`, is outside
+    /// the bounds of its `count`. A fixed count is compared once, so `total` is read once.
+    pub(super) fn check_count(
+        &self,
+        context: Context,
+        total: ExprId,
+        count: Count,
+        path: PathId,
+        unit: &str,
+    ) -> Block<'a> {
         let ast = self.emitter.ast;
         let place = self.place(context, path);
-        let message = format!("Courier: {place} has fewer {unit} than its schema minimum of {min}");
-        when(ast.lt(count, ast.number(min)), vec![self.fail(message)])
+        let (min, max) = match count {
+            Count::Fixed(fixed) => {
+                let message = format!("Courier: {place} must have exactly {fixed} {unit}");
+                return vec![when(ast.ne(total, ast.number(fixed)), vec![self.fail(message)])];
+            }
+            Count::Head { min, max, .. } => (min, Some(max)),
+            Count::Coded { .. } => (0, None),
+        };
+        let mut out = Vec::new();
+        if min > 0 {
+            let message = format!("Courier: {place} has fewer {unit} than its schema minimum of {min}");
+            out.push(when(ast.lt(total, ast.number(min)), vec![self.fail(message)]));
+        }
+        if let Some(max) = max {
+            let message = format!("Courier: {place} has more {unit} than its schema maximum of {max}");
+            out.push(when(ast.gt(total, ast.number(max)), vec![self.fail(message)]));
+        }
+        out
     }
 
-    /// The local of the count that a count leaf stores.
+    /// The local holding the count stored in head leaf `slot` of `node`.
     pub(super) fn count_local(&self, node: NodeId, slot: usize, locals: &WriteLocals<'a>) -> Name<'a> {
         let tails = self.emitter.layout.tails(node);
         let index = tails
@@ -80,7 +98,7 @@ impl<'a> Writer<'_, '_, 'a> {
                         return false;
                     }
                 };
-                matches!(count, Count::Head { leaf, .. } if leaf.0 as usize == slot)
+                matches!(count, Count::Head { leaf, .. } if leaf.index() == slot)
             })
             .expect("a count leaf belongs to a counted tail");
         locals.counts[index].expect("a head count has a local")
@@ -94,24 +112,24 @@ impl<'a> Writer<'_, '_, 'a> {
         let (shifted, top, byte) = (emitter.temp('H'), emitter.temp('N'), emitter.temp('B'));
         let length = || ast.sub(ast.add(ast.name(top), ast.name(top)), ast.number(k - 1));
         let low = || ast.invoke(BAND, [self.cursor(), ast.number(7)]);
-        // The one and the bits below it, then the zeros as a shift.
+        // `shifted` without its top bit, then the terminating one: `2 * shifted + 1 - 2^(top + 1)`.
+        // `scale` moves it up past the `top - k` zeros.
         let code = ast.sub(
             ast.add(ast.add(ast.name(shifted), ast.name(shifted)), ast.number(1)),
             ast.invoke(LSHIFT, [ast.number(2), ast.name(top)]),
         );
         let scale = ast.invoke(LSHIFT, [ast.number(1), ast.sub(ast.add(low(), ast.name(top)), ast.number(k))]);
-        let written = ast.invoke(READU8, [self.stream(), ast.name(byte)]);
-        let below = ast.invoke(BAND, [written, ast.sub(ast.invoke(LSHIFT, [ast.number(1), low()]), ast.number(1))]);
+        let below = bits_below_cursor(self, byte, ast.invoke(LSHIFT, [ast.number(1), low()]));
         let short = vec![
             local(byte, ast.floor_div(self.cursor(), ast.number(8))),
-            Stmt::Call(ast.invoke(WRITEU32, [self.stream(), ast.name(byte), ast.add(ast.mul(code, scale), below)])),
+            ast.run(ast.invoke(WRITEU32, [self.stream(), ast.name(byte), ast.add(ast.mul(code, scale), below)])),
             increase(self.cursor(), length()),
         ];
         let long = vec![assign(
             self.cursor(),
             self.emitter.call(Piece::WriteCoded, [self.stream(), self.cursor(), ast.name(value), ast.number(k)]),
         )];
-        // `2 top - k + 1` bits fit in one write when they are at most `BITS_PAST_CURSOR`.
+        // `2 * top - k + 1` bits fit in one write when they are at most `BITS_PAST_CURSOR`.
         let fits = ast.lt(ast.add(ast.name(top), ast.name(top)), ast.number(BITS_PAST_CURSOR + k));
         vec![Stmt::Do(vec![
             local(shifted, ast.add(ast.name(value), ast.number(1u32 << k))),
@@ -128,12 +146,12 @@ impl<'a> Reader<'_, '_, 'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let k = match count {
             Count::Fixed(fixed) => return ast.number(fixed),
-            Count::Head { leaf, .. } => return ast.name(locals.leaves[leaf.0 as usize]),
+            Count::Head { leaf, .. } => return ast.name(locals.leaves[leaf.index()]),
             Count::Coded { k } => k,
         };
         assert!(k > 0, "a coded count has low bits for bit32.extract to take");
         let (value, window, zeros, top) = (emitter.temp('C'), emitter.temp('H'), emitter.temp('Z'), emitter.temp('N'));
-        out.push(Stmt::Local { name: value, ty: Some("number".into()), value: None });
+        out.push(Stmt::Declare(vec![Declaration::typed(value, "number")]));
         let read = ast.invoke(READU32, [self.source(), self.cursor_byte()]);
         let low = ast.invoke(EXTRACT, [ast.name(window), ast.add(ast.name(zeros), ast.number(1)), ast.name(top)]);
         let decoded = ast.sub(ast.add(low, ast.invoke(LSHIFT, [ast.number(1), ast.name(top)])), ast.number(1u32 << k));

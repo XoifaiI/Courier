@@ -3,21 +3,21 @@
 //! Each word and leaf of a head takes a Luau local, and a Luau function may have only
 //! `MAX_LOCALS` alive at once. A head that would need more than `MAX_HEAD_LOCALS` is written
 //! and read a segment at a time, each segment in its own `do` block so its locals end with it.
+//!
+//! Leaves that one call stores form an atom (see `atoms`), and a writer's segment never ends
+//! inside one.
 
 use std::ops::Range;
 
 use super::values::{CFrameAxis, cframe_axes, is_stored_early};
 use super::write::Writer;
-use crate::layout::{Codec, Layout, LeafKind, NodeId};
+use crate::layout::{Codec, Layout, LeafKind, NodeId, SEGMENT_WORDS, word_of};
 use crate::luau::limits::MAX_LOCALS;
 use crate::luau::{Block, ExprId, Name, Stmt, assign};
 
-/// The most locals a head may need before it is split: three fifths of what Luau allows, as
-/// the rest of the function needs some.
+/// The most locals a head may need before it is split: three fifths of `MAX_LOCALS`, which leaves
+/// the rest for the function around the head.
 const MAX_HEAD_LOCALS: usize = MAX_LOCALS as usize * 3 / 5;
-
-/// How many words each segment covers, at least.
-const SEGMENT_WORDS: u32 = 16;
 
 /// Whether a head is read in one segment, or a segment at a time to keep its locals few.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,12 +53,12 @@ impl<'a> Target<'a> {
 
 /// The word holding the last bit of a leaf of `bits` bits at `position`.
 fn last_word(position: u32, bits: u32) -> u32 {
-    (position + bits.max(1) - 1) / 32
+    word_of(position + bits.max(1) - 1)
 }
 
 /// The segment holding the word a bit position falls in.
 fn segment_of(segments: &[Range<u32>], position: u32) -> usize {
-    segments.iter().position(|segment| segment.contains(&(position / 32))).unwrap_or(0)
+    segments.iter().position(|segment| segment.contains(&word_of(position))).unwrap_or(0)
 }
 
 /// Whether a node's head needs too many locals to be written or read in one segment: two per
@@ -81,21 +81,19 @@ pub(super) fn read_segments(layout: &Layout, node: NodeId) -> Vec<Range<u32>> {
 pub(super) fn reach(layout: &Layout, node: NodeId, segment: &Range<u32>) -> Range<u32> {
     let words = layout.node(node).words();
     let crosses = layout.leaves(node).iter().any(|leaf| {
-        leaf.is_placed()
-            && segment.contains(&(leaf.position / 32))
-            && last_word(leaf.position, leaf.bits) >= segment.end
+        leaf.is_placed() && segment.contains(&leaf.word()) && last_word(leaf.position(), leaf.bits()) >= segment.end
     });
     if crosses && segment.end < words { segment.start..segment.end + 1 } else { segment.clone() }
 }
 
 /// The words of each segment a writer writes. A segment cannot end inside an atom of several
-/// leaves, since they are stored by one statement.
+/// leaves, since one statement stores them.
 fn split_words(layout: &Layout, node: NodeId, atoms: &[usize]) -> Vec<Range<u32>> {
     let leaves = layout.leaves(node);
     let words = layout.node(node).words();
     let mut span: Vec<Option<(u32, u32)>> = vec![None; leaves.len()];
     for (slot, leaf) in leaves.iter().enumerate().filter(|(_, leaf)| leaf.is_placed()) {
-        let (first, last) = (leaf.position / 32, last_word(leaf.position, leaf.bits));
+        let (first, last) = (leaf.word(), last_word(leaf.position(), leaf.bits()));
         let known = span[atoms[slot]].get_or_insert((first, last));
         *known = (known.0.min(first), known.1.max(last));
     }
@@ -121,20 +119,20 @@ fn split_words(layout: &Layout, node: NodeId, atoms: &[usize]) -> Vec<Range<u32>
     segments
 }
 
-/// The segment that first needs each leaf: where it is placed, or where its group is summed.
+/// The segment that first needs each leaf: where it is placed, or where its group's number is assembled.
 fn first_uses(layout: &Layout, node: NodeId, segments: &[Range<u32>]) -> Vec<usize> {
     let leaves = layout.leaves(node);
     let mut used = vec![0; leaves.len()];
     for (slot, leaf) in leaves.iter().enumerate().filter(|(_, leaf)| leaf.is_placed()) {
-        used[slot] = segment_of(segments, leaf.position);
+        used[slot] = segment_of(segments, leaf.position());
     }
     for group in layout.groups(node) {
-        let summed = segment_of(segments, leaves[group.low.0 as usize].position);
+        let summed = segment_of(segments, leaves[group.low.index()].position());
         for member in &group.members {
-            used[member.0 as usize] = summed;
+            used[member.index()] = summed;
         }
         for part in std::iter::once(group.low).chain(group.high) {
-            used[part.0 as usize] = summed.min(used[part.0 as usize]);
+            used[part.index()] = summed.min(used[part.index()]);
         }
     }
     used
@@ -184,22 +182,22 @@ impl<'a> Writer<'_, '_, 'a> {
     fn predeclared(&self, node: NodeId, segments: &[Range<u32>], owners: &[usize], used: &[usize]) -> Vec<bool> {
         let layout = self.emitter.layout;
         let leaves = layout.leaves(node);
-        let last_segment = |slot: usize| segment_of(segments, leaves[slot].position + leaves[slot].bits.max(1) - 1);
+        let last_segment = |slot: usize| segment_of(segments, leaves[slot].position() + leaves[slot].bits().max(1) - 1);
         let mut predeclared: Vec<bool> = (0..leaves.len())
             .map(|slot| {
                 if leaves[slot].is_placed() {
-                    owners[slot] != segment_of(segments, leaves[slot].position) || owners[slot] != last_segment(slot)
+                    owners[slot] != segment_of(segments, leaves[slot].position()) || owners[slot] != last_segment(slot)
                 } else {
                     owners[slot] != used[slot]
                 }
             })
             .collect();
         for group in layout.groups(node) {
-            let summed = segment_of(segments, leaves[group.low.0 as usize].position);
+            let summed = segment_of(segments, leaves[group.low.index()].position());
             for part in std::iter::once(group.low).chain(group.high) {
-                let slot = part.0 as usize;
+                let slot = part.index();
                 predeclared[slot] =
-                    segment_of(segments, leaves[slot].position) != summed || last_segment(slot) != summed;
+                    segment_of(segments, leaves[slot].position()) != summed || last_segment(slot) != summed;
             }
         }
         // Flags and early values are declared before the head anyway.

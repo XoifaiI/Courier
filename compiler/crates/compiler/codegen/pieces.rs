@@ -11,7 +11,7 @@
 use std::borrow::Cow;
 
 use crate::layout::Layout;
-use crate::luau::{Ast, Compile, Name, Stmt};
+use crate::luau::{Ast, Compile, Name, Stmt, local};
 
 /// One name of the runtime. Declared in this order, so each piece comes after the pieces it
 /// needs.
@@ -37,14 +37,19 @@ pub enum Piece {
     Fits,
     Full,
     BroadcastScratch,
-    /// Measures with `buffer.len`, not the header's end, which keeps its cost (44) past what
-    /// Luau inlines (about 26). Inlined into every broadcast method, it took a twentieth off
-    /// `FireAll` to 16 players and added more than half to a large module's bytecode.
+    /// An empty stream as long as `Like`, made from a scratch stream that is reused. It measures
+    /// with `buffer.len`, not the header's end, which keeps its cost (44) past what Luau inlines
+    /// (about 26).
+    ///
+    /// Measured: inlined into every broadcast method, it took a twentieth off `FireAll` to 16
+    /// players and added more than half to a large module's bytecode.
     Broadcast,
     Overflow,
-    /// Copies a tail of up to 48 bytes in `f64` words, which keep every bit pattern, NaNs
-    /// included; past that `buffer.copy` (30 ns at any size) is faster. Copied in `u32` words,
-    /// 64 bytes took 60 ns, and 24 bytes 27 against 17.
+    /// Appends one stream to another. It copies a tail of up to 48 bytes in `f64` words, which
+    /// keep every bit pattern, NaNs included; past that it uses `buffer.copy`.
+    ///
+    /// Measured: `buffer.copy` took 30 ns at any size. Copied in `u32` words, 64 bytes took
+    /// 60 ns, and 24 bytes 27 against 17.
     AppendTo,
     EmptyList,
     EmptyHandle,
@@ -58,12 +63,14 @@ pub enum Piece {
     HalfSqrt2,
     Sqrt2,
     /// A CFrame's position and its rotation's three smallest quaternion parts. Its locals are
-    /// untyped: Roblox's native code already knows they are numbers, typed locals ran no
-    /// faster (77 ns a call either way), and typed parameters of a helper took longer.
+    /// untyped, because Roblox's native code already knows they are numbers.
+    ///
+    /// Measured: typed locals ran no faster (77 ns a call either way), and typed parameters of
+    /// a helper took longer.
     PackCFrame,
     UnpackRotation,
     /// A direction's point on the octahedron `|x| + |y| + |z| = 1`, its lower half folded out
-    /// over the upper half's corners so that two coordinates in -1..1 name it. With no
+    /// over the upper half's corners so that two coordinates from -1 to 1 name it. With no
     /// direction (zero, NaN or infinite) the first part is NaN, for the caller to refuse.
     PackUnit,
     /// The direction from `PackUnit`'s two parts, divided rather than scaled so that the middle
@@ -87,10 +94,18 @@ pub enum Piece {
     F64Bits,
     BitsF64,
     MapTemplates,
+    /// The bools of each byte, in a frozen list of eight, if copying a byte's list with
+    /// `table.move` unpacks bools faster than testing each bit; nil if the bits win. The module
+    /// times both when it loads, in functions marked native as the readers are.
+    ///
+    /// Measured: about 20% faster interpreted, as a Windows client runs, and 60% slower
+    /// natively, as a server runs.
+    BoolRows,
 }
 
 /// How a piece is declared.
 enum Text {
+    /// The piece's declaration, as Luau text.
     Luau(Cow<'static, str>),
     /// A constant `local` of this number.
     Number(u32),
@@ -146,7 +161,7 @@ fn append_to_resetting_delta() -> String {
 
 impl Piece {
     /// Every piece, in the order they are declared.
-    pub const ALL: [Piece; 47] = [
+    pub const ALL: [Piece; 48] = [
         Piece::Header,
         Piece::HeaderBits,
         Piece::Gap,
@@ -194,6 +209,7 @@ impl Piece {
         Piece::F64Bits,
         Piece::BitsF64,
         Piece::MapTemplates,
+        Piece::BoolRows,
     ];
 
     /// The Luau name the piece declares.
@@ -246,6 +262,7 @@ impl Piece {
             Piece::F64Bits => "F64Bits",
             Piece::BitsF64 => "BitsF64",
             Piece::MapTemplates => "MAP_TEMPLATES",
+            Piece::BoolRows => "BOOL_ROWS",
         }
     }
 
@@ -303,14 +320,17 @@ impl Piece {
             | Piece::PackAscii
             | Piece::AsciiScratch
             | Piece::FloatBits
-            | Piece::MapTemplates => &[],
+            | Piece::MapTemplates
+            | Piece::BoolRows => &[],
         }
     }
 
     /// How Luau runs the piece, if it is a function: natively when a message's writing or
     /// reading passes through it, interpreted when it only sets up a stream or reports an error.
-    /// The coded count functions run only for a count past a few thousand, but interpreted a
-    /// long count took five times as long to read or write (180 against 37 ns).
+    /// The coded count functions run only for a count past a few thousand, but are native.
+    ///
+    /// Measured: interpreted, a long count took five times as long to read or write (180
+    /// against 37 ns).
     fn compile(self) -> Compile {
         match self {
             Piece::IsEmpty
@@ -359,7 +379,8 @@ impl Piece {
             | Piece::Sqrt2
             | Piece::AsciiScratch
             | Piece::FloatBits
-            | Piece::MapTemplates => Compile::Interpreted,
+            | Piece::MapTemplates
+            | Piece::BoolRows => Compile::Interpreted,
         }
     }
 
@@ -424,6 +445,7 @@ impl Piece {
             Piece::F64Bits => Text::luau(include_str!("templates/f64_bits.luau")),
             Piece::BitsF64 => Text::luau(include_str!("templates/bits_f64.luau")),
             Piece::MapTemplates => Text::luau(include_str!("templates/map_templates.luau")),
+            Piece::BoolRows => Text::luau(include_str!("templates/bool_rows.luau")),
         }
     }
 }
@@ -478,9 +500,7 @@ pub fn declare<'a>(ast: &Ast<'a>, used: Pieces, settings: &PieceSettings) -> Vec
                 let long = text.lines().nth(1).is_some();
                 (Stmt::Verbatim(text), long)
             }
-            Text::Number(number) => {
-                (Stmt::Local { name: Name::Fixed(piece.name()), ty: None, value: Some(ast.number(number)) }, false)
-            }
+            Text::Number(number) => (local(Name::Fixed(piece.name()), ast.number(number)), false),
         };
         if !out.is_empty() && (long || was_long) {
             out.push(Stmt::Blank);

@@ -1,5 +1,5 @@
-//! Unions. The tag is a leaf in the head: the variant's index, from 1 if the union is
-//! optional, with 0 for nil. The variant's own fields follow as a tail.
+//! Writing and reading unions. The tag is a leaf in the head: the variant's index, from 1 if the
+//! union is optional, with 0 for nil. The variant's own fields follow as a tail.
 
 use std::ops::Range;
 
@@ -24,7 +24,7 @@ impl<'a> Writer<'_, '_, 'a> {
                 let ok = declared.variants.iter().position(|variant| variant.name == RESULT_OK);
                 let ok = ok.expect("a reply's result has an Ok variant") as u32;
                 let tag_value = ast.if_else(ast.fixed("Success"), ast.number(ok), ast.number(1 - ok));
-                out.push(number(locals.leaves[tag.0 as usize], tag_value));
+                out.push(number(locals.leaves[tag.index()], tag_value));
                 continue;
             }
             let value = locals.unions[index].expect("a union tail has a union local");
@@ -52,12 +52,13 @@ impl<'a> Writer<'_, '_, 'a> {
                 let chain = self.chain(&names, ast.name(kind), u32::from(optional), message);
                 if optional { ast.if_else(ast.eq(ast.name(kind), ast.nil()), ast.number(0), chain) } else { chain }
             };
-            out.push(number(locals.leaves[tag.0 as usize], tag_value));
+            out.push(number(locals.leaves[tag.index()], tag_value));
         }
         out
     }
 
     /// `if tag == 1 then <variant 1> elseif ...`, for the variants `write` writes anything for.
+    /// Returns `None` when no variant has anything to write.
     pub(super) fn write_variants(
         &self,
         tag: Name<'a>,

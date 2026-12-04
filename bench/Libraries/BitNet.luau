@@ -1,5 +1,9 @@
 --!strict
 
+--[=[
+	BitNet: fires and listens for each test through BitNet, for the Throughput and Attack runs.
+--]=]
+
 local BitNet = (require("../Vendor/bitnet") :: any)({})
 
 local TESTS = { "Booleans", "Dict", "Entities", "Numbers", "Strings", "Vectors" }

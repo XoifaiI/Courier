@@ -11,6 +11,12 @@ macro_rules! id {
             pub fn index(self) -> usize {
                 self.0 as usize
             }
+
+            /// Appends `item` to `list` and returns its position.
+            pub fn push<T>(list: &mut Vec<T>, item: T) -> Self {
+                list.push(item);
+                Self(list.len() as u32 - 1)
+            }
         }
     )*};
 }

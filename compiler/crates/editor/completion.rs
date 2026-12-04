@@ -1,7 +1,4 @@
-//! Completion: what fits where the cursor is. That is a declaration keyword at the top level,
-//! `from` and a side in an event's or function's head, `unreliable` after an event's side, `->`
-//! after a function's arguments, a type after a field's `:` or inside `map(`, and an attribute
-//! after `@`.
+//! Completion: what fits where the cursor is, worked out from the tokens before it (`Expected`).
 
 use std::fmt;
 
@@ -16,8 +13,7 @@ use crate::declarations::{Declaration, declarations};
 use crate::sizes::{declaration_size, intern_declared_types};
 use crate::source::{span_at, token_width, tokenize_unit};
 
-/// The characters after which the editor asks for completion unprompted: those `expected_at`
-/// offers something after.
+/// The characters that make the editor ask for completion unprompted.
 pub const TRIGGER_CHARACTERS: [&str; 4] = [":", "(", ",", "@"];
 
 /// The declaration keywords, in the order completion offers them.
@@ -69,7 +65,7 @@ fn declaration_summary(kind: DeclarationKind) -> &'static str {
         DeclarationKind::Event => "a message one side sends",
         DeclarationKind::Function => "a call that waits for results",
         DeclarationKind::Enum => "one of a set of names",
-        DeclarationKind::Struct => "named fields",
+        DeclarationKind::Struct => "a group of named fields",
         DeclarationKind::Union => "one of several variants",
     }
 }
@@ -77,7 +73,7 @@ fn declaration_summary(kind: DeclarationKind) -> &'static str {
 /// The tokens that end at or before the cursor, leaving out a name that ends at the cursor, which
 /// is the word being completed.
 fn tokens_before<'s>(tokens: &[SpannedToken<'s>], cursor: Span) -> Vec<SpannedToken<'s>> {
-    let end = |spanned: &SpannedToken| (spanned.span.line, spanned.span.column + token_width(&spanned.token));
+    let end = |spanned: &SpannedToken| (spanned.span.line, spanned.span.column + token_width(spanned));
     let cursor_end = (cursor.line, cursor.column);
     let mut before: Vec<SpannedToken> =
         tokens.iter().filter(|spanned| spanned.token != Token::End && end(spanned) <= cursor_end).copied().collect();
@@ -119,14 +115,23 @@ fn is_awaiting_results(tokens: &[SpannedToken]) -> bool {
     is_awaiting
 }
 
-/// Whether the last `(` in `tokens` is still open and follows `map`.
+/// Whether the innermost `(` still open in `tokens` follows `map`.
 fn is_inside_map(tokens: &[SpannedToken]) -> bool {
-    let Some(open) = tokens.iter().rposition(|spanned| spanned.token == Token::Symbol("(")) else { return false };
-    let close = tokens.iter().rposition(|spanned| spanned.token == Token::Symbol(")"));
-    close.is_none_or(|close| close < open) && open > 0 && tokens[open - 1].token == Token::Name(BuiltInType::Map.text())
+    let mut closed = 0;
+    for (index, spanned) in tokens.iter().enumerate().rev() {
+        match spanned.token {
+            Token::Symbol(")") => closed += 1,
+            Token::Symbol("(") if closed > 0 => closed -= 1,
+            Token::Symbol("(") => {
+                return index > 0 && tokens[index - 1].token == Token::Name(BuiltInType::Map.text());
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
-/// What can be typed at `cursor`. Each symbol it reacts to is in `TRIGGER_CHARACTERS`.
+/// What can be typed at `cursor`, from the tokens before it.
 fn expected_at(tokens: &[SpannedToken], cursor: Span) -> Expected {
     let before = tokens_before(tokens, cursor);
     let depth = brace_depth(&before);
@@ -267,12 +272,12 @@ fn attribute_detail(attribute: AttributeName) -> &'static str {
         AttributeName::Delta => "sends only the fields that changed, and of a list only its changed items",
         AttributeName::Hot => "sent often: a short id",
         AttributeName::Cold => "sent rarely: a long id",
-        AttributeName::Weight => "how often it is sent against an event with none",
+        AttributeName::Weight => "how often it is sent, compared with an event that has no weight",
     }
 }
 
 /// The snippet completion inserts for an attribute: its name, then a placeholder for each number
-/// it takes, in brackets.
+/// it takes, in parentheses.
 fn attribute_snippet(attribute: AttributeName) -> String {
     if attribute.arguments() == 0 {
         return attribute.text().to_string();
@@ -341,6 +346,8 @@ mod tests {
         assert_eq!(labels(&complete("event Hit from Server ", 22)), ["unreliable"]);
         assert!(labels(&complete("event Hit from Server { A: ", 27)).contains(&"bool"));
         assert!(labels(&complete("event Hit from Server { A: map(", 31)).contains(&"string"));
+        assert!(labels(&complete("event Hit from Server { A: map(string(..20), ", 45)).contains(&"u8"));
+        assert!(complete("event Hit from Server { A: map(u8, u8), ", 40).is_empty());
         assert!(complete("event Hit from Server { ", 24).is_empty());
         assert!(labels(&complete("enum E { A, B } ", 16)).contains(&"struct"));
         assert_eq!(labels(&complete("event Hit from Server @", 23)), ["delta", "hot", "cold", "weight"]);

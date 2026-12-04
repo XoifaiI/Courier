@@ -1,6 +1,6 @@
 //! Attributes: `@name` or `@name(Number, ...)` after a field's type or an event's or function's
-//! side, each stating a fact about the data the compiler then relies on. `AttributeName::text` is the one
-//! place each is spelled, and `AttributeName::place` says where each may be written.
+//! side, each stating a fact about the data the compiler then relies on. `AttributeName::text` is the
+//! one place each is spelled, and `AttributeName::place` says where each may be written.
 
 use std::fmt;
 
@@ -12,18 +12,19 @@ pub enum AttributeName {
     /// No two of a list's items are equal.
     Distinct,
     /// A list of structs held as a struct of lists, one per field: `{ X = { 1, 2 }, Y = { 3, 4 } }`
-    /// for `{ { X = 1, Y = 3 }, { X = 2, Y = 4 } }`. Sent the same, but read with no table per item.
+    /// for `{ { X = 1, Y = 3 }, { X = 2, Y = 4 } }`. Sent on the wire as the plain list is, but read with
+    /// no table per item.
     Soa,
-    /// A list an event's receiver reads an item at a time, when it wants it, from the bytes
-    /// that arrived: `{ Count = 2, Read = function(Index) ... end }`, where `Read` returns the
-    /// item's fields. Only on an event's own fields, of items with a fixed size.
+    /// A list the receiver reads lazily, one item at a time, straight from the received bytes:
+    /// `{ Count = 2, Read = function(Index) ... end }`, where `Read` returns that item's fields.
+    /// Only on an event's own fields, and only for items of a fixed size.
     View,
     /// An event that sends only the fields that changed since its last message on the same
     /// stream; its receiver keeps the others. Reliable events only.
     Delta,
-    /// An event sent far more often than others, which takes a short id: `@weight(32)`.
+    /// An event sent far more often than others, which takes a short id: a weight of `HOT_WEIGHT`.
     Hot,
-    /// An event sent far less often than others, whose id may be long: a weight of 1/32.
+    /// An event sent far less often than others, whose id may be long: a weight of `COLD_WEIGHT`.
     Cold,
     /// How often an event is sent against one with no weight, which has 1: its id is about
     /// `log2` of that shorter.
@@ -87,7 +88,7 @@ impl AttributeName {
         }
     }
 
-    /// How many numbers it takes in brackets.
+    /// How many numbers it takes in parentheses.
     pub fn arguments(self) -> usize {
         match self {
             AttributeName::Sorted

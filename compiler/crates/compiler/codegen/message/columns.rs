@@ -87,12 +87,7 @@ impl<'a> Writer<'_, '_, 'a> {
             out.push(when(ragged, vec![self.fail(message)]));
         }
 
-        let flat = layout.tails(element).is_empty();
-        let bits = layout.node(element).bits;
-        if flat && bits > 0 {
-            out.push(self.room(Some(ast.mul(total, ast.number(bits)))));
-        }
-        let check = if flat { HeadCheck::Done } else { HeadCheck::Needed };
+        let check = self.room_for_items(element, total, &mut out);
         out.push(Stmt::For {
             variable: position,
             from: ast.number(1),

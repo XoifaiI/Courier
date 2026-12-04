@@ -1,5 +1,11 @@
 --!strict
 
+--[=[
+	Lync: fires and listens for each test through Lync, for the Throughput and Attack runs. Its
+	arrays and maps are declared with bounds (up to 1000 booleans or entities, 500 strings or
+	vectors, 2000 numbers, 500 map entries), which Lync uses in its encoding.
+--]=]
+
 local RunService = game:GetService("RunService")
 
 local Lync = require("../Vendor/lync") :: any

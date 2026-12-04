@@ -1,6 +1,5 @@
-//! A small Luau syntax tree, its printer, how the names it makes up are printed, the limits
-//! Luau sets on a function, and the names of the library functions generated code calls
-//! (`builtins`).
+//! A small Luau syntax tree and printer, with the limits Luau sets on a function and the library
+//! names generated code calls.
 
 mod ast;
 pub mod builtins;

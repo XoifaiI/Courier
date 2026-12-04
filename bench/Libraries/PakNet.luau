@@ -1,5 +1,9 @@
 --!strict
 
+--[=[
+	PakNet: fires and listens for each test through PakNet, for the Throughput and Attack runs.
+--]=]
+
 local PakNet = require("../Vendor/paknet") :: any
 
 local TESTS = { "Booleans", "Entities", "Strings", "Numbers", "Dict", "Vectors" }

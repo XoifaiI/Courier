@@ -9,7 +9,7 @@ use crate::codegen::luau_types::instance_class;
 use crate::codegen::pieces::Piece;
 use crate::layout::{InstanceKind, NodeId, PathId, Tail};
 use crate::luau::builtins::TYPEOF;
-use crate::luau::{BinOp, Block, Name, Stmt, assign, increase, local, when};
+use crate::luau::{BinOp, Block, Name, assign, increase, local, typed_local, when};
 use crate::schema::Side;
 
 impl<'a> Writer<'_, '_, 'a> {
@@ -38,33 +38,36 @@ impl<'a> Reader<'_, '_, 'a> {
         layout.leaves(node).is_empty() && matches!(layout.tails(node), [Tail::Instance { .. }])
     }
 
-    /// Takes the next instance into the local `value`; nil if it did not arrive.
+    /// Takes the next instance into the local `value`; nil if it did not arrive. A reader that
+    /// checks values refuses anything but a handle where one should be, and an instance of the
+    /// wrong class. Every handle arrives, except that the server's instance may be nil, for one
+    /// that did not replicate.
     pub(super) fn read_instance(&self, kind: InstanceKind<'a>, value: Name<'a>, out: &mut Block<'a>) {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let received = emitter.temp('S');
         let from_client = self.from == Side::Client;
+        let checks = self.checks_values();
         out.push(increase(ast.fixed("InstanceCursor"), ast.number(1)));
         out.push(local(received, ast.index(ast.fixed("Instances"), ast.fixed("InstanceCursor"))));
-        if from_client {
+        if checks {
             let not_handle = ast.ne(ast.invoke(TYPEOF, [ast.name(received)]), ast.string("InstanceHandle"));
-            out.push(when(not_handle, vec![self.refuse()]));
+            let may_be_missing = !from_client && matches!(kind, InstanceKind::Instance { .. });
+            let refused =
+                if may_be_missing { ast.binary(BinOp::And, ast.name(received), not_handle) } else { not_handle };
+            out.push(when(refused, vec![self.refuse()]));
         }
         let class = match kind {
             InstanceKind::Instance { class } => class,
             InstanceKind::Handle => {
-                out.push(Stmt::Local {
-                    name: value,
-                    ty: Some("InstanceHandle".into()),
-                    value: Some(ast.name(received)),
-                });
+                out.push(typed_local(value, "InstanceHandle", ast.name(received)));
                 return;
             }
         };
         let resolved = ast.method(ast.cast(ast.name(received), "any"), "Get", []);
         let instance = if from_client { resolved } else { ast.if_else(ast.name(received), resolved, ast.nil()) };
         let luau_type = format!("{}?", instance_class(class));
-        out.push(Stmt::Local { name: value, ty: Some(luau_type.into()), value: Some(instance) });
-        if let (true, Some(class)) = (from_client, class) {
+        out.push(typed_local(value, luau_type, instance));
+        if let (true, Some(class)) = (checks, class) {
             let is_a = ast.method(ast.name(value), "IsA", [ast.string(class)]);
             out.push(when(ast.binary(BinOp::And, ast.name(value), ast.not(is_a)), vec![self.refuse()]));
         }

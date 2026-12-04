@@ -1,5 +1,10 @@
 --!strict
 
+--[=[
+	VoidSentryUltimate: fires and listens for each test through VoidSentryUltimate, for the
+	Throughput and Attack runs.
+--]=]
+
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 

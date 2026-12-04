@@ -1,11 +1,13 @@
-//! Sorted lists (`@sorted`) and the check on a client's distinct list (`@distinct`).
+//! Sorted lists (`@sorted`), and the check for repeats in a distinct list that is not sorted
+//! (`@distinct`).
 //!
 //! A sorted list of ints is sent as its first item, then an order `k` in `SORTED_K_BITS`, then
 //! each gap to the next item as an Exp-Golomb code of order `k`; a distinct one sends each gap
 //! less 1, since no gap is 0. The writer takes `k` as the floor of the log of the mean gap, at
 //! least 1, from the first and last items alone, so the codes of gaps near the mean are short.
-//! A reader refuses a gap that takes an item past the list's range, so a client cannot send a
-//! list out of order or with repeats where they are ruled out.
+//! Where a reader checks values (`checks_values`), it refuses a gap below 0 or one that takes an
+//! item past the list's range, so a list cannot arrive out of order or with repeats where they
+//! are ruled out.
 
 use super::BITS_PAST_CURSOR;
 use super::read::Reader;
@@ -13,7 +15,17 @@ use super::write::{Context, Writer};
 use crate::codegen::pieces::Piece;
 use crate::layout::{Codec, Layout, LeafKind, MAX_SORTED_K, NodeId, PathId, SORTED_K_BITS, bits_for, mask};
 use crate::luau::builtins::{BAND, COUNTLZ, LSHIFT, MAX, MIN, RSHIFT, TABLE_CREATE};
-use crate::luau::{BinOp, Block, ExprId, Name, Stmt, TableStyle, assign, increase, local, when};
+use crate::luau::{
+    BinOp, Block, Declaration, ExprId, Name, Stmt, TableStyle, assign, increase, local, typed_local, when,
+};
+
+/// Whether the item of a distinct list, or the key of a map, of `element` is a float. A float may
+/// be NaN: a table cannot hold it as a key, and `==` finds it equal to nothing, so a NaN is never
+/// a repeat.
+pub(super) fn is_float_key(layout: &Layout, element: NodeId) -> bool {
+    let float = |kind| matches!(kind, LeafKind::Value(Codec::F32 | Codec::F64 { .. }));
+    matches!(layout.leaves(element).first(), Some(leaf) if float(leaf.kind))
+}
 
 /// The range of a sorted list's items, from its element's only leaf, an int: `min` to
 /// `min + span`. The first item is sent less `min`, in `bits`.
@@ -66,6 +78,7 @@ impl<'a> Writer<'_, '_, 'a> {
         let (previous, order, position, value, gap) =
             (emitter.temp('P'), emitter.temp('K'), emitter.temp('I'), emitter.temp('V'), emitter.temp('G'));
         let (shifted, top) = (emitter.temp('H'), emitter.temp('N'));
+        // Dividing by 1 floors an item that is not a whole number.
         let item = |at: ExprId| ast.floor_div(ast.minus(ast.index(ast.name(list), at), min as f64), ast.number(1));
         let within = |low: ExprId, high: ExprId| {
             ast.binary(BinOp::And, ast.le(ast.number(0), low), ast.le(high, ast.number(span as f64)))
@@ -78,8 +91,8 @@ impl<'a> Writer<'_, '_, 'a> {
         );
         let fail = || vec![self.fail(message.clone())];
 
-        // The mean gap, from the first and last items, sets the order: its log, at least 1, as
-        // `ReadCoded` takes the low bits with `bit32.extract`, which refuses a width of 0.
+        // The mean gap, from the first and last items, sets the order: its log, but at least 1,
+        // because `ReadCoded` takes the low bits with `bit32.extract`, which refuses a width of 0.
         let last = ast.invoke(MIN, [ast.number(span as f64), ast.invoke(MAX, [ast.number(0), item(total)])]);
         let spread = ast.sub(last, ast.name(previous));
         let mean = ast.floor_div(spread, ast.invoke(MAX, [ast.number(1), ast.sub(total, ast.number(1))]));
@@ -97,6 +110,8 @@ impl<'a> Writer<'_, '_, 'a> {
 
         let gap_value = ast.sub(ast.name(value), ast.name(previous));
         let gap_value = if distinct { ast.sub(gap_value, ast.number(1)) } else { gap_value };
+        // An Exp-Golomb code of order `order` takes `2 * top - order + 1` bits, where `top` is the
+        // highest set bit of `gap + 2^order`.
         let length = ast.add(ast.sub(ast.add(ast.name(top), ast.name(top)), ast.name(order)), ast.number(1));
         let write = emitter.call(Piece::WriteCoded, [self.stream(), self.cursor(), ast.name(gap), ast.name(order)]);
         let each = vec![
@@ -140,7 +155,7 @@ impl<'a> Reader<'_, '_, 'a> {
                 ast.invoke(LSHIFT, [high, ast.number(16)]),
             )
         };
-        let stored = |value: ExprId| ast.minus(value, -(min as f64));
+        let stored = |value: ExprId| ast.plus(value, min as f64);
         let next = if distinct { ast.add(ast.name(gap), ast.number(1)) } else { ast.name(gap) };
         let bad = ast.binary(
             BinOp::Or,
@@ -152,7 +167,7 @@ impl<'a> Reader<'_, '_, 'a> {
             ast.gt(self.cursor(), self.bit_limit()),
         );
         let mut each = vec![
-            Stmt::Local { name: gap, ty: None, value: None },
+            Stmt::Declare(vec![Declaration::untyped(gap)]),
             Stmt::Assign(
                 vec![ast.name(gap), self.cursor()],
                 vec![emitter.call(Piece::ReadCoded, [self.source(), self.cursor(), ast.name(order)])],
@@ -192,21 +207,22 @@ impl<'a> Reader<'_, '_, 'a> {
         out.push(when(ast.lt(ast.number(0), total), body));
     }
 
-    /// Refuses a client's list with two equal items.
-    pub(super) fn refuse_repeats(&self, list: Name<'a>, total: ExprId) -> Stmt<'a> {
+    /// Refuses a list with two equal items. A NaN item is passed over.
+    pub(super) fn refuse_repeats(&self, element: NodeId, list: Name<'a>, total: ExprId) -> Stmt<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let (seen, position, value) = (emitter.temp('S'), emitter.temp('I'), emitter.temp('V'));
-        let each = vec![
-            local(value, ast.index(ast.name(list), ast.name(position))),
+        let check = vec![
             when(ast.index(ast.name(seen), ast.name(value)), vec![self.refuse()]),
             assign(ast.index(ast.name(seen), ast.name(value)), ast.boolean(true)),
         ];
+        let mut each = vec![local(value, ast.index(ast.name(list), ast.name(position)))];
+        if is_float_key(emitter.layout, element) {
+            each.push(when(ast.eq(ast.name(value), ast.name(value)), check));
+        } else {
+            each.extend(check);
+        }
         Stmt::Do(vec![
-            Stmt::Local {
-                name: seen,
-                ty: Some("{ [any]: boolean }".into()),
-                value: Some(ast.table(Vec::new(), TableStyle::OneLine)),
-            },
+            typed_local(seen, "{ [any]: boolean }", ast.table(Vec::new(), TableStyle::OneLine)),
             Stmt::For { variable: position, from: ast.number(1), to: total, body: each },
         ])
     }

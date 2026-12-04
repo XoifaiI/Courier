@@ -3,25 +3,26 @@
 
 --[=[
 	Future: a call whose results you can wait on, and the reused thread Courier runs handlers on.
-	Deliver hands a received message to its handler, through the event's record when the event
-	has middleware
+	Deliver hands a received message to its handler. Given the event's record, it calls the
+	record's Handle, which runs the event's middleware first
 
-	Wait gives you the results, or nothing if it timed out or was cancelled. Happened means it
-	finished without an error, and Cancelled gives you the error if there was one. A Future whose
-	callback returns another Future ends when that one does, the same way, unless it is cancelled
-	first. Pending gives a Future and the Done that ends it; its OnCancel runs if it is cancelled
-	or times out before Done
+	Wait gives the results. After a failure or a Pending timeout it gives one nil, and after a
+	cancel or a timeout of Wait itself it gives nothing. Happened is true when the call finished
+	without an error. Cancelled is true for a cancelled or failed Future, and gives the error if
+	there was one. A Future whose callback returns another Future ends when that one does, the
+	same way, unless it is cancelled first. Pending gives a Future and the Done that ends it; its
+	OnCancel runs if it is cancelled or times out before Done
 
 	Handlers run on an idle thread. One that yields keeps its thread; one that returns hands it
 	back, and a handler run from inside another hands back a second, which waits among the
 	spares, at most MAX_SPARE_THREADS of them. A handler's error is raised from a new thread, so
 	Roblox reports it and the code that ran the handler carries on. Deliver resumes the idle thread
-	itself rather than calling Spawn: 73 against 85 ns a message. Deliver1 to Deliver3 are Deliver
-	for messages of one to three values, which take them as named parameters rather than varargs:
-	13 ns a message less natively and 16 interpreted
+	itself rather than calling Spawn. Measured: 73 ns a message against 85 ns through Spawn.
+	Deliver1 to Deliver3 are Deliver for messages of one to three values, which take them as named
+	parameters rather than varargs. Measured: 13 ns a message less natively and 16 interpreted
 
-	Return type: New, Pending, Spawn, Deliver to Deliver3, IsFuture, FromWeakFuture, and Completed, Cancelled
-	and Errored for Futures that have already ended
+	Return type: New, Pending, Spawn, Deliver to Deliver3, IsFuture, FromWeakFuture, and Completed,
+	Cancelled and Errored for Futures that have already ended
 	Example usage:
 		local Done = Future.New(function()
 			return 1

@@ -11,8 +11,8 @@ use super::pieces::Piece;
 use crate::layout::{EventLayout, Remote};
 use crate::luau::builtins::ERROR;
 use crate::luau::{
-    Block, Compile, Entry, ExprId, Name, Stmt, TableStyle, TypeBody, TypeField, TypedName, assign, local, when,
-    when_else,
+    Block, Compile, Entry, ExprId, Function, Name, Stmt, TableStyle, TypeBody, TypeField, TypedName, assign, local,
+    typed_local, when, when_else,
 };
 use crate::schema::{CALL_ID, Field, FunctionId, Role, Side};
 
@@ -55,21 +55,24 @@ struct Method<'a> {
     key: &'static str,
     compile: Compile,
     parameters: Vec<Typed<'a>>,
-    /// The Luau return type, or `None` to leave it to Luau, which sees a method that returns
-    /// nothing.
+    /// The Luau return type, or `None` for a method that returns nothing, which the method's
+    /// type shows as `()`.
     returns: Option<String>,
     body: Block<'a>,
 }
 
 impl<'a> Method<'a> {
-    /// A method left to the interpreter: one that checks its caller and calls a native writer
-    /// times the same either way.
+    /// A method compiled for the interpreter, which suits one that checks its caller and calls a
+    /// native writer.
+    ///
+    /// Measured: such a method timed the same interpreted and native.
     fn new(key: &'static str, parameters: Vec<Typed<'a>>, returns: Option<&str>, body: Block<'a>) -> Method<'a> {
         Method { key, compile: Compile::Interpreted, parameters, returns: returns.map(str::to_string), body }
     }
 
-    /// The method compiled natively, for one that loops over players: interpreted, `FireAll`
-    /// to 16 players took a fifth longer.
+    /// The method compiled natively, for one that loops over players.
+    ///
+    /// Measured: interpreted, `FireAll` to 16 players took a fifth longer.
     fn native(self) -> Method<'a> {
         Method { compile: Compile::Native, ..self }
     }
@@ -96,7 +99,7 @@ struct Api<'f, 'e, 'a> {
     side: Side,
 }
 
-/// The events a side handles: all but replies, which complete invokes instead.
+/// Every event that is not a reply. Replies complete invokes instead of reaching a handler.
 fn received<'e, 'a>(emitter: &'e Emitter<'_, 'a>) -> impl Iterator<Item = &'e EventLayout> {
     emitter.layout.events().map(|(_, event)| event).filter(|event| !matches!(event.role, Role::Reply(_)))
 }
@@ -160,11 +163,11 @@ impl<'a> Api<'_, '_, 'a> {
         let ast = self.emitter.ast;
         let mut all = vec![stream];
         all.extend(arguments);
-        Stmt::Call(ast.call(ast.name(writer_name(self.emitter, event)), all))
+        ast.run(ast.call(ast.name(writer_name(self.emitter, event)), all))
     }
 
-    /// `method` as this side has it: itself where `side` is this side, and otherwise a method
-    /// of the same type that raises that `label.<key>` may only be used on `side`.
+    /// `method` when `side` is this module's side. Otherwise a method of the same type that
+    /// raises an error saying `label.<key>` is for `side` only.
     fn on_side(&self, side: Side, label: &str, method: Method<'a>) -> Method<'a> {
         if side == self.side {
             return method;
@@ -175,7 +178,7 @@ impl<'a> Api<'_, '_, 'a> {
             Side::Client => "client",
         };
         let message = format!("{label}.{} is {side_name} only", method.key);
-        let body = vec![Stmt::Call(ast.invoke(ERROR, [ast.string(message), ast.number(2)]))];
+        let body = vec![ast.run(ast.invoke(ERROR, [ast.string(message), ast.number(2)]))];
         // Luau sees a body that only raises as returning anything, so the type says it is none.
         let returns = Some(method.returns.unwrap_or_else(|| "()".into()));
         Method { compile: Compile::Interpreted, returns, body, ..method }
@@ -271,21 +274,17 @@ impl<'a> Api<'_, '_, 'a> {
             variable: Name::Fixed("Index"),
             from: ast.number(1),
             to: ast.length(removers),
-            body: vec![Stmt::Call(ast.call(ast.index(removers, index), []))],
+            body: vec![ast.run(ast.call(ast.index(removers, index), []))],
         };
         let body = vec![
-            Stmt::Local {
-                name: Name::Fixed("Removers"),
-                ty: Some("{ () -> () }".into()),
-                value: Some(ast.table([], TableStyle::OneLine)),
-            },
+            typed_local(Name::Fixed("Removers"), "{ () -> () }", ast.table([], TableStyle::OneLine)),
             add,
             Stmt::Return(vec![self.closure(Vec::new(), None, vec![remove])]),
         ];
         self.closure(parameters, Some("() -> ()"), body)
     }
 
-    /// Writes the event to the streams of `Streams`, a player's.
+    /// Writes the event to the local `Streams`, one player's streams.
     fn write_to_streams(&self, event: &EventLayout) -> Stmt<'a> {
         let fields = &self.emitter.schema.events[event.event].fields;
         let stream = self.player_stream(self.emitter.ast.fixed("Streams"), self.remote(event));
@@ -342,9 +341,10 @@ impl<'a> Api<'_, '_, 'a> {
         }
     }
 
-    /// The body of a method that fires to several players. An event with tails is written
-    /// once and its bytes appended to each player's stream, unless there are few players. A
-    /// delta event is written to each, against what that player last got.
+    /// The body of a method that fires to several players. An event with no tails, or a delta
+    /// event, is written to each player's streams (a delta event against what that player last
+    /// got). Any other event is written once and its bytes appended to each player's stream,
+    /// unless there are few players.
     fn fire_many(&self, event: &EventLayout, audience: Audience) -> Block<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let mut body = Vec::new();
@@ -359,13 +359,13 @@ impl<'a> Api<'_, '_, 'a> {
         body.push(local(Name::Fixed("Scratch"), self.emitter.call(Piece::Broadcast, [first])));
         body.push(self.write_call(event, ast.fixed("Scratch"), self.names(&emitter.schema.events[event.event].fields)));
         let stream = self.player_stream(ast.fixed("Streams"), self.remote(event));
-        let append = Stmt::Call(self.emitter.call(Piece::AppendTo, [stream, ast.fixed("Scratch")]));
+        let append = ast.run(self.emitter.call(Piece::AppendTo, [stream, ast.fixed("Scratch")]));
         body.push(self.each_player(audience, append));
         body
     }
 
-    /// `Fire` to one player, `FireAll`, `FireExcept` and `FireList`. On a client each is a
-    /// method that raises, which is not worth the code of its body.
+    /// `Fire` to one player, `FireAll`, `FireExcept` and `FireList`. On a client each only
+    /// raises, so its body is left empty.
     fn server_fires(&self, event: &EventLayout, typed: Vec<Typed<'a>>) -> Vec<Method<'a>> {
         let sends = self.side == Side::Server;
         let with = |first: Typed<'a>| {
@@ -444,10 +444,10 @@ impl<'a> Api<'_, '_, 'a> {
             TypedName::new(Name::Fixed("Peer"), "Player?"),
             TypedName::new(Name::Fixed(CALL_ID), "number"),
             TypedName::new(Name::Fixed("Success"), "boolean"),
-            TypedName::vararg(),
         ];
         let target = ast.field(ast.field(ast.fixed("EVENTS"), self.event_name(request)), "Reply");
-        assign(target, self.closure(parameters, None, body))
+        let function = Function::new(Compile::Interpreted, parameters, None, body).with_vararg();
+        assign(target, ast.function_value(function))
     }
 
     fn function_object(&self, request: &EventLayout, reply: &EventLayout, function: FunctionId) -> Object {
@@ -512,13 +512,13 @@ pub fn middleware_types<'a>(emitter: &Emitter<'_, 'a>, file: ApiFile) -> Vec<Stm
     out
 }
 
-/// The events `side` handles: those the other side sends, but for replies.
+/// The events `side` handles: those the other side sends, except replies.
 fn received_on<'e, 'a>(emitter: &'e Emitter<'_, 'a>, side: Side) -> impl Iterator<Item = &'e EventLayout> {
     received(emitter).filter(move |event| emitter.schema.events[event.event].from != side)
 }
 
-/// The names of the events `side` receives, which `API.AddMiddleware` adds to. Names rather
-/// than the events themselves, as a list of constants is built with the least code.
+/// The names of the events `side` receives, which `API.AddMiddleware` adds to. The table holds
+/// names because `API.AddMiddleware` only looks each event up by name.
 fn received_here<'a>(emitter: &Emitter<'_, 'a>, side: Side) -> ExprId {
     let ast = emitter.ast;
     let entries: Vec<Entry> = received_on(emitter, side)
@@ -570,11 +570,7 @@ pub fn bindings<'a>(emitter: &Emitter<'_, 'a>, side: Side) -> Block<'a> {
             Entry { key: Some(name.into()), value: record }
         });
         let table = ast.table(events.collect::<Vec<_>>(), TableStyle::EntryPerLine);
-        out.push(Stmt::Local {
-            name: Name::Fixed("EVENTS"),
-            ty: Some("{ [string]: Courier.Event }".into()),
-            value: Some(table),
-        });
+        out.push(typed_local(Name::Fixed("EVENTS"), "{ [string]: Courier.Event }", table));
         out.push(local(Name::Fixed("RECEIVED"), received_here(emitter, side)));
     }
     out.push(Stmt::Blank);
@@ -616,11 +612,11 @@ pub fn api<'a>(emitter: &Emitter<'_, 'a>, side: Side) -> ApiTable<'a> {
         });
     }
     let alias = Stmt::TypeAlias { name: "Api".into(), generics: "", body: TypeBody::Fields(types) };
-    let mut statements = vec![Stmt::Local {
-        name: Name::Fixed("API"),
-        ty: Some("Api".into()),
-        value: Some(emitter.ast.cast(emitter.ast.table(Vec::new(), TableStyle::OneLine), "any")),
-    }];
+    let mut statements = vec![typed_local(
+        Name::Fixed("API"),
+        "Api",
+        emitter.ast.cast(emitter.ast.table(Vec::new(), TableStyle::OneLine), "any"),
+    )];
     statements.extend(entries);
     ApiTable { alias, statements }
 }

@@ -1,5 +1,12 @@
 --!strict
 
+--[=[
+	Payloads: the hostile argument lists the Attack run fires, by category, each built from the
+	samples a library's own remotes carried, and Size, the bytes one list costs to send. Each
+	category draws from its own random stream, seeded by its place in CATEGORIES, so its payloads
+	are the same whichever categories and libraries ran before it.
+--]=]
+
 export type Payload = { n: number, [number]: any }
 
 local CATEGORIES = {
@@ -16,7 +23,7 @@ local CATEGORIES = {
 	"JSON",
 }
 
-local Rng = Random.new(1)
+local Rng = Random.new(0)
 
 local function Pack(...: any): Payload
 	return table.pack(...) :: any
@@ -443,8 +450,13 @@ local BUILD: { [string]: (Samples: { Payload }) -> { Payload } } = {
 	end,
 }
 
+local function Build(Category: string, Samples: { Payload }): { Payload }
+	Rng = Random.new(assert(table.find(CATEGORIES, Category), Category))
+	return BUILD[Category](Samples)
+end
+
 return {
 	CATEGORIES = CATEGORIES,
-	Build = BUILD,
+	Build = Build,
 	Size = Size,
 }

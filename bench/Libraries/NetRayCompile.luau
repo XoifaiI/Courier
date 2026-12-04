@@ -1,5 +1,10 @@
 --!strict
 
+--[=[
+	NetRayCompile: fires and listens for each test through NetRayCompile, for the Throughput and
+	Attack runs.
+--]=]
+
 local RunService = game:GetService("RunService")
 
 local TESTS = { "Booleans", "Dict", "Entities", "Numbers", "Strings", "Vectors" }

@@ -1,5 +1,11 @@
 --!strict
 
+--[=[
+	Tests: the payload pool of each test, 1024 payloads made from a fixed seed so every library
+	and every run sends the same values. Booleans, Numbers, Strings and Vectors are lists; Entities
+	is a list of structs of six bytes; Dict maps 200 words to bytes.
+--]=]
+
 local POOL = 1024
 local LETTERS = "abcdefghijklmnopqrstuvwxyz"
 

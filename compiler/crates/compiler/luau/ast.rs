@@ -6,6 +6,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 
+use crate::ids::id;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Name<'a> {
     /// Written as it is: `Cursor`, `buffer.readu32`.
@@ -16,14 +18,20 @@ pub enum Name<'a> {
     /// A name made up from a declaration's and kept in the arena, such as `WriteHit`, printed
     /// as spelled unless the name is taken (`OwnNames`).
     Symbol(u32),
-    /// A function's numbered temporary, such as `V3`.
+    /// A function's numbered temporary, such as `V3`, or a head word's local named by the word,
+    /// such as `W0` (`Emitter::temp` keeps the two apart).
     Temp(char, u32),
 }
 
+/// A Luau type, as source text.
 pub type TypeText<'a> = Cow<'a, str>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ExprId(u32);
+id! {
+    /// An expression in the arena.
+    ExprId,
+    /// A function in the arena's functions.
+    FunctionId,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinOp {
@@ -63,8 +71,7 @@ pub enum Expr<'a> {
     Name(Name<'a>),
     Field(ExprId, &'a str),
     Index(ExprId, ExprId),
-    Call(ExprId, Range<u32>),
-    Method(ExprId, &'a str, Range<u32>),
+    Call(Call<'a>),
     Number(f64),
     Hex(u64),
     Str(Cow<'a, str>),
@@ -74,7 +81,7 @@ pub enum Expr<'a> {
     Binary(BinOp, ExprId, ExprId),
     Not(ExprId),
     Length(ExprId),
-    /// `if condition then then else otherwise`.
+    /// An if-expression, printed `if condition then <then> else <otherwise>`.
     If {
         condition: ExprId,
         then: ExprId,
@@ -82,8 +89,49 @@ pub enum Expr<'a> {
     },
     Table(Range<u32>, TableStyle),
     Cast(ExprId, TypeText<'a>),
-    /// An index into the arena's functions.
-    Function(u32),
+    Function(FunctionId),
+}
+
+/// A call of a function value, or of a method of an object.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Call<'a> {
+    Function { callee: ExprId, arguments: Range<u32> },
+    Method { object: ExprId, method: &'a str, arguments: Range<u32> },
+}
+
+impl Call<'_> {
+    /// The range of the arena's lists that holds the arguments.
+    pub fn arguments(&self) -> &Range<u32> {
+        match self {
+            Call::Function { arguments, .. } | Call::Method { arguments, .. } => arguments,
+        }
+    }
+}
+
+/// How a call statement is printed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallStyle {
+    OneLine,
+    /// Each argument on its own line.
+    ArgumentPerLine,
+}
+
+/// An operator of a compound assignment: `target += value`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompoundOp {
+    Add,
+    Sub,
+    Mul,
+}
+
+impl CompoundOp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            CompoundOp::Add => "+=",
+            CompoundOp::Sub => "-=",
+            CompoundOp::Mul => "*=",
+        }
+    }
 }
 
 /// How a table constructor is printed.
@@ -99,7 +147,7 @@ pub struct Entry<'a> {
     pub value: ExprId,
 }
 
-/// A name with its type: a function's parameter, or a local declared without a value.
+/// A name with its type: a function's parameter.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypedName<'a> {
     pub name: Name<'a>,
@@ -110,13 +158,22 @@ impl<'a> TypedName<'a> {
     pub fn new(name: Name<'a>, ty: impl Into<TypeText<'a>>) -> TypedName<'a> {
         TypedName { name, ty: ty.into() }
     }
+}
 
-    pub fn vararg() -> TypedName<'a> {
-        TypedName { name: Name::Fixed("..."), ty: Cow::Borrowed("any") }
+/// A local declared with no value, with its type if it has one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Declaration<'a> {
+    pub name: Name<'a>,
+    pub ty: Option<TypeText<'a>>,
+}
+
+impl<'a> Declaration<'a> {
+    pub fn typed(name: Name<'a>, ty: impl Into<TypeText<'a>>) -> Declaration<'a> {
+        Declaration { name, ty: Some(ty.into()) }
     }
 
-    pub fn is_vararg(&self) -> bool {
-        self.name == Name::Fixed("...")
+    pub fn untyped(name: Name<'a>) -> Declaration<'a> {
+        Declaration { name, ty: None }
     }
 }
 
@@ -136,9 +193,28 @@ pub enum Compile {
 pub struct Function<'a> {
     pub compile: Compile,
     pub parameters: Vec<TypedName<'a>>,
+    /// Whether it takes `...: any` after its parameters.
+    pub vararg: bool,
     /// The return type; `None` leaves it to Luau to infer.
     pub returns: Option<TypeText<'a>>,
     pub body: Block<'a>,
+}
+
+impl<'a> Function<'a> {
+    pub fn new(
+        compile: Compile,
+        parameters: Vec<TypedName<'a>>,
+        returns: Option<TypeText<'a>>,
+        body: Block<'a>,
+    ) -> Function<'a> {
+        Function { compile, parameters, vararg: false, returns, body }
+    }
+
+    /// The function with `...: any` after its parameters.
+    pub fn with_vararg(mut self) -> Function<'a> {
+        self.vararg = true;
+        self
+    }
 }
 
 pub type Block<'a> = Vec<Stmt<'a>>;
@@ -169,10 +245,11 @@ pub struct Branch<'a> {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stmt<'a> {
+    /// `local name: ty = value`, with no type when `ty` is `None`.
     Local {
         name: Name<'a>,
         ty: Option<TypeText<'a>>,
-        value: Option<ExprId>,
+        value: ExprId,
     },
     /// `local a, b: T = f()`: several results of one value, each of type `ty`.
     Locals {
@@ -180,13 +257,16 @@ pub enum Stmt<'a> {
         ty: Option<TypeText<'a>>,
         value: ExprId,
     },
-    /// `local a: A, b: B`, with no values.
-    Declare(Vec<TypedName<'a>>),
+    /// `local a: A, b`, with no values.
+    Declare(Vec<Declaration<'a>>),
     Assign(Vec<ExprId>, Vec<ExprId>),
-    Compound(ExprId, BinOp, ExprId),
-    Call(ExprId),
-    /// A call with each argument on its own line.
-    CallLines(ExprId),
+    /// `target += value`.
+    Compound(ExprId, CompoundOp, ExprId),
+    /// A call whose results are dropped.
+    Call {
+        call: Call<'a>,
+        style: CallStyle,
+    },
     /// `if`, then an `elseif` for each later branch, then `else otherwise` if there is one.
     If {
         branches: Vec<Branch<'a>>,
@@ -212,13 +292,10 @@ pub enum Stmt<'a> {
     Do(Block<'a>),
     Return(Vec<ExprId>),
     Break,
+    /// `local function name(...)`.
     Function {
-        compile: Compile,
         name: Name<'a>,
-        parameters: Vec<TypedName<'a>>,
-        /// As `Function::returns`.
-        returns: Option<TypeText<'a>>,
-        body: Block<'a>,
+        function: Function<'a>,
     },
     TypeAlias {
         name: Cow<'a, str>,
@@ -257,7 +334,7 @@ pub struct Arena<'a> {
 
 impl<'a> Arena<'a> {
     pub fn expr(&self, id: ExprId) -> &Expr<'a> {
-        &self.exprs[id.0 as usize]
+        &self.exprs[id.index()]
     }
 
     pub fn list(&self, range: &Range<u32>) -> &[ExprId] {
@@ -268,8 +345,8 @@ impl<'a> Arena<'a> {
         &self.entries[range.start as usize..range.end as usize]
     }
 
-    pub fn function_at(&self, index: u32) -> &Function<'a> {
-        &self.functions[index as usize]
+    pub fn function_at(&self, id: FunctionId) -> &Function<'a> {
+        &self.functions[id.index()]
     }
 }
 
@@ -293,13 +370,14 @@ impl<'a> Ast<'a> {
         }
     }
 
-    /// The name `text`, for what `kind` says it names, such as `"writer"`: kept once however
-    /// often it is asked for. Two kinds spelled alike are two names, printed apart.
-    /// Whether code asked for the symbol of `kind` spelled `text`: whether anything uses it.
+    /// Whether code has asked for the symbol of `kind` spelled `text`, so whether something uses
+    /// it. Symbols outlive `clear`, so this counts what a cleared tree asked for too.
     pub fn has_symbol(&self, kind: &'static str, text: String) -> bool {
         self.symbol_ids.borrow().contains_key(&(kind, text))
     }
 
+    /// The name `text`, for what `kind` says it names, such as `"writer"`: kept once however
+    /// often it is asked for. Two kinds spelled alike are two names, printed apart.
     pub fn symbol(&self, kind: &'static str, text: String) -> Name<'a> {
         let key = (kind, text);
         if let Some(id) = self.symbol_ids.borrow().get(&key) {
@@ -313,10 +391,10 @@ impl<'a> Ast<'a> {
     }
 
     pub fn expr(&self, id: ExprId) -> Expr<'a> {
-        self.exprs.borrow()[id.0 as usize].clone()
+        self.exprs.borrow()[id.index()].clone()
     }
 
-    /// The arguments of a call, as `Expr::Call` and `Expr::Method` hold them.
+    /// The arguments of a call, as `Call` holds them.
     pub fn list(&self, range: &Range<u32>) -> Vec<ExprId> {
         self.lists.borrow()[range.start as usize..range.end as usize].to_vec()
     }
@@ -327,8 +405,8 @@ impl<'a> Ast<'a> {
     }
 
     /// The function `Expr::Function` names.
-    pub fn function_at(&self, index: u32) -> Function<'a> {
-        self.functions.borrow()[index as usize].clone()
+    pub fn function_at(&self, id: FunctionId) -> Function<'a> {
+        self.functions.borrow()[id.index()].clone()
     }
 
     /// A name as it is spelled, for messages: an own name may print otherwise (`OwnNames`).
@@ -342,13 +420,11 @@ impl<'a> Ast<'a> {
 
     /// Makes every use of `id` print as `expr`.
     pub fn replace(&self, id: ExprId, expr: Expr<'a>) {
-        self.exprs.borrow_mut()[id.0 as usize] = expr;
+        self.exprs.borrow_mut()[id.index()] = expr;
     }
 
     pub fn push(&self, expr: Expr<'a>) -> ExprId {
-        let mut exprs = self.exprs.borrow_mut();
-        exprs.push(expr);
-        ExprId(exprs.len() as u32 - 1)
+        ExprId::push(&mut self.exprs.borrow_mut(), expr)
     }
 
     fn push_list(&self, items: impl IntoIterator<Item = ExprId>) -> Range<u32> {
@@ -376,7 +452,7 @@ impl<'a> Ast<'a> {
 
     pub fn call(&self, callee: ExprId, arguments: impl IntoIterator<Item = ExprId>) -> ExprId {
         let arguments = self.push_list(arguments);
-        self.push(Expr::Call(callee, arguments))
+        self.push(Expr::Call(Call::Function { callee, arguments }))
     }
 
     /// A call of a global or builtin by name.
@@ -387,7 +463,7 @@ impl<'a> Ast<'a> {
 
     pub fn method(&self, object: ExprId, method: &'a str, arguments: impl IntoIterator<Item = ExprId>) -> ExprId {
         let arguments = self.push_list(arguments);
-        self.push(Expr::Method(object, method, arguments))
+        self.push(Expr::Call(Call::Method { object, method, arguments }))
     }
 
     pub fn number(&self, value: impl Into<f64>) -> ExprId {
@@ -479,7 +555,6 @@ impl<'a> Ast<'a> {
         let start = table.len() as u32;
         table.extend(entries);
         let range = start..table.len() as u32;
-        drop(table);
         self.push(Expr::Table(range, style))
     }
 
@@ -490,11 +565,31 @@ impl<'a> Ast<'a> {
         returns: Option<TypeText<'a>>,
         body: Block<'a>,
     ) -> ExprId {
-        let mut functions = self.functions.borrow_mut();
-        functions.push(Function { compile, parameters, returns, body });
-        let index = functions.len() as u32 - 1;
-        drop(functions);
-        self.push(Expr::Function(index))
+        self.function_value(Function::new(compile, parameters, returns, body))
+    }
+
+    /// A function expression.
+    pub fn function_value(&self, function: Function<'a>) -> ExprId {
+        let id = FunctionId::push(&mut self.functions.borrow_mut(), function);
+        self.push(Expr::Function(id))
+    }
+
+    /// A statement that runs `call` and drops its results, on one line.
+    pub fn run(&self, call: ExprId) -> Stmt<'a> {
+        self.call_statement(call, CallStyle::OneLine)
+    }
+
+    /// A statement that runs `call`, which must be one built by `call`, `invoke` or `method`.
+    pub fn call_statement(&self, call: ExprId, style: CallStyle) -> Stmt<'a> {
+        let Expr::Call(call) = self.expr(call) else {
+            panic!("only a call can be run as a statement");
+        };
+        Stmt::Call { call, style }
+    }
+
+    /// `base + offset`, written `base - x` for a negative offset and `base` for zero.
+    pub fn plus(&self, base: ExprId, offset: f64) -> ExprId {
+        self.minus(base, -offset)
     }
 
     /// `base - offset`, written `base + x` for a negative offset and `base` for zero.
@@ -516,10 +611,17 @@ impl<'a> Ast<'a> {
     }
 }
 
+/// `local name = value`.
 pub fn local<'a>(name: Name<'a>, value: ExprId) -> Stmt<'a> {
-    Stmt::Local { name, ty: None, value: Some(value) }
+    Stmt::Local { name, ty: None, value }
 }
 
+/// `local name: ty = value`.
+pub fn typed_local<'a>(name: Name<'a>, ty: impl Into<TypeText<'a>>, value: ExprId) -> Stmt<'a> {
+    Stmt::Local { name, ty: Some(ty.into()), value }
+}
+
+/// `target = value`.
 pub fn assign<'a>(target: ExprId, value: ExprId) -> Stmt<'a> {
     Stmt::Assign(vec![target], vec![value])
 }
@@ -536,12 +638,17 @@ pub fn when_else<'a>(condition: ExprId, body: Block<'a>, otherwise: Block<'a>) -
 
 /// `target += by`.
 pub fn increase<'a>(target: ExprId, by: ExprId) -> Stmt<'a> {
-    Stmt::Compound(target, BinOp::Add, by)
+    Stmt::Compound(target, CompoundOp::Add, by)
 }
 
 /// `target -= by`.
 pub fn decrease<'a>(target: ExprId, by: ExprId) -> Stmt<'a> {
-    Stmt::Compound(target, BinOp::Sub, by)
+    Stmt::Compound(target, CompoundOp::Sub, by)
+}
+
+/// `target *= by`.
+pub fn scale<'a>(target: ExprId, by: ExprId) -> Stmt<'a> {
+    Stmt::Compound(target, CompoundOp::Mul, by)
 }
 
 #[cfg(test)]

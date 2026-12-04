@@ -1,5 +1,5 @@
 //! What a module is generated as: a codec or an API, where it finds the runtime, and how it
-//! keeps its functions. Every part of the generator reads these; none of them owns them.
+//! keeps its functions.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -50,6 +50,7 @@ pub enum Runtime {
     Expression(String),
 }
 
+/// How a module is generated.
 #[derive(Debug, Clone)]
 pub struct Options {
     pub mode: Mode,

@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use super::types::{Declaration, Schema, StructId, Type, TypeId};
-use crate::error::{SchemaError, Span};
+use super::{SchemaError, Span};
 
 /// What the checks after parsing look at, recorded while the unit is read.
 #[derive(Default)]

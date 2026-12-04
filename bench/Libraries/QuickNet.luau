@@ -1,5 +1,11 @@
 --!strict
 
+--[=[
+	QuickNet: fires and listens for each test through QuickNet, for the Throughput and Attack runs.
+	Each event's rate limit is set to 1000000000 calls in 30 seconds, which effectively disables
+	it, and fetch.sh raises its MaxCallsPerFrame and MaxPacketSize defaults.
+--]=]
+
 local QuickNet = require("../Vendor/quicknet") :: any
 
 local TESTS = { "Booleans", "Dict", "Entities", "Numbers", "Strings", "Vectors" }

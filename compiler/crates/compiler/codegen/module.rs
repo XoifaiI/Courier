@@ -5,7 +5,9 @@
 //! for each side, `Server.luau` and `Client.luau`, beside an `init.luau` that holds the public
 //! types and requires the module of the side it runs on. A side's module holds the writers of
 //! what it sends and the readers of what it receives, so neither side loads the other's code.
-//! On the Bench schema a client loads 52% fewer bytecode instructions and the server 38% fewer.
+//!
+//! Measured: on the Bench schema a client loads 52% fewer bytecode instructions and the server
+//! 38% fewer.
 
 use super::api::{ApiTable, api, bindings, middleware_types};
 use super::declarations::{alias, declarations, handler_names, lookup_tables, schema_types};
@@ -17,14 +19,14 @@ use crate::Error;
 use crate::layout::{Layout, WIRE_FORMAT};
 use crate::luau::builtins::REQUIRE;
 use crate::luau::limits::{self, MAX_LOCALS, Oversized, Usage};
-use crate::luau::{Ast, Entry, ExprId, Name, Stmt, TableStyle, TypeBody, local, print};
+use crate::luau::{Ast, Entry, ExprId, Name, Stmt, TableStyle, TypeBody, local, print, typed_local};
 use crate::schema::{Schema, Side};
 
-/// Luau's type checker is slow on very large code, so a module longer than this, or with a
-/// function longer than `MAX_CHECKED_FUNCTION`, is marked `--!nocheck`. Untyped, Luau's lint
-/// takes a writer's `return Overflow(...)` for a value returned on one path only, which the
-/// checker knows returns nothing, so that lint is turned off with it.
+/// The most lines a module may have and still be type checked. A longer module is marked
+/// `--!nocheck`, because Luau's type checker is slow on very large code.
 const MAX_CHECKED_LINES: usize = 10_000;
+/// The most lines a function may have, found by `longest_function`, and still have its module
+/// type checked. A module with a longer function is marked `--!nocheck` like a long module.
 const MAX_CHECKED_FUNCTION: usize = 1_000;
 
 /// The runtime functions a stream's owner calls itself. `SetOnFull` too, where the module's
@@ -48,7 +50,7 @@ pub struct File {
 /// The runtime pieces the module's code used, after all of it is made.
 fn runtime_pieces<'a>(emitter: &Emitter<'_, 'a>, mode: Mode) -> Vec<Stmt<'a>> {
     let layout = emitter.layout;
-    let max_id_bits = layout.channels.iter().map(|channel| channel.ids.bits).max().unwrap_or(1);
+    let max_id_bits = layout.channels.iter().map(|channel| channel.ids.bits()).max().unwrap_or(1);
     let settings = PieceSettings {
         gap: 32 + 7 + max_id_bits,
         read_pad: read_pad(layout),
@@ -105,6 +107,7 @@ fn runtime_exports<'a>(emitter: &Emitter<'_, 'a>, side: Option<Side>) -> Vec<Ent
     entries
 }
 
+/// The table a codec returns: the runtime exports, `Append`, the writers and the handler tables.
 fn codec_exports<'a>(emitter: &Emitter<'_, 'a>, storage: Storage) -> Stmt<'a> {
     let ast = emitter.ast;
     let writers = match storage {
@@ -124,7 +127,8 @@ fn codec_exports<'a>(emitter: &Emitter<'_, 'a>, storage: Storage) -> Stmt<'a> {
     let mut entries = runtime_exports(emitter, None);
     let [from_client, from_server] = [Side::Client, Side::Server].map(handler_names);
     entries.extend([
-        // AppendTo stands in the sender's place, as a writer does, so it is exported itself.
+        // The sender's code calls `AppendTo` directly, as it calls a writer, so it is exported as
+        // it is, not wrapped in another function.
         Entry { key: Some("Append".into()), value: emitter.piece(Piece::AppendTo) },
         Entry { key: Some("Write".into()), value: writers },
         Entry { key: Some(from_client.type_name.into()), value: ast.fixed(from_client.table) },
@@ -133,20 +137,22 @@ fn codec_exports<'a>(emitter: &Emitter<'_, 'a>, storage: Storage) -> Stmt<'a> {
     Stmt::Return(vec![ast.table(entries, TableStyle::EntryPerLine)])
 }
 
+/// `Courier.Bind(...)`, given the runtime exports of `side`'s module.
 fn bind<'a>(emitter: &Emitter<'_, 'a>, side: Side) -> Stmt<'a> {
     let codec = emitter.ast.table(runtime_exports(emitter, Some(side)), TableStyle::EntryPerLine);
-    Stmt::Call(emitter.ast.invoke("Courier.Bind", [codec]))
+    emitter.ast.run(emitter.ast.invoke("Courier.Bind", [codec]))
 }
 
 /// `function Name(...)` as `target = function(...)`, for a module that keeps its functions in
 /// tables (`Storage::Tables`).
 fn into_field<'a>(ast: &Ast<'a>, function: Stmt<'a>, target: ExprId) -> Stmt<'a> {
-    let Stmt::Function { compile, parameters, returns, body, .. } = function else {
+    let Stmt::Function { function, .. } = function else {
         panic!("only functions become fields");
     };
-    Stmt::Assign(vec![target], vec![ast.function(compile, parameters, returns, body)])
+    Stmt::Assign(vec![target], vec![ast.function_value(function)])
 }
 
+/// `local Courier = require(...)`, with the path the options give the runtime.
 fn require_runtime<'a>(ast: &Ast<'a>, options: &'a Options, file: ApiFile) -> Stmt<'a> {
     let path = match (&options.runtime, file) {
         (Runtime::Bundled, ApiFile::Init) => ast.string("@self/Courier"),
@@ -156,6 +162,7 @@ fn require_runtime<'a>(ast: &Ast<'a>, options: &'a Options, file: ApiFile) -> St
     local(Name::Fixed("Courier"), ast.invoke(REQUIRE, [path]))
 }
 
+/// The `Future` alias and the middleware types.
 fn runtime_types<'a>(emitter: &Emitter<'_, 'a>, file: ApiFile) -> Vec<Stmt<'a>> {
     let mut out = vec![alias("Future", "<T...>", TypeBody::Inline("Courier.Future<T...>".into())), Stmt::Blank];
     out.extend(middleware_types(emitter, file));
@@ -207,17 +214,9 @@ fn code<'a>(emitter: &Emitter<'_, 'a>, mode: Mode, storage: Storage, side: Optio
     let ast = emitter.ast;
     let mut out = Vec::new();
     if storage == Storage::Tables {
-        out.push(Stmt::Local {
-            name: Name::Fixed("READERS"),
-            ty: Some("{ [string]: any }".into()),
-            value: Some(ast.table([], TableStyle::OneLine)),
-        });
+        out.push(typed_local(Name::Fixed("READERS"), "{ [string]: any }", ast.table([], TableStyle::OneLine)));
         if mode == Mode::Codec {
-            out.push(Stmt::Local {
-                name: Name::Fixed("WRITERS"),
-                ty: Some("{ [string]: any }".into()),
-                value: Some(ast.table([], TableStyle::OneLine)),
-            });
+            out.push(typed_local(Name::Fixed("WRITERS"), "{ [string]: any }", ast.table([], TableStyle::OneLine)));
         }
         out.push(Stmt::Blank);
     }
@@ -332,6 +331,9 @@ fn implementation<'a>(
     let mut text = print(&ast.finish(), &module.statements);
     let lines = text.bytes().filter(|&byte| byte == b'\n').count();
     if lines > MAX_CHECKED_LINES || longest_function(&text) > MAX_CHECKED_FUNCTION {
+        // The size is known only after printing, so the pragma is patched into the text. Untyped,
+        // Luau's lint takes a writer's `return Overflow(...)` for a value returned on one path
+        // only, which the checker knows returns nothing, so that lint is turned off with it.
         text = text.replacen(
             "--!strict",
             "--!nocheck
@@ -476,7 +478,7 @@ mod tests {
             let length = text[start..].find("\nend\n").expect("the reader ends");
             text[start..start + length].to_string()
         };
-        let checks = ["> 200", "math.max(", "0x7F800000"];
+        let checks = ["> 200", "math.max("];
         let server = reader("Server.luau", "ReadUp");
         let client = reader("Client.luau", "ReadDown");
         for check in checks {

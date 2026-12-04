@@ -13,6 +13,10 @@ use crate::layout::{Layout, PathId};
 use crate::luau::{Ast, Block, Branch, Expr, ExprId, Name, Stmt, local};
 use crate::schema::Schema;
 
+/// The letters of the head's word locals (`A0`, `W3`, `M1`, `O8`), which are named by the word
+/// they hold rather than numbered, so `Emitter::temp` never hands them out.
+const WORD_LETTERS: [char; 4] = ['A', 'M', 'O', 'W'];
+
 /// Where a node's value comes from in the function being generated.
 #[derive(Debug, Clone, Copy)]
 pub enum Binding<'a> {
@@ -44,22 +48,30 @@ struct Scope {
     base: PathId,
 }
 
-// The state is in cells because generation builds nested expressions through shared
-// references (`ast.add(ast.number(1), emitter.read(path))`), as the syntax tree does.
+/// The state of generating one module and, within it, the function being generated.
+///
+/// The state is in cells because generation builds nested expressions through shared
+/// references (`ast.add(ast.number(1), emitter.read(path))`), as the syntax tree does.
 pub struct Emitter<'e, 'a> {
     pub schema: &'a Schema<'a>,
     pub layout: &'e Layout<'a>,
     pub ast: &'e Ast<'a>,
+    /// The runtime pieces the module's code used so far.
     pieces: Cell<Pieces>,
+    /// How many temporary names the function has made.
     temporaries: Cell<u32>,
+    /// The bindings made in the function, in order; the last for a path wins.
     bindings: RefCell<Vec<(PathId, Binding<'a>)>>,
+    /// Every field read the function emitted, for `hoist`.
     reads: RefCell<Vec<FieldRead>>,
+    /// Every scope the function opened, in the order they opened, indexed by slot.
     scopes: RefCell<Vec<Scope>>,
+    /// The scope being emitted, if any.
     current_scope: Cell<Option<u32>>,
 }
 
 /// Puts each scope's hoisted locals where its `Stmt::Slot` stands, in `block` and the blocks
-/// inside it.
+/// inside it. The spliced statements are not searched again.
 fn fill_slots<'a>(block: &mut Block<'a>, hoisted_locals: &mut [Block<'a>]) {
     let mut index = 0;
     while index < block.len() {
@@ -82,14 +94,13 @@ fn fill_slots<'a>(block: &mut Block<'a>, hoisted_locals: &mut [Block<'a>]) {
             Stmt::While { body, .. } | Stmt::For { body, .. } | Stmt::ForIn { body, .. } | Stmt::Do(body) => {
                 fill_slots(body, hoisted_locals);
             }
-            Stmt::Function { body, .. } => fill_slots(body, hoisted_locals),
+            Stmt::Function { function, .. } => fill_slots(&mut function.body, hoisted_locals),
             Stmt::Local { .. }
             | Stmt::Locals { .. }
             | Stmt::Declare(..)
             | Stmt::Assign(..)
             | Stmt::Compound(..)
-            | Stmt::Call(..)
-            | Stmt::CallLines(..)
+            | Stmt::Call { .. }
             | Stmt::Return(..)
             | Stmt::Break
             | Stmt::TypeAlias { .. }
@@ -116,15 +127,16 @@ impl<'e, 'a> Emitter<'e, 'a> {
         }
     }
 
-    /// A new temporary name, numbered within the function. The letter only helps a person
-    /// reading the generated code.
+    /// A new temporary name, numbered within the function. Temporaries never meet each other,
+    /// whatever their letters, and never meet the head's word locals (`WORD_LETTERS`).
     pub fn temp(&self, letter: char) -> Name<'a> {
+        assert!(!WORD_LETTERS.contains(&letter), "`{letter}` names the head's word locals, not a temporary");
         let next = self.temporaries.get() + 1;
         self.temporaries.set(next);
         Name::Temp(letter, next)
     }
 
-    /// The runtime's `piece`, which the module now declares.
+    /// The runtime's `piece`, which the module declares from here on.
     pub fn piece(&self, piece: Piece) -> ExprId {
         self.pieces.set(self.pieces.get().with(piece));
         self.ast.fixed(piece.name())
@@ -203,6 +215,7 @@ impl<'e, 'a> Emitter<'e, 'a> {
         block
     }
 
+    /// Whether `path` is `ancestor` or below it.
     fn is_within(&self, mut path: PathId, ancestor: PathId) -> bool {
         loop {
             if path == ancestor {
@@ -215,6 +228,7 @@ impl<'e, 'a> Emitter<'e, 'a> {
         }
     }
 
+    /// How many steps `path` is below its root.
     fn depth(&self, mut path: PathId) -> usize {
         let mut depth = 0;
         while let Some(parent) = self.layout.path(path).parent {
@@ -266,6 +280,8 @@ impl<'e, 'a> Emitter<'e, 'a> {
                 }
                 let name = self.temp('R');
                 let first = self.reads.borrow()[uses[0]].expr;
+                // The local's value is a copy of the first read's expression; every read, the
+                // first included, is then replaced by the local's name.
                 let definition = self.ast.push(self.ast.expr(first));
                 for index in uses {
                     let mut reads = self.reads.borrow_mut();

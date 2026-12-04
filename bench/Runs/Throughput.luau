@@ -1,10 +1,24 @@
 --!strict
 
+--[=[
+	Throughput run: how many frames a second each library keeps while the client fires
+	Config.Throughput.FiresPerFrame payloads a frame at the server, with what each message costs in
+	bytes, bandwidth and client allocation, and how much the server's heap rises. A frame in which
+	the collector ran gives no allocation sample, and a column with no samples shows "-".
+	The bytes are an estimate from the delivered values (8 for a number, 12 for a Vector3, 1 for a
+	boolean, the length of a string or buffer), counted on every remote event under
+	ReplicatedStorage and Workspace, so they are exact only for libraries that send buffers.
+	Libraries take turns in a shuffled order each round, and the first payload each delivers is
+	compared with the one sent. Measures the whole path, remotes and network included, so it is
+	noisier than the Codec run. Set Config.Run to "Throughput" and press Play; the server prints
+	the results.
+--]=]
+
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local Stats = game:GetService("Stats")
 
-local Framework = require("../Framework")
+local Harness = require("../Harness")
 
 local WINDOW = 0.25
 local NORMAL_FRAMERATE = 60
@@ -18,38 +32,80 @@ type Result = {
 
 type Results = { [string]: { [string]: Result } }
 
-local function Same(A: any, B: any): boolean
-	if type(A) ~= "table" or type(B) ~= "table" then
-		return A == B
-	end
-	for Key, Value in A do
-		if not Same(Value, B[Key]) then
-			return false
+local function Size(Value: any, Depth: number): number
+	local Kind = typeof(Value)
+	if Kind == "buffer" then
+		return buffer.len(Value)
+	elseif Kind == "string" then
+		return #Value
+	elseif Kind == "table" and Depth < 16 then
+		local Total = 0
+		for Key, Field in Value do
+			Total += Size(Key, Depth + 1) + Size(Field, Depth + 1)
 		end
+		return Total
+	elseif Kind == "Vector3" then
+		return 12
+	elseif Kind == "number" then
+		return 8
+	elseif Kind == "boolean" then
+		return 1
 	end
-	for Key in B do
-		if A[Key] == nil then
-			return false
+	return 4
+end
+
+local function ArgumentsSize(...: any): number
+	local Total = 0
+	for Index = 1, select("#", ...) do
+		Total += Size((select(Index, ...)), 0)
+	end
+	return Total
+end
+
+local function Percentile(Samples: { number }, Percent: number): number
+	if #Samples == 0 then
+		return 0
+	end
+	local Sorted = table.clone(Samples)
+	table.sort(Sorted)
+	return Sorted[math.clamp(math.ceil(#Sorted * Percent / 100), 1, #Sorted)]
+end
+
+local function Median(Samples: { number }): number
+	return Percentile(Samples, 50)
+end
+
+local function Windows(Length: number): (DeltaTime: number) -> (boolean, boolean, number)
+	local Total, Count = 0, 0
+	return function(DeltaTime: number): (boolean, boolean, number)
+		Total += DeltaTime
+		if Total < Length then
+			return false, false, 0
 		end
+		local Window = Total
+		Total = 0
+		Count += 1
+		return true, Count > 1, Window
 	end
-	return true
 end
 
 local function Format(Samples: { number }, Spread: boolean): string
-	if Spread then
-		return `{string.format("%.0f", Framework.Percentile(Samples, 10))} to {string.format(
+	if #Samples == 0 then
+		return "-"
+	elseif Spread then
+		return `{string.format("%.0f", Percentile(Samples, 10))} to {string.format(
 			"%.0f",
-			Framework.Percentile(Samples, 90)
+			Percentile(Samples, 90)
 		)}`
 	end
-	return string.format("%.0f", Framework.Median(Samples))
+	return string.format("%.0f", Median(Samples))
 end
 
 local function Measure(Fire: (any) -> (), Pool: { any }, Result: Result)
-	local Fires = Framework.Config.FiresPerFrame
+	local Fires = Harness.Config.Throughput.FiresPerFrame
 	local Count = #Pool
 	local Next = 0
-	local Tick = Framework.Windows(WINDOW)
+	local Tick = Windows(WINDOW)
 	local Frames = 0
 	local Connection = RunService.PostSimulation:Connect(function(DeltaTime: number)
 		Frames += 1
@@ -73,7 +129,7 @@ local function Measure(Fire: (any) -> (), Pool: { any }, Result: Result)
 		end
 		Result.Sent += Fires
 	end)
-	task.wait(Framework.Config.Seconds)
+	task.wait(Harness.Config.Throughput.Seconds)
 	Connection:Disconnect()
 end
 
@@ -88,14 +144,14 @@ local function Server()
 	local Running: string? = nil
 	local First = false
 
-	for _, Name in Framework.Libraries() do
-		local Library = Framework.Library(Name)
-		for _, Test in Framework.Tests() do
+	for _, Name in Harness.Libraries() do
+		local Library = Harness.Library(Name)
+		for _, Test in Harness.Tests() do
 			if not table.find(Library.Tests, Test) then
 				continue
 			end
 			local Key = `{Test}/{Name}`
-			local Expected = Framework.Pool(Test)[1]
+			local Expected = Harness.Pool(Test)[1]
 			Received[Key] = 0
 			Counted[Key] = 0
 			Bytes[Key] = 0
@@ -107,7 +163,7 @@ local function Server()
 				Counted[Key] += 1
 				if First then
 					First = false
-					if not Same(Expected, Value) then
+					if not Harness.Same(Expected, Value) then
 						Wrong[Key] = true
 					end
 				end
@@ -122,7 +178,7 @@ local function Server()
 		((Item :: any).OnServerEvent :: RBXScriptSignal):Connect(function(_: Player, ...: any)
 			local Key = Running
 			if Key and Bytes[Key] then
-				Bytes[Key] += Framework.Size(...)
+				Bytes[Key] += ArgumentsSize(...)
 			end
 		end)
 	end
@@ -133,7 +189,7 @@ local function Server()
 		Root.DescendantAdded:Connect(Watch)
 	end
 
-	Framework.Listen("Running", function(_: Player, Key: string?)
+	Harness.Listen("Running", function(_: Player, Key: string?)
 		local Previous = Running
 		if Previous then
 			Rise[Previous] = math.max(Rise[Previous] or 0, CellPeak - CellStart)
@@ -150,14 +206,14 @@ local function Server()
 		end
 	end)
 
-	Framework.Handle("Report", function(_: Player, Results: Results, ClientMemory: { [string]: number }): boolean
+	Harness.Handle("Report", function(_: Player, Results: Results, ClientMemory: { [string]: number }): boolean
 		local Out: { string } = {}
-		local ServerMemory = Framework.Memory()
-		local Held: { string } = Framework.Libraries()
+		local ServerMemory = Harness.Memory()
+		local Held: { string } = Harness.Libraries()
 		table.sort(Held, function(A: string, B: string): boolean
 			return ServerMemory[A] + ClientMemory[A] < ServerMemory[B] + ClientMemory[B]
 		end)
-		local Memory = Framework.Table({ "Memory held after the run", "Server KB", "Client KB" })
+		local Memory = Harness.Table({ "Memory held after the run", "Server KB", "Client KB" })
 		for _, Name in Held do
 			Memory.Row(
 				Name,
@@ -165,8 +221,8 @@ local function Server()
 				string.format("%.0f", ClientMemory[Name] / 1024)
 			)
 		end
-		for _, Test in Framework.Tests() do
-			local Rows = Framework.Table({
+		for _, Test in Harness.Tests() do
+			local Rows = Harness.Table({
 				Test,
 				"FPS",
 				"FPS P10 to P90",
@@ -181,7 +237,7 @@ local function Server()
 				table.insert(Ranked, Name)
 			end
 			table.sort(Ranked, function(A: string, B: string): boolean
-				return Framework.Median(Results[Test][A].Framerate) > Framework.Median(Results[Test][B].Framerate)
+				return Median(Results[Test][A].Framerate) > Median(Results[Test][B].Framerate)
 			end)
 			for _, Name in Ranked do
 				local Result = Results[Test][Name]
@@ -191,13 +247,13 @@ local function Server()
 					Format(Result.Framerate, false),
 					Format(Result.Framerate, true),
 					string.format("%.0f", Bytes[Key] / math.max(Counted[Key], 1)),
-					string.format("%.0f", Framework.Median(Result.Bandwidth)),
+					Format(Result.Bandwidth, false),
 					string.format("%.1f%%", (1 - Received[Key] / math.max(Result.Sent, 1)) * 100),
-					string.format("%.0f", Framework.Median(Result.Allocated)),
+					Format(Result.Allocated, false),
 					string.format("%.1f", (Rise[Key] or 0) / 1024)
 				)
 			end
-			for _, Name in Framework.Libraries() do
+			for _, Name in Harness.Libraries() do
 				if Results[Test][Name] == nil then
 					Rows.Row(Name, "unsupported", "", "", "", "", "", "")
 				end
@@ -205,19 +261,19 @@ local function Server()
 			table.insert(Out, Rows.Text())
 		end
 		table.insert(Out, Memory.Text())
-		Framework.Print("Throughput results", table.concat(Out, "\n\n"))
+		Harness.Print("Throughput results", table.concat(Out, "\n\n"))
 		return true
 	end)
 end
 
 local function Client()
-	local Libraries: { [string]: Framework.Library } = {}
-	for _, Name in Framework.Libraries() do
-		Libraries[Name] = Framework.Library(Name)
+	local Libraries: { [string]: Harness.Library } = {}
+	for _, Name in Harness.Libraries() do
+		Libraries[Name] = Harness.Library(Name)
 	end
 
 	local Results: Results = {}
-	for _, Test in Framework.Tests() do
+	for _, Test in Harness.Tests() do
 		Results[Test] = {}
 		for Name, Library in Libraries do
 			if table.find(Library.Tests, Test) then
@@ -226,22 +282,22 @@ local function Client()
 		end
 	end
 
-	for Round = 1, Framework.Config.Rounds do
-		for _, Test in Framework.Tests() do
-			for _, Name in Framework.Shuffled(Framework.Libraries(), Round * 1000 + #Test) do
+	for Round = 1, Harness.Config.Throughput.Rounds do
+		for TestIndex, Test in Harness.Tests() do
+			for _, Name in Harness.Shuffled(Harness.Libraries(), Round * 1000 + TestIndex) do
 				local Result = Results[Test][Name]
 				if Result == nil then
 					continue
 				end
 				print(`Bench: round {Round}, {Test} with {Name}`)
-				Framework.Notify("Running", `{Test}/{Name}`)
-				Measure(Libraries[Name].Fire[Test], Framework.Pool(Test), Result)
-				Framework.Drain()
-				Framework.Notify("Running", nil)
+				Harness.Notify("Running", `{Test}/{Name}`)
+				Measure(Libraries[Name].Fire[Test], Harness.Pool(Test), Result)
+				Harness.Drain()
+				Harness.Notify("Running", nil)
 			end
 		end
 	end
-	Framework.Call("Report", Results, Framework.Memory())
+	Harness.Call("Report", Results, Harness.Memory())
 end
 
 return { Server = Server, Client = Client }

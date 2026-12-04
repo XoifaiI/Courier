@@ -3,16 +3,18 @@
 //! instead of its items, and `Read` reads item `Index` from the bytes that arrived, returning
 //! its fields, or the item itself when it is not a struct. Every item takes the same bits, so
 //! item `Index` starts `(Index - 1)` items' bits after the first, and nothing is read until
-//! asked for. The view holds a copy of its own bytes, so it can be kept past its handler. A server still reads a client's view through once, to refuse a bad item before
-//! the handler runs.
+//! asked for. The view holds a copy of its own bytes, so it can be kept past its handler. A reader
+//! that checks values (`checks_values`) reads each view through once, to refuse a bad item
+//! before the handler runs.
 
 use super::HeadCheck;
 use super::read::{ReadContext, ReadLocals, Reader};
 use crate::codegen::pieces::Piece;
 use crate::layout::{NodeId, Shape};
 use crate::luau::builtins::{BAND, BUFFER_COPY, BUFFER_CREATE, ERROR, RSHIFT};
-use crate::luau::{BinOp, Block, Compile, Entry, ExprId, Name, Stmt, TableStyle, TypedName, increase, local, when};
-use crate::schema::Side;
+use crate::luau::{
+    BinOp, Block, Compile, Entry, ExprId, Name, Stmt, TableStyle, TypedName, increase, local, typed_local, when,
+};
 
 impl<'a> Reader<'_, '_, 'a> {
     /// Reads a view of `total` items into the local `list`.
@@ -31,7 +33,7 @@ impl<'a> Reader<'_, '_, 'a> {
         let (first_byte, start) = (emitter.temp('B'), emitter.temp('S'));
         out.push(local(first_byte, ast.invoke(RSHIFT, [self.cursor(), ast.number(3)])));
         out.push(local(start, ast.invoke(BAND, [self.cursor(), ast.number(7)])));
-        if self.from == Side::Client {
+        if self.checks_values() {
             let mut each = Vec::new();
             self.read_into(item_context, element, &ReadLocals::unused(emitter, element), HeadCheck::Done, &mut each);
             out.push(Stmt::For { variable: emitter.temp('I'), from: ast.number(1), to: total, body: each });
@@ -46,10 +48,8 @@ impl<'a> Reader<'_, '_, 'a> {
         let padded = ast.add(ast.name(length), emitter.piece(Piece::ReadPad));
         out.push(local(bytes, ast.invoke(BUFFER_CREATE, [padded])));
         let copied = [ast.name(bytes), ast.number(0), self.source(), ast.name(first_byte), ast.name(length)];
-        out.push(Stmt::Call(ast.invoke(BUFFER_COPY, copied)));
+        out.push(ast.run(ast.invoke(BUFFER_COPY, copied)));
 
-        // A damaged view reaches a client only from a damaged server, so inside `Read` a check
-        // that would refuse the frame raises an error instead.
         let index = ast.fixed("Index");
         let whole = ast.eq(ast.floor_div(index, ast.number(1)), index);
         let within = ast.binary(BinOp::And, ast.le(ast.number(1), index), ast.le(index, total));
@@ -57,16 +57,18 @@ impl<'a> Reader<'_, '_, 'a> {
         let mut body = vec![
             when(
                 ast.not(ast.binary(BinOp::And, within, whole)),
-                vec![Stmt::Call(ast.invoke(ERROR, [message, ast.number(2)]))],
+                vec![ast.run(ast.invoke(ERROR, [message, ast.number(2)]))],
             ),
             local(Name::Fixed("Source"), ast.name(bytes)),
-            Stmt::Local {
-                name: Name::Fixed("Cursor"),
-                ty: Some("number".into()),
-                value: Some(ast.add(ast.name(start), ast.mul(ast.sub(index, ast.number(1)), ast.number(bits)))),
-            },
+            typed_local(
+                Name::Fixed("Cursor"),
+                "number",
+                ast.add(ast.name(start), ast.mul(ast.sub(index, ast.number(1)), ast.number(bits))),
+            ),
         ];
         let locals = ReadLocals::new(emitter, element);
+        // A frame from a client was read through above, so inside `Read` a check that would refuse
+        // the frame raises an error instead.
         let vectors = self.in_view(|| self.read_into(item_context, element, &locals, HeadCheck::Done, &mut body));
         let (leaves, tails) = (self.names(&locals.leaves), self.names(&locals.tails));
         let values = match emitter.layout.shape(emitter.layout.node(element).shape) {

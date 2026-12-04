@@ -4,7 +4,7 @@
 
 use courier_compiler::Error;
 use courier_compiler::Span;
-use courier_compiler::schema::{SourceFile, SpannedToken, parse_unit, tokenize, tokenize_file};
+use courier_compiler::schema::{SourceFile, SpannedToken, is_word, parse_unit, tokenize, tokenize_file};
 use lsp_types::{
     AnnotatedTextEdit, DocumentChanges, GotoDefinitionResponse, Location, OneOf,
     OptionalVersionedTextDocumentIdentifier, Position, TextDocumentEdit, TextEdit, Uri, WorkspaceEdit,
@@ -76,7 +76,7 @@ pub fn definition_unit(
 fn type_occurrences(files: &[SourceFile], name: &str) -> Vec<Occurrence> {
     let mut occurrences = Vec::new();
     for (file, tokens) in tokenize_unit(files).iter().enumerate() {
-        for (index, SpannedToken { token, span }) in tokens.iter().enumerate() {
+        for (index, SpannedToken { token, span, .. }) in tokens.iter().enumerate() {
             if token.word() != Some(name) {
                 continue;
             }
@@ -97,7 +97,7 @@ fn rename_targets<'s>(files: &[SourceFile<'s>], current: usize, position: Positi
     let text = files.get(current)?.text;
     let tokens = tokenize_file(text, current as u32).ok()?;
     let index = name_at(text, &tokens, position)?;
-    let SpannedToken { token, span } = tokens[index];
+    let SpannedToken { token, span, .. } = tokens[index];
     let name = token.word()?;
     let here = Occurrence { file: current, span };
     if is_field_name(&tokens, index) {
@@ -129,13 +129,6 @@ fn is_declared(files: &[SourceFile], name: &str) -> bool {
         }
     }
     false
-}
-
-/// Whether `name` can be given to a field or declaration: a letter, then letters, digits and `_`,
-/// all ASCII.
-fn is_valid_name(name: &str) -> bool {
-    name.bytes().next().is_some_and(|byte| byte.is_ascii_alphabetic())
-        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
 /// `text` with the `old_len` bytes at each span replaced by `new_text`.
@@ -225,8 +218,8 @@ pub fn rename_unit(
     {
         return Err(NOT_RENAMEABLE.to_string());
     }
-    if !is_valid_name(new_name) {
-        return Err(format!("\"{new_name}\" is not a name; use letters, digits and _, starting with a letter"));
+    if !is_word(new_name) {
+        return Err(format!("\"{new_name}\" is not a name; use letters, digits and _, not starting with a digit"));
     }
     check_rename_parses(files, &targets, new_name)?;
     Ok(rename_edit(files, uris, &targets, new_name))
@@ -252,6 +245,8 @@ mod tests {
         assert_eq!(counts(rename(Position::new(0, 28), "Arm").expect("a valid rename")), [2, 1]);
         assert!(rename(Position::new(0, 28), "Hit").is_err());
         assert!(rename(Position::new(0, 28), "1x").is_err());
+        assert!(rename(Position::new(0, 28), "A B").is_err());
+        assert_eq!(counts(rename(Position::new(0, 28), "_Arm").expect("a name may start with _")), [2, 1]);
         assert_eq!(counts(rename(Position::new(0, 24), "Main").expect("a field rename")), [1]);
         assert!(rename_unit(&files, &uris, 1, Position::new(0, 16), "X").is_err());
     }

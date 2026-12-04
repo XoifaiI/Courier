@@ -2,34 +2,43 @@
 //!
 //! It reads the stream header, checks the head fits, writes the head words with the event id,
 //! then each tail in order, and stores the cursors back in the header. When the head does not
-//! fit, a message with tails calls `Overflow`, which empties the stream through the full
-//! handler and calls the writer again; a message with only a head calls `Full` and carries on
-//! writing into the emptied stream. Each kind of tail is written by the module named for it.
+//! fit, a message of unknown size calls `Overflow`, which empties the stream through the full
+//! handler and calls the writer again; a message of known size (a head alone, or a head and
+//! aligned floats) calls `Full` and carries on writing into the emptied stream. Each kind of
+//! tail is written by the module named for it.
 
 use std::cell::OnceCell;
 use std::ops::Range;
 
-use super::aligned::{aligned_run, continues_run, is_sized};
+use super::aligned::{align_cursor, aligned_run, continues_run, is_sized};
 use super::delta::{DeltaFields, ListDelta};
-use super::{HeadCheck, align_cursor};
+use super::sorted::is_float_key;
+use super::HeadCheck;
 use crate::codegen::emitter::{Binding, Emitter};
 use crate::codegen::luau_types::{Perspective, fields_typed, parameters};
 use crate::codegen::options::{Mode, Storage};
 use crate::codegen::pieces::Piece;
 use crate::layout::{Codec, Count, EventLayout, Layout, LeafKind, NodeId, PathId, Tail};
-use crate::luau::builtins::{ERROR, READU32, STRING_SUB, WRITEU32};
+use crate::luau::builtins::{ERROR, READU32, WRITEU32};
 use crate::luau::{
-    BinOp, Block, Compile, ExprId, Name, Stmt, TableStyle, TypedName, assign, increase, local, when, when_else,
+    BinOp, Block, Compile, ExprId, Function, Name, Stmt, TableStyle, TypedName, assign, increase, local, typed_local,
+    when, when_else,
 };
 use crate::schema::{ERROR_REASON, RESULT_OK, Role, UnionId};
 
-/// The header offsets of a stream, in bytes; the runtime's templates use the same. The last
-/// word, at 20, is the stream's length, which only the templates read: `buffer.len` costs
-/// four times a read.
+/// The byte offset of the cursor in a stream's header. The runtime's templates use the same
+/// header offsets.
 pub(super) const HEADER_CURSOR: u32 = 0;
+/// The byte offset of the limit in a stream's header: where string bytes begin.
 pub(super) const HEADER_LIMIT: u32 = 4;
+/// The byte offset of `Top` in a stream's header: the strings' bytes are written below it.
 pub(super) const HEADER_TOP: u32 = 8;
+/// The byte offset of the count of instances in a stream's header.
 pub(super) const HEADER_INSTANCES: u32 = 12;
+/// The byte offset of `Mark` in a stream's header: where the padding of the first padded list
+/// starts. A last word, at 20, is the stream's length, which only the templates read.
+///
+/// Measured: `buffer.len` costs four times a read.
 pub(super) const HEADER_MARK: u32 = 16;
 
 /// What the writer of one event generates its code from, and the state it keeps while it does.
@@ -44,7 +53,9 @@ pub(super) struct Writer<'e, 'f, 'a> {
     /// The level `error` blames: the code that sent the message.
     sender_level: u32,
     /// In the API, the path of a reply's result union, which the writer takes as `Success`,
-    /// `Reason` and the results rather than as a table: the table took 26 ns a reply to make.
+    /// `Reason` and the results rather than as a table.
+    ///
+    /// Measured: making the table took 26 ns a reply.
     pub(super) reply: Option<PathId>,
     mark: Mark,
     /// The message's tails are all aligned floats, so it takes a known number of bits at most
@@ -54,11 +65,11 @@ pub(super) struct Writer<'e, 'f, 'a> {
     pub(super) delta: DeltaFields<'a>,
 }
 
-/// How a message keeps the bit where its first padded list's or aligned floats' padding starts, in the local
-/// `Mark`, for the stream's header once the message is written. `Append` copies the bits
-/// before it shifted and those after it a byte at a time, so the padded lists stay on bytes.
-/// The header is set only by a written message: one that fails or overflows half written
-/// leaves it as it was.
+/// How a message keeps the bit where the padding of its first padded list or aligned floats
+/// starts. It is kept in the local `Mark` and goes to the stream's header once the message is
+/// written. `Append` copies the bits before it shifted and those after it a byte at a time, so
+/// the padded lists stay on bytes. The header is set only by a written message: one that fails
+/// or overflows half written leaves it as it was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mark {
     /// The message has no padded list or aligned floats.
@@ -160,7 +171,7 @@ impl<'a> Writer<'_, '_, 'a> {
     }
 
     pub(super) fn fail(&self, message: String) -> Stmt<'a> {
-        Stmt::Call(self.error(message))
+        self.emitter.ast.run(self.error(message))
     }
 
     /// `error(message, level)`, blaming the code that sent the message.
@@ -203,7 +214,7 @@ impl<'a> Writer<'_, '_, 'a> {
     /// Sets the header word at `offset` to `value`.
     pub(super) fn write_header(&self, offset: u32, value: ExprId) -> Stmt<'a> {
         let ast = self.emitter.ast;
-        Stmt::Call(ast.invoke(WRITEU32, [self.stream(), ast.number(offset), value]))
+        ast.run(ast.invoke(WRITEU32, [self.stream(), ast.number(offset), value]))
     }
 
     /// Writes a node in its own scope: its head, then its tails.
@@ -239,7 +250,7 @@ impl<'a> Writer<'_, '_, 'a> {
                 Tail::Aligned { .. } if continues_run(layout, node, index) => {}
                 Tail::Aligned { path, .. } => {
                     let behind = if index == 0 { behind } else { 0 };
-                    out.extend(self.write_aligned(path, &aligned_run(layout, node, index), context, behind));
+                    out.extend(self.write_aligned(path, &aligned_run(layout, node, index), behind));
                 }
                 Tail::Optional { path, node: inner, delta, .. } => {
                     let sent =
@@ -290,7 +301,7 @@ impl<'a> Writer<'_, '_, 'a> {
                 Tail::Union { path, union, tag, ref variants, optional } => {
                     let prefix = self.inner_prefix(context, path, ".");
                     let inner = Context { prefix: &prefix, ..context };
-                    let tag = locals.leaves[tag.0 as usize];
+                    let tag = locals.leaves[tag.index()];
                     let value = locals.unions[index].expect("a union tail has a union local");
                     out.extend(self.write_variants(tag, variants, optional, |variant| {
                         if self.reply == Some(path) {
@@ -321,15 +332,13 @@ impl<'a> Writer<'_, '_, 'a> {
 
     /// What an item of a distinct list is sent as, so that two items its reader would see as
     /// one have the same key: an int or float as the number it is stored as, an f32 as its
-    /// bits (with -0 as 0, which a reader sees as equal), and a string cut to its most bytes.
+    /// bits (with -0 as 0, which a reader sees as equal), and a string as itself, since one
+    /// longer than its most bytes has already raised an error.
     fn sent_key(&self, element: NodeId, item: ExprId) -> ExprId {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let layout = emitter.layout;
-        if let [Tail::Bytes { count, .. }] = layout.tails(element) {
-            return match count.max() {
-                Some(max) => ast.invoke(STRING_SUB, [item, ast.number(1), ast.number(max)]),
-                None => item,
-            };
+        if let [Tail::Bytes { .. }] = layout.tails(element) {
+            return item;
         }
         let leaf = match layout.leaves(element) {
             [leaf] => leaf,
@@ -352,24 +361,25 @@ impl<'a> Writer<'_, '_, 'a> {
 
     /// Raises an error when the distinct list at `path` holds an item twice among the `total`
     /// it sends, as its reader sees them, since a server refuses such a list from a client,
-    /// dropping the whole frame. It runs after the items are written, so an item's own error,
-    /// such as NaN, comes first.
+    /// dropping the whole frame. It runs after the items are written, so an item's own error
+    /// comes first. A NaN item is passed over, as the reader passes it over.
     fn fail_repeats(&self, path: PathId, element: NodeId, total: ExprId, context: Context) -> Stmt<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let (seen, position, item) = (emitter.temp('S'), emitter.temp('I'), emitter.temp('V'));
         let message = format!("Courier: {} must hold no item twice", self.place(context, path));
         let key = self.sent_key(element, ast.index(emitter.read(path), ast.name(position)));
-        let each = vec![
-            local(item, key),
+        let check = vec![
             when(ast.index(ast.name(seen), ast.name(item)), vec![self.fail(message)]),
             assign(ast.index(ast.name(seen), ast.name(item)), ast.boolean(true)),
         ];
+        let mut each = vec![local(item, key)];
+        if is_float_key(emitter.layout, element) {
+            each.push(when(ast.eq(ast.name(item), ast.name(item)), check));
+        } else {
+            each.extend(check);
+        }
         Stmt::Do(vec![
-            Stmt::Local {
-                name: seen,
-                ty: Some("{ [any]: boolean }".into()),
-                value: Some(ast.table(Vec::new(), TableStyle::OneLine)),
-            },
+            typed_local(seen, "{ [any]: boolean }", ast.table(Vec::new(), TableStyle::OneLine)),
             Stmt::For { variable: position, from: ast.number(1), to: total, body: each },
         ])
     }
@@ -384,8 +394,7 @@ impl<'a> Writer<'_, '_, 'a> {
         body.extend(self.early_values(node, &locals, context));
         body.extend(self.counts(node, &locals, context));
         body.extend(self.open_stream(event));
-        let id = (event.code_bits > 0).then_some(event.code);
-        body.extend(self.head(node, &locals, context, id));
+        body.extend(self.head(node, &locals, context, event.sent_id()));
         if self.mark == Mark::First {
             body.push(local(Name::Fixed("Mark"), self.emitter.ast.number(0)));
         }
@@ -410,11 +419,12 @@ impl<'a> Writer<'_, '_, 'a> {
             bits += floats.sum::<u32>() + 7;
         }
         if self.sized || layout.tails(event.node).is_empty() {
-            // A message of a known size calls the full handler first.
+            // A message of a known size calls `Full` if it does not fit, which empties the stream
+            // through the full handler.
             let full = self.emitter.call(Piece::Full, [self.stream(), ast.number(bits), ast.number(0)]);
             out.push(when(
                 ast.gt(ast.add(self.cursor(), ast.number(bits)), self.header(HEADER_LIMIT)),
-                vec![Stmt::Call(full), assign(self.cursor(), self.header(HEADER_CURSOR))],
+                vec![ast.run(full), assign(self.cursor(), self.header(HEADER_CURSOR))],
             ));
             return out;
         }
@@ -460,8 +470,9 @@ impl<'a> Writer<'_, '_, 'a> {
         self.emitter.layout.any_tail(event.node, &found)
     }
 
-    /// Reads a reply's variant from the writer's parameters: the results are parameters of
-    /// their own names, and a failed call's reason is `Reason`, which a result may also be named.
+    /// Binds the fields of a reply's variant to the writer's parameters. A success's results are
+    /// parameters of their own names, and a failed call's reason is `Reason`, which a result may
+    /// also be named.
     fn bind_result(&self, union: UnionId, variants: &Range<u32>, variant: NodeId) {
         let (emitter, layout) = (self.emitter, self.emitter.layout);
         let position = layout.variant_nodes(variants).iter().position(|node| *node == variant);
@@ -473,7 +484,8 @@ impl<'a> Writer<'_, '_, 'a> {
         let [Tail::Bytes { path, .. }] = *layout.tails(variant) else {
             panic!("a failed call's one field is its reason")
         };
-        // `Reason` is nil when the call succeeded, so the parameter is optional.
+        // `Reason` is nil when the call succeeded, so the parameter is optional and is cast to
+        // `string` here.
         let reason = emitter.ast.cast(emitter.ast.name(Name::Fixed(ERROR_REASON)), "string");
         emitter.bind(path, Binding::Value(reason));
     }
@@ -487,7 +499,7 @@ struct ReplySignature<'a> {
 }
 
 /// The parameters a reply's writer takes after its stream in the API: the call id, whether the
-/// call succeeded, why it failed if it did, and its results if it did not.
+/// call succeeded, why it failed if it did, and its results if it succeeded.
 fn reply_parameters<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout) -> Option<ReplySignature<'a>> {
     let Role::Reply(function) = event.role else { return None };
     let declared = &emitter.schema.events[event.event];
@@ -551,16 +563,11 @@ pub fn writer<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout, storage: Stora
     };
     let mut body = emitter.scope(base, || writer.message_body(event));
     emitter.hoist(&mut body);
-    Stmt::Function {
-        compile: Compile::Native,
-        name: writer_name(emitter, event),
-        parameters: signature,
-        returns: Some("()".into()),
-        body,
-    }
+    let function = Function::new(Compile::Native, signature, Some("()".into()), body);
+    Stmt::Function { name: writer_name(emitter, event), function }
 }
 
 /// `local name: number = value`.
 pub(super) fn number<'a>(name: Name<'a>, value: ExprId) -> Stmt<'a> {
-    Stmt::Local { name, ty: Some("number".into()), value: Some(value) }
+    typed_local(name, "number", value)
 }

@@ -1,10 +1,19 @@
 --!strict
 
+--[=[
+	Attack run: what each library does with hostile traffic. The client first sends each test's
+	payload so the server can keep samples of what that library's remotes carry, then fires every
+	category of Payloads at those remotes (junk, damaged buffers, wrong tables and arguments), then
+	sends real payloads again to see the library still works. The server counts errors, warnings
+	and deliveries Validate rejects, the longest frame and the memory held, and prints a report.
+	Set Config.Run to "Attack" and press Play.
+--]=]
+
 local LogService = game:GetService("LogService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 
-local Framework = require("../Framework")
+local Harness = require("../Harness")
 local Payloads = require("@self/Payloads")
 local Validate = require("@self/Validate")
 
@@ -84,9 +93,9 @@ local function Server()
 	local Current: { Phase: string, Tool: string, Category: Category? } = { Phase = "", Tool = "", Category = nil }
 
 	local Baseline = Remotes()
-	for _, Tool in Framework.Libraries() do
+	for _, Tool in Harness.Libraries() do
 		local Before = Remotes()
-		local Library = Framework.Library(Tool)
+		local Library = Harness.Library(Tool)
 		local Expected = 0
 		for _, Name in Library.Tests do
 			Expected += 1
@@ -187,21 +196,21 @@ local function Server()
 		end
 	end)
 
-	Framework.Handle("Phase", function(_: Player, Phase: string, Tool: string)
+	Harness.Handle("Phase", function(_: Player, Phase: string, Tool: string)
 		Current.Category = nil
 		local Report = Reports[Tool]
 		if Phase == "Attack" then
-			Report.HeldBefore = Framework.Memory()[Tool]
+			Report.HeldBefore = Harness.Memory()[Tool]
 			Report.HeldPeak = Report.HeldBefore
 		elseif Phase == "Done" then
-			Report.HeldAfter = Framework.Memory()[Tool]
+			Report.HeldAfter = Harness.Memory()[Tool]
 		end
 		Current.Phase = Phase
 		Current.Tool = Tool
 		return true
 	end)
 
-	Framework.Handle("Category", function(_: Player, Name: string)
+	Harness.Handle("Category", function(_: Player, Name: string)
 		local Heap = gcinfo()
 		local Category = { Base = Heap, Peak = Heap, Sent = 0, Errors = 0, Invalid = 0 }
 		Reports[Current.Tool].Categories[Name] = Category
@@ -209,17 +218,17 @@ local function Server()
 		return true
 	end)
 
-	Framework.Handle("Sent", function(_: Player, Bytes: number)
+	Harness.Handle("Sent", function(_: Player, Bytes: number)
 		local Category = Current.Category
 		if Category then
 			Category.Sent += Bytes
 		end
 		local Report = Reports[Current.Tool]
-		Report.HeldPeak = math.max(Report.HeldPeak, Framework.Memory()[Current.Tool])
+		Report.HeldPeak = math.max(Report.HeldPeak, Harness.Memory()[Current.Tool])
 		return true
 	end)
 
-	Framework.Handle("Samples", function(_: Player, Tool: string)
+	Harness.Handle("Samples", function(_: Player, Tool: string)
 		local Targets = {}
 		for _, Item in Owned[Tool] do
 			local Kept = {}
@@ -231,9 +240,9 @@ local function Server()
 		return Targets
 	end)
 
-	Framework.Handle("Report", function()
+	Harness.Handle("Report", function()
 		Current.Phase = ""
-		local Results = Framework.Table({
+		local Results = Harness.Table({
 			"Tool",
 			"Server errors",
 			"Warnings",
@@ -247,7 +256,7 @@ local function Server()
 			"Worst heap spike",
 		})
 		local Examples: { string } = {}
-		for _, Tool in Framework.Libraries() do
+		for _, Tool in Harness.Libraries() do
 			local Report = Reports[Tool]
 			Results.Row(
 				Tool,
@@ -273,8 +282,8 @@ local function Server()
 		for _, Name in Payloads.CATEGORIES do
 			table.insert(Columns, Name)
 		end
-		local ByAttack = Framework.Table(Columns)
-		for _, Tool in Framework.Libraries() do
+		local ByAttack = Harness.Table(Columns)
+		for _, Tool in Harness.Libraries() do
 			local Cells = { Tool }
 			for _, Name in Payloads.CATEGORIES do
 				local Category = Reports[Tool].Categories[Name]
@@ -283,7 +292,7 @@ local function Server()
 			end
 			ByAttack.Row(table.unpack(Cells))
 		end
-		Framework.Print("Attack results", `{Results.Text()}\n\n{ByAttack.Text()}\n\n{table.concat(Examples, "\n")}`)
+		Harness.Print("Attack results", `{Results.Text()}\n\n{ByAttack.Text()}\n\n{table.concat(Examples, "\n")}`)
 		return true
 	end)
 end
@@ -336,20 +345,20 @@ local function Client()
 		end
 	end
 
-	local function SendEach(Library: Framework.Library)
+	local function SendEach(Library: Harness.Library)
 		for _, Name in Library.Tests do
-			Library.Fire[Name](Framework.Pool(Name)[1])
+			Library.Fire[Name](Harness.Pool(Name)[1])
 			Frames(3)
 		end
 		Frames(3)
 	end
 
-	for _, Tool in Framework.Libraries() do
+	for _, Tool in Harness.Libraries() do
 		print(`Bench: attacking {Tool}`)
-		local Library = Framework.Library(Tool)
-		Framework.Call("Phase", "Prime", Tool)
+		local Library = Harness.Library(Tool)
+		Harness.Call("Phase", "Prime", Tool)
 		SendEach(Library)
-		local Targets = Framework.Call("Samples", Tool) :: { any }
+		local Targets = Harness.Call("Samples", Tool) :: { any }
 		for _, Target in Targets do
 			local Rebuilt: { Payload } = {}
 			for _, Sample in Target.Samples do
@@ -359,12 +368,12 @@ local function Client()
 			end
 			Target.Samples = Rebuilt
 		end
-		Framework.Call("Phase", "Attack", Tool)
+		Harness.Call("Phase", "Attack", Tool)
 		for _, Category in Payloads.CATEGORIES do
-			Framework.Call("Category", Category)
+			Harness.Call("Category", Category)
 			local Sent = 0
 			for _, Target in Targets do
-				for Count, Payload in Payloads.Build[Category](Target.Samples) do
+				for Count, Payload in Payloads.Build(Category, Target.Samples) do
 					Fire(Target.Remote, Payload)
 					Sent += Payloads.Size(Payload)
 					if Count % FIRES_PER_FRAME == 0 then
@@ -373,15 +382,15 @@ local function Client()
 				end
 			end
 			Frames(3)
-			Framework.Call("Sent", Sent)
+			Harness.Call("Sent", Sent)
 			task.wait(0.25)
 		end
-		Framework.Call("Phase", "Live", Tool)
+		Harness.Call("Phase", "Live", Tool)
 		SendEach(Library)
 		task.wait(0.3)
-		Framework.Call("Phase", "Done", Tool)
+		Harness.Call("Phase", "Done", Tool)
 	end
-	Framework.Call("Report")
+	Harness.Call("Report")
 end
 
 return { Server = Server, Client = Client }

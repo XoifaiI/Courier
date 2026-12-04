@@ -1,5 +1,10 @@
 --!strict
 
+--[=[
+	Satset: fires and listens for each test through Satset, for the Throughput and Attack runs.
+	Fire reuses one payload table per test and replaces its Value on each call.
+--]=]
+
 local Satset = require("../Vendor/satset") :: any
 
 local TESTS = { "Booleans", "Dict", "Entities", "Numbers", "Strings", "Vectors" }
