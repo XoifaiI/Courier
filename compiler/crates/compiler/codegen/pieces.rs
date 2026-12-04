@@ -53,7 +53,6 @@ pub enum Piece {
     WriteCoded,
     Peek,
     ReadCoded,
-    StringScratch,
     HalfSqrt2,
     Sqrt2,
     PackCFrame,
@@ -121,7 +120,7 @@ fn append_to_resetting_delta() -> String {
 
 impl Piece {
     /// Every piece, in the order they are declared.
-    pub const ALL: [Piece; 47] = [
+    pub const ALL: [Piece; 46] = [
         Piece::Header,
         Piece::HeaderBits,
         Piece::Gap,
@@ -153,7 +152,6 @@ impl Piece {
         Piece::WriteCoded,
         Piece::Peek,
         Piece::ReadCoded,
-        Piece::StringScratch,
         Piece::HalfSqrt2,
         Piece::Sqrt2,
         Piece::PackCFrame,
@@ -205,7 +203,6 @@ impl Piece {
             Piece::WriteCoded => "WriteCoded",
             Piece::Peek => "Peek",
             Piece::ReadCoded => "ReadCoded",
-            Piece::StringScratch => "STRING_SCRATCH",
             Piece::HalfSqrt2 => "HALF_SQRT2",
             Piece::Sqrt2 => "SQRT2",
             Piece::PackCFrame => "PackCFrame",
@@ -270,7 +267,6 @@ impl Piece {
             | Piece::Handles
             | Piece::AppendBits
             | Piece::Peek
-            | Piece::StringScratch
             | Piece::HalfSqrt2
             | Piece::Sqrt2
             | Piece::PackUnit
@@ -329,7 +325,6 @@ impl Piece {
             | Piece::Handles
             | Piece::NewHandle
             | Piece::StreamInstances
-            | Piece::StringScratch
             | Piece::HalfSqrt2
             | Piece::Sqrt2
             | Piece::AsciiScratch
@@ -382,7 +377,6 @@ impl Piece {
             Piece::WriteCoded => Text::luau(include_str!("templates/write_coded.luau")),
             Piece::Peek => Text::luau(include_str!("templates/peek.luau")),
             Piece::ReadCoded => Text::luau(include_str!("templates/read_coded.luau")),
-            Piece::StringScratch => Text::luau("local STRING_SCRATCH: { string } = {}\n"),
             Piece::HalfSqrt2 => Text::luau("local HALF_SQRT2 = 0.7071067811865476\n"),
             Piece::Sqrt2 => Text::luau("local SQRT2 = 1.4142135623730951\n"),
             Piece::PackCFrame => Text::luau(include_str!("templates/pack_cframe.luau")),

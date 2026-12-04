@@ -39,7 +39,6 @@ pub const ROUND: &str = "math.round";
 
 pub const TABLE_CREATE: &str = "table.create";
 pub const TABLE_CLONE: &str = "table.clone";
-pub const TABLE_CONCAT: &str = "table.concat";
 
 pub const STRING_LEN: &str = "string.len";
 pub const STRING_SUB: &str = "string.sub";

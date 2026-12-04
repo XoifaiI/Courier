@@ -7,24 +7,8 @@ use super::values::Stores;
 use super::write::{Context, WriteLocals, Writer, number};
 use crate::codegen::emitter::Binding;
 use crate::codegen::pieces::Piece;
-use crate::layout::{BytesKind, Count, MAX_ADDED_BITS, NodeId, Tail};
-use crate::luau::builtins::{STRING_LEN, STRING_SUB, TABLE_CONCAT, TABLE_CREATE, WRITESTRING};
+use crate::layout::{Count, MAX_ADDED_BITS, NodeId, Tail};
 use crate::luau::{Block, ExprId, Name, Stmt, assign, decrease, increase, local, when};
-
-/// The most strings a list gathers in the shared scratch table, which keeps them alive until
-/// a later list writes over them. A longer list gathers in a table of its own, so its strings
-/// go when the writer returns or errors: 2,000 strings of a kilobyte stayed alive otherwise.
-const SHARED_SCRATCH_STRINGS: u32 = 256;
-
-/// Where a packed list's strings go.
-#[derive(Clone, Copy)]
-enum Strings<'a> {
-    /// Into the table `scratch`, from slot `slot` down, to be written with one `table.concat`
-    /// after the loop; `top` holds where `Top` was before.
-    Gathered { slot: Name<'a>, top: Name<'a>, scratch: Name<'a> },
-    /// Each copied to the stream as it comes, as when an item also holds a buffer.
-    Copied,
-}
 
 /// One of the nodes side by side in a packed item, such as a map entry's key, and where it is
 /// written.
@@ -44,9 +28,9 @@ struct PackedItem<'a> {
 struct Packing<'n, 'a> {
     /// The nodes side by side in each item.
     parts: &'n [ItemPart<'n>],
-    strings: Strings<'a>,
-    /// The local holding where the list's bits end.
-    end: Name<'a>,
+    /// The local holding the lowest `Top` the list's bits leave room for: a string whose
+    /// bytes would start below it does not fit.
+    lowest_top: Name<'a>,
 }
 
 /// How many strings with a length each item of these tails has.
@@ -97,23 +81,9 @@ impl<'a> Writer<'_, '_, 'a> {
         vec![Stmt::Do(block), increase(self.cursor(), ast.mul(items.total, ast.number(bits)))]
     }
 
-    /// Strings are gathered for one `table.concat` unless an item also holds a buffer.
-    fn where_strings_go(&self, parts: &[ItemPart], string_count: u32) -> Strings<'a> {
-        let emitter = self.emitter;
-        let holds_buffer = parts.iter().any(|part| {
-            emitter
-                .layout
-                .tails(part.node)
-                .iter()
-                .any(|tail| matches!(tail, Tail::Bytes { kind: BytesKind::Buffer, .. }))
-        });
-        if string_count == 0 || holds_buffer {
-            return Strings::Copied;
-        }
-        Strings::Gathered { slot: emitter.temp('J'), top: emitter.temp('T'), scratch: emitter.temp('Z') }
-    }
-
-    /// A node's strings in a packed item: gathered, or each copied below `Top`.
+    /// A node's strings and buffers in a packed item, each copied below `Top` as it comes.
+    /// Gathering strings for one `table.concat` instead made a new string of them all for
+    /// every message: Bench's Strings ran 17% slower in Studio and allocated 15 KB a message.
     fn item_strings(&self, packing: &Packing<'_, 'a>, node: NodeId, locals: &WriteLocals<'a>) -> Block<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let mut out = Vec::new();
@@ -123,25 +93,9 @@ impl<'a> Writer<'_, '_, 'a> {
                 continue;
             }
             let length = locals.count(emitter, index, count);
-            match packing.strings {
-                Strings::Gathered { slot, scratch, .. } => {
-                    // Gathered last first, since the bytes fill from the back.
-                    out.push(decrease(ast.fixed("Top"), length));
-                    out.push(assign(ast.index(ast.name(scratch), ast.name(slot)), emitter.read(path)));
-                    out.push(decrease(ast.name(slot), ast.number(1)));
-                }
-                Strings::Copied => {
-                    let lower = self.lower_top(length);
-                    match count {
-                        Count::Fixed(_) => out.extend(lower),
-                        Count::Head { .. } | Count::Coded { .. } => {
-                            out.push(when(ast.gt(length, ast.number(0)), lower));
-                        }
-                    }
-                    out.push(when(ast.gt(ast.name(packing.end), ast.fixed("Limit")), self.overflow()));
-                    out.push(self.copy_bytes(path, kind, length));
-                }
-            }
+            out.push(decrease(ast.fixed("Top"), length));
+            out.push(when(ast.lt(ast.fixed("Top"), ast.name(packing.lowest_top)), self.overflow()));
+            out.push(self.copy_bytes(path, kind, length));
         }
         out
     }
@@ -217,62 +171,12 @@ impl<'a> Writer<'_, '_, 'a> {
         ]
     }
 
-    /// Writes the gathered strings, `strings` per item and `all_strings` in all, as one. A string
-    /// longer than its schema maximum was counted at the maximum, so if the joined length
-    /// differs, each is cut first.
-    fn write_joined(&self, packing: &Packing<'_, 'a>, total: ExprId, strings: u32, all_strings: ExprId) -> Stmt<'a> {
-        let (emitter, ast) = (self.emitter, self.emitter.ast);
-        let Strings::Gathered { top, scratch, .. } = packing.strings else {
-            panic!("only gathered strings are joined");
-        };
-        let concat =
-            || ast.invoke(TABLE_CONCAT, [ast.name(scratch), ast.string(String::new()), ast.number(1), all_strings]);
-        let used = || ast.sub(ast.name(top), ast.fixed("Top"));
-        let maxima: Vec<u32> = packing
-            .parts
-            .iter()
-            .flat_map(|part| emitter.layout.tails(part.node))
-            .filter_map(|tail| match tail {
-                Tail::Bytes { count, .. } if !matches!(count, Count::Fixed(0)) => count.max(),
-                Tail::Bytes { .. }
-                | Tail::Optional { .. }
-                | Tail::Array { .. }
-                | Tail::Map { .. }
-                | Tail::Instance { .. }
-                | Tail::Union { .. } => None,
-            })
-            .collect();
-        let (joined, item_index, first) = (emitter.temp('S'), emitter.temp('I'), emitter.temp('K'));
-        let item_first =
-            ast.sub(all_strings, ast.mul(ast.sub(ast.name(item_index), ast.number(1)), ast.number(strings)));
-        let mut cuts = vec![local(first, item_first)];
-        for (offset, max) in maxima.iter().enumerate() {
-            let at = if offset == 0 { ast.name(first) } else { ast.minus(ast.name(first), offset as f64) };
-            let cut = ast.invoke(STRING_SUB, [ast.index(ast.name(scratch), at), ast.number(1), ast.number(*max)]);
-            cuts.push(assign(ast.index(ast.name(scratch), at), cut));
-        }
-        let mut written = self.limit_at_top();
-        written.extend([
-            when(ast.gt(ast.name(packing.end), ast.fixed("Limit")), self.overflow()),
-            local(joined, concat()),
-            when(
-                ast.ne(ast.invoke(STRING_LEN, [ast.name(joined)]), used()),
-                vec![
-                    Stmt::For { variable: item_index, from: ast.number(1), to: total, body: cuts },
-                    assign(ast.name(joined), concat()),
-                ],
-            ),
-            Stmt::Call(ast.invoke(WRITESTRING, [self.stream(), ast.fixed("Top"), ast.name(joined), used()])),
-        ]);
-        when(ast.lt(ast.fixed("Top"), ast.name(top)), written)
-    }
-
     /// Writes `total` items, each made of `parts` side by side (a map entry is its key and
     /// value), packed, with their strings. `iterate` wraps one item's statements in the loop
     /// over the items. A list (`items`) of very small items packs several per loop step.
     ///
-    /// Strings, when there are no buffers, are gathered in a table and written with one
-    /// `table.concat` after the loop.
+    /// `Limit` moves down to the strings once, after the loop; each string is checked against
+    /// `lowest_top`, worked out once before it.
     pub(super) fn write_packed_with_strings(
         &self,
         parts: &[ItemPart],
@@ -284,24 +188,24 @@ impl<'a> Writer<'_, '_, 'a> {
         let bits: u32 = parts.iter().map(|part| emitter.layout.node(part.node).bits).sum();
         let end = emitter.temp('H');
         let word = Accumulator::new(self);
-        let string_count: u32 = parts.iter().map(|part| string_count(emitter.layout.tails(part.node))).sum();
-        let packing = Packing { parts, strings: self.where_strings_go(parts, string_count), end };
+        let packing = Packing { parts, lowest_top: emitter.temp('F') };
         let PackedItem { statements: mut item, terms } = self.packed_item(&packing);
 
         let mut out = vec![
             local(end, ast.add(self.cursor(), ast.mul(total, ast.number(bits)))),
             when(ast.gt(ast.name(end), ast.fixed("Limit")), self.overflow()),
         ];
-        let all_strings = if string_count == 1 { total } else { ast.mul(total, ast.number(string_count)) };
         let mut finish = Vec::new();
-        if let Strings::Gathered { slot, top, scratch } = packing.strings {
-            out.push(local(slot, all_strings));
-            out.push(local(top, ast.fixed("Top")));
-            let own = ast.invoke(TABLE_CREATE, [all_strings, ast.string(String::new())]);
-            let shared = self.emitter.piece(Piece::StringScratch);
-            let large = ast.gt(all_strings, ast.number(SHARED_SCRATCH_STRINGS));
-            out.push(local(scratch, ast.if_else(large, own, shared)));
-            finish.push(self.write_joined(&packing, total, string_count, all_strings));
+        let has_strings = parts.iter().any(|part| string_count(emitter.layout.tails(part.node)) > 0);
+        if has_strings {
+            // The bits end at `end`, and `Limit` stays `GAP` below the strings, so a string may
+            // start no lower than `(end + GAP) / 8`, rounded up.
+            let gap = emitter.piece(Piece::Gap);
+            let lowest = ast.floor_div(ast.add(ast.add(ast.name(end), gap), ast.number(7)), ast.number(8));
+            let top_before = emitter.temp('T');
+            out.push(local(packing.lowest_top, lowest));
+            out.push(local(top_before, ast.fixed("Top")));
+            finish.push(when(ast.lt(ast.fixed("Top"), ast.name(top_before)), self.limit_at_top()));
         }
         if bits == 0 {
             out.push(iterate(item));
