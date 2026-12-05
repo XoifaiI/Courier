@@ -4,17 +4,38 @@
 //! each gap to the next item as an Exp-Golomb code of order `k`; a distinct one sends each gap
 //! less 1, since no gap is 0. The writer takes `k` as the floor of the log of the mean gap, at
 //! least 1, from the first and last items alone, so the codes of gaps near the mean are short.
-//! Where a reader checks values (`checks_values`), it refuses a gap below 0 or one that takes an
-//! item past the list's range, so a list cannot arrive out of order or with repeats where they
-//! are ruled out.
+//!
+//! A distinct list whose last item less its first is below `MASK_BITS_PER_ITEM` bits for each
+//! item after the first is sent as a bitmask instead: the order `MASK_ORDER`, then a bit for each
+//! value from the first item's next up to the last item, set where the list holds it. The reader
+//! takes set bits until it has the count, so the bits end at the last item.
+//!
+//! Where a reader checks values (`checks_values`), it refuses a gap below 0 or an item past the
+//! list's range, so a list cannot arrive out of order or with repeats where they are ruled out.
+//! Every reader refuses a bitmask that runs past the frame's bits.
 
 use super::BITS_PAST_CURSOR;
 use super::read::Reader;
 use super::write::{Context, Writer};
 use crate::codegen::pieces::Piece;
-use crate::layout::{Encoding, Layout, LeafKind, MAX_SORTED_K, NodeId, PathId, SORTED_K_BITS, bits_for, mask};
-use crate::luau::builtins::{BAND, COUNTLZ, LSHIFT, MAX, MIN, RSHIFT, TABLE_CREATE};
-use crate::luau::{BinOp, Block, Declaration, ExprId, Name, Stmt, assign, increase, local, when};
+use crate::layout::{
+    Encoding, Layout, LeafKind, MASK_ORDER, MAX_SORTED_K, NodeId, PathId, SORTED_K_BITS, bits_for, mask,
+};
+use crate::luau::builtins::{BAND, BOR, COUNTLZ, COUNTRZ, LSHIFT, MAX, MIN, RSHIFT, TABLE_CREATE};
+use crate::luau::{Ast, BinOp, Block, Declaration, ExprId, Name, Stmt, assign, increase, local, when, when_else};
+
+/// A distinct list goes as a bitmask when its last item less its first is below this many bits
+/// for each item after the first, as gaps then take at least about as many.
+///
+/// Measured on random sets of 2 to 600 items in ranges of 16 to 65,536 values: sending the
+/// smaller of the two each time, this rule sends 0.03% more bits than that on uniform sets and
+/// 0.6% more on clustered ones; gaps alone send 5% more. A bitmask of a 0..255 set half full
+/// writes in 3.1 us interpreted against 16.5 for its gaps (1.1 against 3.2 natively).
+const MASK_BITS_PER_ITEM: u32 = 3;
+
+/// The bits of a bitmask written or read at once: `AppendBits` takes a value of up to 25 bits
+/// and `Peek` holds 25 past the cursor.
+const MASK_WORD: u32 = 24;
 
 /// The range of a sorted list's items, from its element's only leaf, an int: `min` to
 /// `min + span`. The first item is sent less `min`, in `bits`.
@@ -30,6 +51,11 @@ impl ItemRange {
         let LeafKind::Value(Encoding::Int { min, span, .. }) = leaf.kind else { panic!("a sorted list holds ints") };
         ItemRange { min, span, bits: bits_for(span) }
     }
+}
+
+/// The item of `list` at `at`, less `min`. Dividing by 1 floors an item that is not a whole number.
+fn item_at<'a>(ast: &Ast<'a>, list: Name<'a>, at: ExprId, min: i64) -> ExprId {
+    ast.floor_div(ast.minus(ast.index(ast.name(list), at), min as f64), ast.number(1))
 }
 
 impl<'a> Writer<'_, '_, 'a> {
@@ -52,7 +78,7 @@ impl<'a> Writer<'_, '_, 'a> {
     }
 
     /// Writes a sorted list of `total` items, raising an error on an item out of order or out
-    /// of range.
+    /// of range: as gaps, or for a distinct list that is dense enough, as a bitmask.
     pub(super) fn write_sorted(
         &self,
         path: PathId,
@@ -64,14 +90,9 @@ impl<'a> Writer<'_, '_, 'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let ItemRange { min, span, bits } = ItemRange::of(emitter.layout, element);
         let list = emitter.temp('L');
-        let (previous, order, position, value, gap) =
-            (emitter.temp('P'), emitter.temp('K'), emitter.temp('I'), emitter.temp('V'), emitter.temp('G'));
-        let (shifted, top) = (emitter.temp('H'), emitter.temp('N'));
-        // Dividing by 1 floors an item that is not a whole number.
-        let item = |at: ExprId| ast.floor_div(ast.minus(ast.index(ast.name(list), at), min as f64), ast.number(1));
-        let within = |low: ExprId, high: ExprId| {
-            ast.binary(BinOp::And, ast.le(ast.number(0), low), ast.le(high, ast.number(span as f64)))
-        };
+        let (previous, last, spread, order) =
+            (emitter.temp('P'), emitter.temp('N'), emitter.temp('D'), emitter.temp('K'));
+        let item = |at: ExprId| item_at(ast, list, at, min);
         let between = if distinct { "above" } else { "at least" };
         let message = format!(
             "Courier: {} must be sorted, each item {between} the one before, within {min}..{}",
@@ -79,24 +100,67 @@ impl<'a> Writer<'_, '_, 'a> {
             min + span as i64
         );
         let fail = || vec![self.fail(message.clone())];
+        let first_within = ast.binary(
+            BinOp::And,
+            ast.le(ast.number(0), ast.name(previous)),
+            ast.le(ast.name(previous), ast.number(span as f64)),
+        );
 
         // The mean gap, from the first and last items, sets the order: its log, but at least 1,
         // because `ReadCoded` takes the low bits with `bit32.extract`, which refuses a width of 0.
-        let last = ast.invoke(MIN, [ast.number(span as f64), ast.invoke(MAX, [ast.number(0), item(total)])]);
-        let spread = ast.sub(last, ast.name(previous));
-        let mean = ast.floor_div(spread, ast.invoke(MAX, [ast.number(1), ast.sub(total, ast.number(1))]));
+        let mean = ast.floor_div(ast.name(spread), ast.invoke(MAX, [ast.number(1), ast.sub(total, ast.number(1))]));
         let mean = if distinct { ast.sub(mean, ast.number(1)) } else { mean };
         let log = ast.sub(ast.number(31), ast.invoke(COUNTLZ, [ast.invoke(MAX, [ast.number(0), mean])]));
+        let gap_order = ast.invoke(MAX, [ast.number(1), log]);
+        let order_value = if distinct {
+            let mask_bits = ast.mul(ast.number(MASK_BITS_PER_ITEM), ast.sub(total, ast.number(1)));
+            ast.if_else(ast.lt(ast.name(spread), mask_bits), ast.number(MASK_ORDER), gap_order)
+        } else {
+            gap_order
+        };
 
         let mut body = vec![
             local(list, emitter.read(path)),
             local(previous, item(ast.number(1))),
-            when(ast.not(within(ast.name(previous), ast.name(previous))), fail()),
-            local(order, ast.invoke(MAX, [ast.number(1), log])),
+            when(ast.not(first_within), fail()),
+            local(last, ast.invoke(MIN, [ast.number(span as f64), ast.invoke(MAX, [ast.number(0), item(total)])])),
+            local(spread, ast.sub(ast.name(last), ast.name(previous))),
+            local(order, order_value),
             self.check_room(ast.number(bits + SORTED_K_BITS)),
         ];
         body.extend(self.append_head(ast.name(previous), ast.name(order), bits));
+        let gaps = self.write_gaps(list, previous, order, total, distinct, min, span, fail());
+        if distinct {
+            let bitmask = self.write_mask(list, previous, last, spread, total, min, fail());
+            body.push(when_else(ast.eq(ast.name(order), ast.number(MASK_ORDER)), bitmask, vec![gaps]));
+        } else {
+            body.push(gaps);
+        }
+        vec![when(ast.lt(ast.number(0), total), body)]
+    }
 
+    /// The loop that writes each item after the first as its gap from the one before, an
+    /// Exp-Golomb code of order `order`, running `fail` on an item out of order or out of range.
+    #[allow(clippy::too_many_arguments)]
+    fn write_gaps(
+        &self,
+        list: Name<'a>,
+        previous: Name<'a>,
+        order: Name<'a>,
+        total: ExprId,
+        distinct: bool,
+        min: i64,
+        span: u64,
+        fail: Block<'a>,
+    ) -> Stmt<'a> {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let (position, value, gap, shifted, top) =
+            (emitter.temp('I'), emitter.temp('V'), emitter.temp('G'), emitter.temp('H'), emitter.temp('N'));
+        let within = ast.binary(
+            BinOp::And,
+            ast.le(ast.number(0), ast.name(gap)),
+            ast.le(ast.name(value), ast.number(span as f64)),
+        );
         let gap_value = ast.sub(ast.name(value), ast.name(previous));
         let gap_value = if distinct { ast.sub(gap_value, ast.number(1)) } else { gap_value };
         // An Exp-Golomb code of order `order` takes `2 * top - order + 1` bits, where `top` is the
@@ -104,17 +168,62 @@ impl<'a> Writer<'_, '_, 'a> {
         let length = ast.add(ast.sub(ast.add(ast.name(top), ast.name(top)), ast.name(order)), ast.number(1));
         let write = emitter.call(Piece::WriteCoded, [self.stream(), self.cursor(), ast.name(gap), ast.name(order)]);
         let each = vec![
-            local(value, item(ast.name(position))),
+            local(value, item_at(ast, list, ast.name(position), min)),
             local(gap, gap_value),
-            when(ast.not(within(ast.name(gap), ast.name(value))), fail()),
+            when(ast.not(within), fail),
             local(shifted, ast.add(ast.name(gap), ast.invoke(LSHIFT, [ast.number(1), ast.name(order)]))),
             local(top, ast.sub(ast.number(31), ast.invoke(COUNTLZ, [ast.name(shifted)]))),
             self.check_room(length),
             assign(self.cursor(), write),
             assign(ast.name(previous), ast.name(value)),
         ];
-        body.push(Stmt::For { variable: position, from: ast.number(2), to: total, body: each });
-        vec![when(ast.lt(ast.number(0), total), body)]
+        Stmt::For { variable: position, from: ast.number(2), to: total, body: each }
+    }
+
+    /// Writes the items after the first as a bitmask of the `spread` values after `previous`, the
+    /// first item, up to `last`, running `fail` on an item that is not above the one before or
+    /// is past the last. Room for every bit is checked once: an item that passes is at most
+    /// `last`, so no bit past it is written.
+    #[allow(clippy::too_many_arguments)]
+    fn write_mask(
+        &self,
+        list: Name<'a>,
+        previous: Name<'a>,
+        last: Name<'a>,
+        spread: Name<'a>,
+        total: ExprId,
+        min: i64,
+        fail: Block<'a>,
+    ) -> Block<'a> {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let (bits, base, position, value) =
+            (emitter.temp('T'), emitter.temp('B'), emitter.temp('I'), emitter.temp('V'));
+        let append = |value: ExprId, width: ExprId| {
+            assign(self.cursor(), self.emitter.call(Piece::AppendBits, [self.stream(), self.cursor(), value, width]))
+        };
+        let above_previous = ast.lt(ast.name(previous), ast.name(value));
+        let within = ast.binary(BinOp::And, above_previous, ast.le(ast.name(value), ast.name(last)));
+        let offset = ast.sub(ast.name(value), ast.name(base));
+        let next_word = vec![
+            append(ast.name(bits), ast.number(MASK_WORD)),
+            assign(ast.name(bits), ast.number(0)),
+            increase(ast.name(base), ast.number(MASK_WORD)),
+        ];
+        let each = vec![
+            local(value, item_at(ast, list, ast.name(position), min)),
+            when(ast.not(within), fail),
+            Stmt::While { condition: ast.le(ast.number(MASK_WORD), offset), body: next_word },
+            assign(ast.name(bits), ast.invoke(BOR, [ast.name(bits), ast.invoke(LSHIFT, [ast.number(1), offset])])),
+            assign(ast.name(previous), ast.name(value)),
+        ];
+        let rest = ast.add(ast.sub(ast.name(previous), ast.name(base)), ast.number(1));
+        vec![
+            self.check_room(ast.name(spread)),
+            local(bits, ast.number(0)),
+            local(base, ast.add(ast.name(previous), ast.number(1))),
+            Stmt::For { variable: position, from: ast.number(2), to: total, body: each },
+            append(ast.name(bits), rest),
+        ]
     }
 }
 
@@ -132,8 +241,7 @@ impl<'a> Reader<'_, '_, 'a> {
     ) {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let ItemRange { min, span, bits } = ItemRange::of(emitter.layout, element);
-        let (previous, order, position, gap) =
-            (emitter.temp('P'), emitter.temp('K'), emitter.temp('I'), emitter.temp('G'));
+        let (previous, order) = (emitter.temp('P'), emitter.temp('K'));
         let peek = |at: ExprId| self.emitter.call(Piece::Peek, [self.source(), at]);
         let first = if bits <= BITS_PAST_CURSOR {
             ast.invoke(BAND, [peek(self.cursor()), ast.hex(mask(bits))])
@@ -144,7 +252,61 @@ impl<'a> Reader<'_, '_, 'a> {
                 ast.invoke(LSHIFT, [high, ast.number(16)]),
             )
         };
-        let stored = |value: ExprId| ast.plus(value, min as f64);
+        // A bit at least for each item after the first, as a gap or a bit of a bitmask.
+        let least = ast.add(total, ast.number(f64::from(bits + SORTED_K_BITS - 1)));
+        // A distinct list's order may also be `MASK_ORDER`, which the order's bits hold.
+        let order_bad = if distinct {
+            ast.lt(ast.name(order), ast.number(1))
+        } else {
+            ast.binary(
+                BinOp::Or,
+                ast.lt(ast.name(order), ast.number(1)),
+                ast.gt(ast.name(order), ast.number(MAX_SORTED_K)),
+            )
+        };
+        let head_bad = ast.binary(BinOp::Or, ast.gt(ast.name(previous), ast.number(span as f64)), order_bad);
+        // Checked before the table is made, so a short frame cannot make the server allocate.
+        let too_many = ast.binary(BinOp::And, ast.lt(ast.number(0), total), ast.gt(least, self.bits_left()));
+        out.push(when(too_many, vec![self.refuse()]));
+        let mut body = vec![
+            local(previous, first),
+            increase(self.cursor(), ast.number(bits)),
+            local(order, ast.invoke(BAND, [peek(self.cursor()), ast.number(mask(SORTED_K_BITS) as f64)])),
+            increase(self.cursor(), ast.number(SORTED_K_BITS)),
+        ];
+        if self.checks_values() {
+            body.push(when(head_bad, vec![self.refuse()]));
+        }
+        body.push(assign(ast.index(ast.name(list), ast.number(1)), ast.plus(ast.name(previous), min as f64)));
+        let gaps = self.read_gaps(list, previous, order, total, distinct, min, span);
+        if distinct {
+            let bitmask = self.read_mask(list, previous, total, min, span);
+            body.push(when_else(ast.eq(ast.name(order), ast.number(MASK_ORDER)), bitmask, vec![gaps]));
+        } else {
+            body.push(gaps);
+        }
+        if !self.checks_values() {
+            body.push(when(ast.gt(self.cursor(), self.bit_limit()), vec![self.refuse()]));
+        }
+        out.push(local(list, ast.cast(ast.invoke(TABLE_CREATE, [total]), "any")));
+        out.push(when(ast.lt(ast.number(0), total), body));
+    }
+
+    /// The loop that reads each item after the first from its gap, an Exp-Golomb code of order
+    /// `order`, into `list`, after `previous`, the first item less `min`.
+    #[allow(clippy::too_many_arguments)]
+    fn read_gaps(
+        &self,
+        list: Name<'a>,
+        previous: Name<'a>,
+        order: Name<'a>,
+        total: ExprId,
+        distinct: bool,
+        min: i64,
+        span: u64,
+    ) -> Stmt<'a> {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let (position, gap) = (emitter.temp('I'), emitter.temp('G'));
         let next = if distinct { ast.add(ast.name(gap), ast.number(1)) } else { ast.name(gap) };
         let bad = ast.binary(
             BinOp::Or,
@@ -166,33 +328,50 @@ impl<'a> Reader<'_, '_, 'a> {
         if self.checks_values() {
             each.push(when(bad, vec![self.refuse()]));
         }
-        each.push(assign(ast.index(ast.name(list), ast.name(position)), stored(ast.name(previous))));
-        // A bit at least for each gap after the first item and the order.
-        let least = ast.add(total, ast.number(f64::from(bits + SORTED_K_BITS - 1)));
-        let order_bad = ast.binary(
-            BinOp::Or,
-            ast.lt(ast.name(order), ast.number(1)),
-            ast.gt(ast.name(order), ast.number(MAX_SORTED_K)),
-        );
-        let head_bad = ast.binary(BinOp::Or, ast.gt(ast.name(previous), ast.number(span as f64)), order_bad);
-        // Checked before the table is made, so a short frame cannot make the server allocate.
-        let too_many = ast.binary(BinOp::And, ast.lt(ast.number(0), total), ast.gt(least, self.bits_left()));
-        out.push(when(too_many, vec![self.refuse()]));
-        let mut body = vec![
-            local(previous, first),
-            increase(self.cursor(), ast.number(bits)),
-            local(order, ast.invoke(BAND, [peek(self.cursor()), ast.number(mask(SORTED_K_BITS) as f64)])),
-            increase(self.cursor(), ast.number(SORTED_K_BITS)),
+        each.push(assign(ast.index(ast.name(list), ast.name(position)), ast.plus(ast.name(previous), min as f64)));
+        Stmt::For { variable: position, from: ast.number(2), to: total, body: each }
+    }
+
+    /// Reads the items after the first from a bitmask of the values after `previous`, the first
+    /// item less `min`: a word of `MASK_WORD` bits at a time, taking its set bits until the list
+    /// has `total` items, then moving the cursor to just past the last one. Every reader refuses
+    /// a bitmask that runs past the frame's bits, so a run of zeros cannot read on forever.
+    fn read_mask(&self, list: Name<'a>, previous: Name<'a>, total: ExprId, min: i64, span: u64) -> Block<'a> {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let (base, found, word, skip, bit) =
+            (emitter.temp('B'), emitter.temp('F'), emitter.temp('U'), emitter.temp('S'), emitter.temp('X'));
+        let past_bits = || when(ast.gt(self.cursor(), self.bit_limit()), vec![self.refuse()]);
+        let peek = self.emitter.call(Piece::Peek, [self.source(), self.cursor()]);
+        let mut each_bit = vec![
+            local(bit, ast.invoke(COUNTRZ, [ast.name(word)])),
+            assign(ast.name(word), ast.invoke(BAND, [ast.name(word), ast.sub(ast.name(word), ast.number(1))])),
+            increase(ast.name(found), ast.number(1)),
+            assign(ast.name(previous), ast.add(ast.name(base), ast.name(bit))),
         ];
         if self.checks_values() {
-            body.push(when(head_bad, vec![self.refuse()]));
+            each_bit.push(when(ast.gt(ast.name(previous), ast.number(span as f64)), vec![self.refuse()]));
         }
-        body.push(assign(ast.index(ast.name(list), ast.number(1)), stored(ast.name(previous))));
-        body.push(Stmt::For { variable: position, from: ast.number(2), to: total, body: each });
-        if !self.checks_values() {
-            body.push(when(ast.gt(self.cursor(), self.bit_limit()), vec![self.refuse()]));
+        each_bit.push(assign(ast.index(ast.name(list), ast.name(found)), ast.plus(ast.name(previous), min as f64)));
+        each_bit.push(when(
+            ast.eq(ast.name(found), total),
+            vec![assign(ast.name(skip), ast.add(ast.name(bit), ast.number(1))), Stmt::Break],
+        ));
+        let each_word = vec![
+            past_bits(),
+            local(word, ast.invoke(BAND, [peek, ast.hex(mask(MASK_WORD))])),
+            local(skip, ast.number(MASK_WORD)),
+            Stmt::While { condition: ast.ne(ast.name(word), ast.number(0)), body: each_bit },
+            increase(self.cursor(), ast.name(skip)),
+            increase(ast.name(base), ast.number(MASK_WORD)),
+        ];
+        let mut out = vec![
+            local(base, ast.add(ast.name(previous), ast.number(1))),
+            local(found, ast.number(1)),
+            Stmt::While { condition: ast.lt(ast.name(found), total), body: each_word },
+        ];
+        if self.checks_values() {
+            out.push(past_bits());
         }
-        out.push(local(list, ast.cast(ast.invoke(TABLE_CREATE, [total]), "any")));
-        out.push(when(ast.lt(ast.number(0), total), body));
+        out
     }
 }

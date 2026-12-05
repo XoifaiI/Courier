@@ -114,13 +114,19 @@ impl<'a> Reader<'_, '_, 'a> {
             }
             // The runtime's Deliver runs the handler, through the record if the message has
             // middleware: a record is made by the first middleware, so most messages have none.
+            // A message with no handler goes to the runtime's Unhandled, which warns once.
             (Mode::Api, Role::Message) => {
                 let fields = emitter.schema.events[event.event].fields.len();
                 assert_eq!(values.len(), fields, "a message delivers one value per field, as the API binds");
                 let (function, _) = deliver_function(values.len());
                 let mut arguments = vec![record(), ast.fixed("Handler"), peer()];
                 arguments.extend(values);
-                call_handler(ast.invoke(function, arguments))
+                let deliver = ast.call_statement(ast.invoke(function, arguments), style);
+                let unhandled = ast.call_statement(ast.invoke("UNHANDLED", [ast.string(name)]), CallStyle::OneLine);
+                vec![
+                    local(Name::Fixed("Handler"), handler()),
+                    when_else(ast.fixed("Handler"), vec![deliver], vec![unhandled]),
+                ]
             }
             (Mode::Api, Role::Request(_)) => {
                 let mut arguments = vec![handler(), peer()];

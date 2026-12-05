@@ -54,7 +54,7 @@ Net.Damaged.FireAll(10, 90)
 Each side requires its own module, which has only the calls that side can make. The schema's
 types, for code both sides share, are in `Net.Types`.
 
-`Shoot` is 37 bits, id included. `Damaged` is 16. The part costs nothing, it goes alongside.
+`Shoot` is 37 bits, id included. `Damaged` is 14. The part costs nothing, it goes alongside.
 
 Clients can send anything, so every value is checked as it's read. If one is wrong, the whole
 frame is yeeted and your handler never sees it.

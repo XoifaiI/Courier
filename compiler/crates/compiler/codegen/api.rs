@@ -516,6 +516,9 @@ pub(crate) fn bindings<'a>(emitter: &Emitter<'_, 'a>, side: Side) -> Block<'a> {
     for (name, field) in delivers {
         out.push(from_runtime(name, field));
     }
+    if received_on(emitter, side).any(|event| event.role == Role::Message) {
+        out.push(from_runtime("UNHANDLED", "Unhandled"));
+    }
     // A side that receives nothing has no records and no middleware to add.
     if received_on(emitter, side).next().is_some() {
         // Only functions' records are made here; a message's is made by its first middleware.

@@ -16,7 +16,7 @@ use crate::schema::{EnumId, Event, ListForm, Role, Side, UnionId};
 /// The version of the frame format (see the `layout` module's doc). Raise it with every change
 /// to what a frame holds or where; the schema hash covers it, so a server and a client built
 /// with two formats refuse each other when the schema binds.
-pub const WIRE_FORMAT: u32 = 7;
+pub const WIRE_FORMAT: u32 = 8;
 
 id! {
     /// A node in `Layout::nodes`.
@@ -312,12 +312,17 @@ impl Count {
 
 /// The bits of a sorted list's Exp-Golomb order, sent after its first item. The order is at
 /// least 1, as `ReadCoded` refuses a code with no low bits, and at most `MAX_SORTED_K`, which
-/// these bits hold.
+/// these bits hold; a distinct list may send `MASK_ORDER` instead.
 pub const SORTED_K_BITS: u32 = 5;
 
 /// The largest order a sorted list is sent with: a gap is below 2^31 (`MAX_SORTED_SPAN`), so
 /// the log of the mean gap is at most 30.
 pub const MAX_SORTED_K: u32 = 30;
+
+/// The order a sorted distinct list sends when it is sent as a bitmask rather than as gaps: one
+/// bit for each value above its first item up to its last, set where the list holds that value.
+/// The reader knows the count, so the bits end at the last item. No gap order is this large.
+pub const MASK_ORDER: u32 = 31;
 
 /// The bools in a byte. A list of bools is packed a byte at a time unless its fixed count is
 /// below this.
@@ -368,7 +373,8 @@ pub enum Tail<'a> {
     /// `count` items of `element`. A list of one small leaf may be sent in chunks; a padded
     /// list starts on a byte, so its items can be copied a byte at a time. A sorted list, of
     /// one int leaf, is its first item, then `SORTED_K_BITS` of an order `k`, then each gap
-    /// to the next item as an Exp-Golomb code of order `k`, less 1 when it is also distinct.
+    /// to the next item as an Exp-Golomb code of order `k`, less 1 when it is also distinct. A
+    /// distinct one may instead send `MASK_ORDER` and a bitmask of the values after its first item.
     Array {
         path: PathId,
         count: Count,

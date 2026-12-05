@@ -22,7 +22,8 @@
 	StreamList holds the players' streams in an array and PlayerList holds each one's player at the
 	same index, so Flush walks them by index and sends without looking a stream up. The generated
 	code reads PlayerStreams, PlayerList, StreamList, ClientStreams, Invoke, Complete, Event and
-	the Deliver functions directly. A player's streams are the reliable one at index 1 and the
+	the Deliver functions directly, and Unhandled for a message whose event has no handler, which
+	warns once per event. A player's streams are the reliable one at index 1 and the
 	unreliable one at index 2. Send, which a full stream calls, looks the owner up in StreamOwner.
 	Each remote is read with its own reader, which knows only that remote's events
 
@@ -140,6 +141,7 @@ local ClientPending: { [number]: Done } = {}
 local NextCallId = 0
 
 local WarnedFrameSize = false
+local WarnedUnhandled: { [string]: true } = {}
 
 local function PendingFor(Peer: Player?): { [number]: Done }?
 	if Peer then
@@ -275,11 +277,7 @@ local function RemovePlayer(Player: Player)
 	end
 end
 
-local function Invoke(
-	Peer: Player?,
-	Write: (Stream: Stream, CallId: number, ...any) -> (),
-	...: any
-): Future<...any>
+local function Invoke(Peer: Player?, Write: (Stream: Stream, CallId: number, ...any) -> (), ...: any): Future<...any>
 	local Pending = PendingFor(Peer)
 	if Pending == nil then
 		return Future.Errored("Courier: the player left before the call was sent")
@@ -320,6 +318,16 @@ local function Complete(Peer: Player?, CallId: number, Success: boolean, ...: an
 	end
 	Pending[CallId] = nil
 	Settled(Success, ...)
+end
+
+local function Unhandled(Name: string)
+	if WarnedUnhandled[Name] then
+		return
+	end
+	WarnedUnhandled[Name] = true
+	warn(
+		`Courier: dropped a message for {Name}, which has no {Name}.On handler; later ones are dropped without a warning`
+	)
 end
 
 local function TakeSchema(Schema: CommonSchema)
@@ -396,6 +404,7 @@ return table.freeze({
 	Event = Event.New,
 	Invoke = Invoke,
 	Complete = Complete,
+	Unhandled = Unhandled,
 	Deliver = Runner.Deliver,
 	Deliver1 = Runner.Deliver1,
 	Deliver2 = Runner.Deliver2,

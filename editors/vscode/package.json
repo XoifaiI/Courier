@@ -2,7 +2,7 @@
 	"name": "courier-roblox",
 	"displayName": "Courier for Roblox",
 	"description": "Courier schemas for Roblox: live errors, bit sizes inline and on hover, rename, references, completion, and compile on save",
-	"version": "0.2.0",
+	"version": "0.3.0",
 	"publisher": "xoifaii",
 	"license": "MIT",
 	"icon": "icon.png",
