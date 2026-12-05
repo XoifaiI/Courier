@@ -12,7 +12,7 @@ use super::BITS_PAST_CURSOR;
 use super::read::Reader;
 use super::write::{Context, Writer};
 use crate::codegen::pieces::Piece;
-use crate::layout::{Codec, Layout, LeafKind, MAX_SORTED_K, NodeId, PathId, SORTED_K_BITS, bits_for, mask};
+use crate::layout::{Encoding, Layout, LeafKind, MAX_SORTED_K, NodeId, PathId, SORTED_K_BITS, bits_for, mask};
 use crate::luau::builtins::{BAND, COUNTLZ, LSHIFT, MAX, MIN, RSHIFT, TABLE_CREATE};
 use crate::luau::{BinOp, Block, Declaration, ExprId, Name, Stmt, assign, increase, local, when};
 
@@ -27,7 +27,7 @@ struct ItemRange {
 impl ItemRange {
     fn of(layout: &Layout, element: NodeId) -> ItemRange {
         let [leaf] = layout.leaves(element) else { panic!("a sorted list's element is one int") };
-        let LeafKind::Value(Codec::Int { min, span, .. }) = leaf.kind else { panic!("a sorted list holds ints") };
+        let LeafKind::Value(Encoding::Int { min, span, .. }) = leaf.kind else { panic!("a sorted list holds ints") };
         ItemRange { min, span, bits: bits_for(span) }
     }
 }

@@ -8,7 +8,7 @@
 	to Heartbeat (where these libraries send), and Receive hands the last frame to the server's
 	OnServerEvent handlers. What the server sends to clients is dropped.
 
-	codec.sh puts a line after each copied module's pragmas that takes game, Instance and _G from
+	serialize.sh puts a line after each copied module's pragmas that takes game, Instance and _G from
 	Current, so a copy is required through Load, which sets the world and side. Each side gets its
 	own game, so RunService answers for the side that loaded; ReplicatedStorage and Players are
 	shared. Every module gets an empty _G, so a library's guard against being loaded twice sees
@@ -254,7 +254,7 @@ end
 
 function FakeGame.Current(): (FakeInstance, { new: (ClassName: string) -> FakeInstance }, { [string]: any })
 	if Entered == nil then
-		error("FakeGame: a codec copy was required outside FakeGame.Load, so it has no world to run in", 2)
+		error("FakeGame: a copy from vendor/serialize was required outside FakeGame.Load, so it has no world to run in", 2)
 	end
 	local World = Entered.World
 	local InstanceLibrary = {

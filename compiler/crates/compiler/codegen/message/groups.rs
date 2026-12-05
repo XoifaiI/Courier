@@ -105,6 +105,21 @@ impl<'a> Reader<'_, '_, 'a> {
         GroupReads { statements: out, digits }
     }
 
+    /// Sets the local of each enum of a node that has one value, which takes no bits: its value is
+    /// known without reading.
+    pub(super) fn read_constant_enums(&self, node: NodeId, locals: &[Name<'a>]) -> Block<'a> {
+        let ast = self.emitter.ast;
+        let leaves = self.emitter.layout.leaves(node);
+        leaves
+            .iter()
+            .zip(locals)
+            .filter_map(|(leaf, name)| {
+                let only = self.emitter.schema.enumeration(leaf.constant_enum()?).values[0].to_string();
+                Some(assign(ast.name(*name), ast.string(only)))
+            })
+            .collect()
+    }
+
     /// Reads a node's groups into their members' locals, once its low and high leaves are read.
     /// Returns one block for the whole head, or one per group when the head is read in segments.
     pub(super) fn read_groups(

@@ -18,10 +18,10 @@ use super::values::{Limit, LimitRun};
 use super::write::local_number;
 use crate::codegen::declarations::handler_names;
 use crate::codegen::emitter::WordLocal;
-use crate::codegen::luau_types::SENDER_TYPE;
+use crate::codegen::luau_types::sender_type;
 use crate::codegen::options::{Mode, Storage};
 use crate::codegen::pieces::{Piece, read_pad};
-use crate::layout::{Channel, Codec, EventLayout, IdCode, LeafKind, LeafSlot, Remote, mask};
+use crate::layout::{Channel, Encoding, EventLayout, IdCode, LeafKind, LeafSlot, Remote, mask};
 use crate::luau::builtins::{
     BAND, BUFFER_COPY, BUFFER_CREATE, BUFFER_FILL, BUFFER_LEN, MAX, READU32, RSHIFT, WRITEF64, WRITEU32,
 };
@@ -41,7 +41,7 @@ const MAX_STRAIGHT_PAD: u32 = 64;
 /// What a channel's generated function and table are called.
 pub(crate) struct ChannelNames {
     /// The function that reads the frames sent over the channel's remote, which the runtime and
-    /// a codec's user call by this name.
+    /// a serializer's user call by this name.
     pub reader: &'static str,
     /// The table from a long id to its event (see `Reader::id_table`).
     pub ids: &'static str,
@@ -105,7 +105,7 @@ impl<'a> Reader<'_, '_, 'a> {
             ]
         };
         match (self.mode, event.role) {
-            (Mode::Codec, _) => {
+            (Mode::Serializer, _) => {
                 let mut arguments = values;
                 if self.from == Side::Client {
                     arguments.insert(0, ast.fixed("Sender"));
@@ -195,7 +195,7 @@ impl<'a> Reader<'_, '_, 'a> {
                 values.push(self.flag_value(leaf));
                 continue;
             }
-            if matches!(leaf.kind, LeafKind::Value(Codec::F64 { high: true })) {
+            if matches!(leaf.kind, LeafKind::Value(Encoding::F64 { high: true })) {
                 let low = *values.last().expect("a double's low word comes first");
                 let high = emitter.temp('V');
                 checks.push(local(high, self.extract(context, leaf)));
@@ -465,7 +465,7 @@ impl<'a> Reader<'_, '_, 'a> {
 
         let mut parameters = vec![TypedName::new(Name::Fixed("Frame"), "buffer")];
         if channel.from == Side::Client {
-            parameters.push(TypedName::new(Name::Fixed("Sender"), SENDER_TYPE));
+            parameters.push(TypedName::new(Name::Fixed("Sender"), sender_type(self.mode)));
         }
         parameters.push(TypedName::new(Name::Fixed("Received"), "{ any }?"));
         let function = Function::new(Compile::Native, parameters, Some("boolean".into()), body);

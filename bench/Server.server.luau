@@ -1,7 +1,7 @@
 --!strict
 
 --[=[
-	Bench server: starts the server half of the run Config.Run names. The Codec run is all on the
+	Bench server: starts the server half of the run Config.Run names. The Serialize run is all on the
 	server; Throughput and Attack measure here what the client sends.
 --]=]
 

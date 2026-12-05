@@ -22,6 +22,8 @@ pub(crate) enum Error {
     Compile { folder: String, problem: courier_compiler::Error },
     #[error("could not write {path}: {source}")]
     Write { path: PathBuf, source: std::io::Error },
+    #[error("could not remove {path}: {source}")]
+    Remove { path: PathBuf, source: std::io::Error },
     #[error(
         "{path} is not one Courier wrote, so it was left alone; keep the schemas in a folder of their own, which becomes the module"
     )]

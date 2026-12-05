@@ -108,6 +108,7 @@ pub(crate) fn install_extension() -> Result<ExitCode, Error> {
     for (path, name) in editors {
         failed |= !install_into(&path, name, &vsix);
     }
-    let _ = std::fs::remove_file(&vsix);
+    // A copy left in the temporary folder does no harm, so failing to remove it is not reported.
+    std::fs::remove_file(&vsix).ok();
     Ok(if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS })
 }

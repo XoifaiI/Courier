@@ -11,6 +11,25 @@ use lsp_types::{Position, Range};
 /// One file's tokens, each with where it starts.
 pub(crate) type FileTokens<'s> = Vec<SpannedToken<'s>>;
 
+/// The byte offset at which each line of a text starts, to turn spans into byte offsets.
+pub(crate) struct LineStarts {
+    starts: Vec<usize>,
+    length: usize,
+}
+
+impl LineStarts {
+    pub(crate) fn new(text: &str) -> LineStarts {
+        let starts = std::iter::once(0).chain(text.match_indices('\n').map(|(index, _)| index + 1)).collect();
+        LineStarts { starts, length: text.len() }
+    }
+
+    /// The byte offset of a span's line and column, or the end of the text for a span past it.
+    pub(crate) fn offset(&self, span: Span) -> usize {
+        let Some(&start) = self.starts.get(span.line as usize - 1) else { return self.length };
+        (start + span.column as usize - 1).min(self.length)
+    }
+}
+
 /// The LSP position of a compiler span in `text`.
 pub(crate) fn lsp_position(text: &str, span: Span) -> Position {
     let line = text.lines().nth(span.line as usize - 1).unwrap_or("");

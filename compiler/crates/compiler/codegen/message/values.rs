@@ -8,13 +8,13 @@ use super::whole::{Direct, is_raw_int};
 use super::write::{Context, WriteLocals, Writer, local_number};
 use crate::codegen::declarations::{compares_names_in_turn, enum_names, index_table_name};
 use crate::codegen::pieces::Piece;
-use crate::layout::{Codec, Layout, Leaf, LeafKind, NodeId, PathId, bits_for, mask};
+use crate::layout::{Encoding, Layout, Leaf, LeafKind, NodeId, PathId, bits_for, mask};
 use crate::luau::builtins::{BAND, MAX, MIN, ROUND};
 use crate::luau::{Ast, Block, ExprId, Name, Stmt, assign, local, when};
 use crate::schema::{EnumId, Schema};
 
-/// The most stored values one range check takes: `math.max` is a fast call up to three
-/// arguments.
+/// The most stored values one range check gathers, so its `math.max` stays a fast call, which
+/// takes up to three arguments.
 pub(super) const LIMITS_TOGETHER: usize = 3;
 
 /// Which leaves `store_leaves` stores, and how.
@@ -63,15 +63,15 @@ pub(super) struct LimitRun<'a> {
 /// optional enum's index, and the index of an enum matched by comparing names.
 pub(super) fn is_stored_early(schema: &Schema, kind: LeafKind) -> bool {
     match kind {
-        LeafKind::Value(Codec::Bool | Codec::Enum { optional: true, .. })
+        LeafKind::Value(Encoding::Bool | Encoding::Enum { optional: true, .. })
         | LeafKind::Presence
         | LeafKind::Changed
         | LeafKind::ByItem
         | LeafKind::Tag { .. } => true,
-        LeafKind::Value(Codec::Enum { id, optional: false }) => {
+        LeafKind::Value(Encoding::Enum { id, optional: false }) => {
             compares_names_in_turn(schema.enumeration(id).values.len())
         }
-        LeafKind::Value(Codec::Int { .. } | Codec::Float { .. } | Codec::F32 | Codec::F64 { .. })
+        LeafKind::Value(Encoding::Int { .. } | Encoding::Float { .. } | Encoding::F32 | Encoding::F64 { .. })
         | LeafKind::Count { .. }
         | LeafKind::Rotation { .. }
         | LeafKind::Unit { .. }
@@ -104,12 +104,11 @@ pub(super) fn cframe_axes(layout: &Layout, node: NodeId) -> Vec<Option<CFrameAxi
     axes
 }
 
-/// The largest of `terms`, as nested `math.max` calls of at most three arguments, which is the
-/// fast call. `terms` must not be empty.
-pub(super) fn largest(ast: &Ast<'_>, mut terms: Vec<ExprId>) -> ExprId {
-    while terms.len() > LIMITS_TOGETHER {
-        terms = terms.chunks(LIMITS_TOGETHER).map(|chunk| largest(ast, chunk.to_vec())).collect();
-    }
+/// The largest of `terms`, in one `math.max` call. `terms` must not be empty.
+///
+/// Measured: Bench's strings, four heads checked at once, read 7% faster interpreted and 8%
+/// native with one call than with a call of three inside another.
+pub(super) fn largest(ast: &Ast<'_>, terms: Vec<ExprId>) -> ExprId {
     match terms[..] {
         [one] => one,
         _ => ast.invoke(MAX, terms),
@@ -162,8 +161,12 @@ impl<'a> Writer<'_, '_, 'a> {
             if !is_stored_early(emitter.schema, leaf.kind) {
                 continue;
             }
+            if let Some(id) = leaf.constant_enum() {
+                out.push(self.check_only_name(context, id, leaf.path));
+                continue;
+            }
             let value = match leaf.kind {
-                LeafKind::Value(Codec::Bool) => {
+                LeafKind::Value(Encoding::Bool) => {
                     ast.if_else(emitter.read(leaf.path), self.flag_bit(node, slot), ast.number(0))
                 }
                 LeafKind::Presence => {
@@ -178,17 +181,19 @@ impl<'a> Writer<'_, '_, 'a> {
                     let by_item = ast.name(self.delta.by_item(leaf.path));
                     ast.if_else(by_item, self.flag_bit(node, slot), ast.number(0))
                 }
-                LeafKind::Value(Codec::Enum { id, optional: true }) => {
+                LeafKind::Value(Encoding::Enum { id, optional: true }) => {
                     let missing = ast.eq(emitter.read(leaf.path), ast.nil());
                     let index = self.enum_index(context, id, emitter.read(leaf.path), 1, leaf.path);
                     ast.if_else(missing, ast.number(0), index)
                 }
-                LeafKind::Value(Codec::Enum { id, optional: false }) => {
+                LeafKind::Value(Encoding::Enum { id, optional: false }) => {
                     self.enum_index(context, id, emitter.read(leaf.path), 0, leaf.path)
                 }
                 // `union_tags` stored it, above.
                 LeafKind::Tag { .. } => continue,
-                LeafKind::Value(Codec::Int { .. } | Codec::Float { .. } | Codec::F32 | Codec::F64 { .. })
+                LeafKind::Value(
+                    Encoding::Int { .. } | Encoding::Float { .. } | Encoding::F32 | Encoding::F64 { .. },
+                )
                 | LeafKind::Count { .. }
                 | LeafKind::Rotation { .. }
                 | LeafKind::Unit { .. }
@@ -254,6 +259,7 @@ impl<'a> Writer<'_, '_, 'a> {
                     out.extend(self.store_value(slot, leaf, value, &locals.leaves, context, stores));
                     continue;
                 }
+                LeafKind::Count { .. } if locals.is_count(slot) => continue,
                 LeafKind::Count { min } => {
                     let count = self.count_local(node, slot, locals);
                     ast.minus(ast.name(count), f64::from(min))
@@ -294,24 +300,26 @@ impl<'a> Writer<'_, '_, 'a> {
         stores: Stores,
     ) -> Block<'a> {
         let ast = self.emitter.ast;
-        let LeafKind::Value(codec) = leaf.kind else {
-            panic!("only a value leaf has a codec");
+        let LeafKind::Value(encoding) = leaf.kind else {
+            panic!("only a value leaf has an encoding");
         };
         let bind = |stored| vec![self.bind(slot, locals, stored, stores.predeclared)];
-        match codec {
+        match encoding {
             // Stored with its low word.
-            Codec::F64 { high: true } => Vec::new(),
-            Codec::Bool | Codec::Enum { optional: true, .. } => {
+            Encoding::F64 { high: true } => Vec::new(),
+            Encoding::Bool | Encoding::Enum { optional: true, .. } => {
                 unreachable!("is_stored_early leaves flags and optional enums to early_values")
             }
-            Codec::Int { min, wraps: true, .. } if stores.raw && is_raw_int(leaf) => bind(ast.minus(value, min as f64)),
-            Codec::Int { min, span, wraps } => bind(self.stored_int(min, span, wraps, value)),
-            Codec::Float { min, step, steps } => bind(self.stored_float(min, step, steps, value)),
+            Encoding::Int { min, wraps: true, .. } if stores.raw && is_raw_int(leaf) => {
+                bind(ast.minus(value, min as f64))
+            }
+            Encoding::Int { min, span, wraps } => bind(self.stored_int(min, span, wraps, value)),
+            Encoding::Float { min, step, steps } => bind(self.stored_float(min, step, steps, value)),
             // An enum matched by comparing names is stored early, so this one is looked up.
-            Codec::Enum { id, optional: false } => bind(self.enum_index(context, id, value, 0, leaf.path)),
-            Codec::F32 | Codec::F64 { high: false } if stores.raw => bind(value),
-            Codec::F32 => bind(self.emitter.call(Piece::FloatToBits32, [value])),
-            Codec::F64 { high: false } => {
+            Encoding::Enum { id, optional: false } => bind(self.enum_index(context, id, value, 0, leaf.path)),
+            Encoding::F32 | Encoding::F64 { high: false } if stores.raw => bind(value),
+            Encoding::F32 => bind(self.emitter.call(Piece::FloatToBits32, [value])),
+            Encoding::F64 { high: false } => {
                 let targets = [Target::leaf(locals, slot), Target::leaf(locals, slot + 1)];
                 self.unpack(&targets, self.emitter.call(Piece::FloatToBits64, [value]), locals, stores.predeclared)
             }
@@ -363,6 +371,15 @@ impl<'a> Writer<'_, '_, 'a> {
         self.chain(&names, value, offset, message)
     }
 
+    /// Raises an error unless the value at `path` is the name of an enum's only value.
+    fn check_only_name(&self, context: Context, id: EnumId, path: PathId) -> Stmt<'a> {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let declared = emitter.schema.enumeration(id);
+        let message = format!("Courier: {} is not a name of enum {}", self.place(context, path), declared.name);
+        let only = ast.string(declared.values[0].to_string());
+        when(ast.ne(emitter.read(path), only), vec![self.fail(message)])
+    }
+
     /// `(table[key] or error(message)) + offset`: the index of a name in a large enum or union.
     pub(super) fn look_up(&self, table: Name<'a>, key: ExprId, offset: u32, message: String) -> ExprId {
         let ast = self.emitter.ast;
@@ -386,14 +403,14 @@ impl<'a> Reader<'_, '_, 'a> {
     /// The Luau type of a leaf's local.
     pub(super) fn leaf_type(&self, leaf: &Leaf) -> Cow<'a, str> {
         match leaf.kind {
-            LeafKind::Presence | LeafKind::Changed | LeafKind::ByItem | LeafKind::Value(Codec::Bool) => {
+            LeafKind::Presence | LeafKind::Changed | LeafKind::ByItem | LeafKind::Value(Encoding::Bool) => {
                 "boolean".into()
             }
-            LeafKind::Value(Codec::Enum { id, optional }) => {
+            LeafKind::Value(Encoding::Enum { id, optional }) => {
                 let name: &'a str = &self.emitter.schema.enumeration(id).name;
                 if optional { format!("{name}?").into() } else { name.into() }
             }
-            LeafKind::Value(Codec::Int { .. } | Codec::Float { .. } | Codec::F32 | Codec::F64 { .. })
+            LeafKind::Value(Encoding::Int { .. } | Encoding::Float { .. } | Encoding::F32 | Encoding::F64 { .. })
             | LeafKind::Count { .. }
             | LeafKind::Tag { .. }
             | LeafKind::Rotation { .. }
@@ -407,25 +424,25 @@ impl<'a> Reader<'_, '_, 'a> {
         let ast = self.emitter.ast;
         match leaf.kind {
             LeafKind::Count { min } => ast.plus(stored, f64::from(min)),
-            LeafKind::Value(Codec::Int { min, .. }) => ast.plus(stored, min as f64),
-            LeafKind::Value(Codec::Float { min, step, .. }) => ast.plus(ast.mul(stored, ast.number(step)), min),
-            LeafKind::Value(Codec::Enum { id, optional: false }) => {
+            LeafKind::Value(Encoding::Int { min, .. }) => ast.plus(stored, min as f64),
+            LeafKind::Value(Encoding::Float { min, step, .. }) => ast.plus(ast.mul(stored, ast.number(step)), min),
+            LeafKind::Value(Encoding::Enum { id, optional: false }) => {
                 ast.index(self.enum_names(id), ast.add(stored, ast.number(1)))
             }
-            LeafKind::Value(Codec::Enum { id, optional: true }) => {
+            LeafKind::Value(Encoding::Enum { id, optional: true }) => {
                 let value =
                     ast.if_else(ast.eq(stored, ast.number(0)), ast.nil(), ast.index(self.enum_names(id), stored));
                 ast.cast(value, format!("{}?", self.emitter.schema.enumeration(id).name))
             }
-            LeafKind::Value(Codec::F32) if self.direct(context, leaf).is_some() => stored,
-            LeafKind::Value(Codec::F32) => self.emitter.call(Piece::BitsToFloat32, [stored]),
+            LeafKind::Value(Encoding::F32) if self.direct(context, leaf).is_some() => stored,
+            LeafKind::Value(Encoding::F32) => self.emitter.call(Piece::BitsToFloat32, [stored]),
             LeafKind::Tag { .. }
             | LeafKind::Rotation { .. }
             | LeafKind::Unit { .. }
             | LeafKind::Group { .. }
-            | LeafKind::Value(Codec::F64 { high: false }) => stored,
-            LeafKind::Value(Codec::F64 { high: true }) => panic!("a double's high word is read with its low word"),
-            LeafKind::Presence | LeafKind::Changed | LeafKind::ByItem | LeafKind::Value(Codec::Bool) => {
+            | LeafKind::Value(Encoding::F64 { high: false }) => stored,
+            LeafKind::Value(Encoding::F64 { high: true }) => panic!("a double's high word is read with its low word"),
+            LeafKind::Presence | LeafKind::Changed | LeafKind::ByItem | LeafKind::Value(Encoding::Bool) => {
                 panic!("flags are read with flag_value")
             }
         }
@@ -455,7 +472,7 @@ impl<'a> Reader<'_, '_, 'a> {
             return LeafRead { statements: vec![assign(target, self.flag_value(leaf))], check: None };
         }
         let whole_double = self.direct(context, leaf) == Some(Direct::F64);
-        if matches!(leaf.kind, LeafKind::Value(Codec::F32)) || whole_double {
+        if matches!(leaf.kind, LeafKind::Value(Encoding::F32)) || whole_double {
             let read = assign(target, self.leaf_value(context, leaf, self.extract(context, leaf)));
             return LeafRead { statements: vec![read], check: None };
         }

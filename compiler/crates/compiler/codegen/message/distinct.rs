@@ -6,14 +6,14 @@ use super::read::Reader;
 use super::write::{Context, Writer};
 use crate::codegen::emitter::Emitter;
 use crate::codegen::pieces::Piece;
-use crate::layout::{Codec, Layout, LeafKind, NodeId, PathId, Tail};
+use crate::layout::{Encoding, Layout, LeafKind, NodeId, PathId, Tail};
 use crate::luau::{ExprId, Name, Stmt, TableStyle, assign, local, typed_local, when};
 
 /// Whether `element`, the item of a distinct list or the key of a map, is a float. A float may be
 /// NaN, which a table cannot hold as a key and which is not `==` to itself, so a NaN never
 /// counts as a repeat.
 pub(super) fn can_be_nan(layout: &Layout, element: NodeId) -> bool {
-    let float = |kind| matches!(kind, LeafKind::Value(Codec::F32 | Codec::F64 { .. }));
+    let float = |kind| matches!(kind, LeafKind::Value(Encoding::F32 | Encoding::F64 { .. }));
     matches!(layout.leaves(element).first(), Some(leaf) if float(leaf.kind))
 }
 
@@ -60,19 +60,19 @@ impl<'a> Writer<'_, '_, 'a> {
         let leaf = match layout.leaves(element) {
             [leaf] => leaf,
             // An f64 is two leaves, the words of the one number.
-            [leaf, _] if matches!(leaf.kind, LeafKind::Value(Codec::F64 { .. })) => leaf,
+            [leaf, _] if matches!(leaf.kind, LeafKind::Value(Encoding::F64 { .. })) => leaf,
             _ => panic!("a distinct list's item is one value, an f64 or a string"),
         };
-        let LeafKind::Value(codec) = leaf.kind else { panic!("a distinct list's item has a value") };
-        match codec {
-            Codec::Int { min, span, wraps } => self.stored_int(min, span, wraps, item),
-            Codec::Float { min, step, steps } => self.stored_float(min, step, steps, item),
-            Codec::F32 => {
+        let LeafKind::Value(encoding) = leaf.kind else { panic!("a distinct list's item has a value") };
+        match encoding {
+            Encoding::Int { min, span, wraps } => self.stored_int(min, span, wraps, item),
+            Encoding::Float { min, step, steps } => self.stored_float(min, step, steps, item),
+            Encoding::F32 => {
                 let bits = emitter.call(Piece::FloatToBits32, [item]);
                 ast.if_else(ast.eq(item, ast.number(0)), ast.number(0), bits)
             }
             // A table keys -0 and 0 as one, as a reader compares them.
-            Codec::F64 { .. } | Codec::Bool | Codec::Enum { .. } => item,
+            Encoding::F64 { .. } | Encoding::Bool | Encoding::Enum { .. } => item,
         }
     }
 

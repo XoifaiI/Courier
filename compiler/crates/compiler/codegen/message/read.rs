@@ -22,10 +22,10 @@ use super::values::{LeafRead, LimitRun};
 use super::whole::{Direct, DirectLeaf, axis_of};
 use super::{BITS_PAST_CURSOR, HeadCheck};
 use crate::codegen::emitter::Emitter;
-use crate::codegen::luau_types::SENDER_TYPE;
+use crate::codegen::luau_types::sender_type;
 use crate::codegen::options::{Mode, Storage};
 use crate::codegen::pieces::Piece;
-use crate::layout::{Codec, EventLayout, LeafKind, LeafSlot, NodeId, Shape, ShapeId, Tail};
+use crate::layout::{Encoding, EventLayout, LeafKind, LeafSlot, NodeId, Shape, ShapeId, Tail};
 use crate::luau::builtins::{CFRAME_NEW, ERROR, RSHIFT, VECTOR3_NEW};
 use crate::luau::{
     Block, Branch, CallStyle, Compile, Declaration, Entry, ExprId, Function, Name, Stmt, TableStyle, TypedName, assign,
@@ -81,6 +81,9 @@ pub(super) struct ReadContext<'a> {
     /// The leaves' largest values and the strings' room are not checked here: they were checked
     /// together, or the reader trusts the frame and checks where the strings end later.
     pub(super) checked: bool,
+    /// The head is the only one read in its block, an item's in a loop over a list of items with
+    /// no tails, so its locals may stay in the block: the next head's would shadow them.
+    pub(super) only_head_in_block: bool,
 }
 
 /// The Luau locals of a node being read: one per leaf and one per tail.
@@ -156,7 +159,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
     /// the repeats of a distinct list. A reader checks them all except in the API's client
     /// module, which reads only frames the server sent: the server's writers refuse a count or
     /// length outside its bounds and clamp each number into its range, and no one else can send
-    /// to a client. A codec checks everything, since its frames may come from anywhere. Where
+    /// to a client. A serializer checks everything, since its frames may come from anywhere. Where
     /// the frame ends is checked either way.
     ///
     /// Measured: Bench's 500 strings read 20% faster interpreted without the checks, its State
@@ -338,37 +341,59 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         vectors: &[[LeafSlot; 3]],
         out: &mut Block<'a>,
     ) {
-        out.push(self.declare_leaves(context, node, locals, vectors));
+        let declared = self.declared_leaves(context, node, locals, vectors);
         let segments = read_segments(self.emitter.layout, node);
         let size = if segments.len() > 1 { HeadSize::Segments } else { HeadSize::Whole };
         let mut blocks: Vec<Block<'a>> =
             segments.into_iter().map(|words| self.read_segment(context, node, locals, vectors, words, size)).collect();
+        let constants = self.read_constant_enums(node, &locals.leaves);
+        if !constants.is_empty() {
+            blocks.push(constants);
+        }
         blocks.extend(self.read_groups(context, node, &locals.leaves, size));
         match size {
-            HeadSize::Segments => out.extend(blocks.into_iter().map(Stmt::Do)),
-            HeadSize::Whole => out.push(Stmt::Do(blocks.into_iter().flatten().collect())),
+            HeadSize::Segments => {
+                if !declared.is_empty() {
+                    out.push(Stmt::Declare(declared));
+                }
+                out.extend(blocks.into_iter().map(Stmt::Do));
+            }
+            HeadSize::Whole if context.only_head_in_block => {
+                out.extend(self.emitter.ast.declare_where_assigned(declared, blocks.into_iter().flatten().collect()));
+            }
+            HeadSize::Whole => {
+                if !declared.is_empty() {
+                    out.push(Stmt::Declare(declared));
+                }
+                let body: Block<'a> = blocks.into_iter().flatten().collect();
+                // A head of no values, such as a union of one variant with no fields, reads nothing.
+                if !body.is_empty() {
+                    out.push(Stmt::Do(body));
+                }
+            }
         }
     }
 
-    /// Declares the locals of a node's leaves. A vector read directly has one local, of its
-    /// first axis, and a double read directly one, of its high word.
-    fn declare_leaves(
+    /// The locals of a node's leaves. A vector read directly has one local, of its first axis,
+    /// and a double read directly one, of its high word.
+    fn declared_leaves(
         &self,
         context: ReadContext<'a>,
         node: NodeId,
         locals: &ReadLocals<'a>,
         vectors: &[[LeafSlot; 3]],
-    ) -> Stmt<'a> {
+    ) -> Vec<Declaration<'a>> {
         let leaves = self.emitter.layout.leaves(node);
         let declared = leaves.iter().zip(&locals.leaves).enumerate().filter_map(|(slot, (leaf, name))| {
             match axis_of(vectors, slot) {
                 Some(0) => Some(Declaration::typed(*name, "Vector3")),
                 Some(_) => None,
                 None if self.direct(context, leaf) == Some(Direct::F64) => None,
+                None if leaf.is_constant_tag() => None,
                 None => Some(Declaration::typed(*name, self.leaf_type(leaf))),
             }
         });
-        Stmt::Declare(declared.collect())
+        declared.collect()
     }
 
     /// Reads the leaves that start in some words of a node's head. In a head read in segments,
@@ -407,7 +432,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
                 continue;
             }
             let axis = axis_of(vectors, slot);
-            let is_double_high = matches!(leaf.kind, LeafKind::Value(Codec::F64 { high: true }));
+            let is_double_high = matches!(leaf.kind, LeafKind::Value(Encoding::F64 { high: true }));
             let read = match (axis, self.direct_leaf(context, leaf)) {
                 (Some(_), _) => None,
                 // A double read whole is read at its high word, whose local holds its value.
@@ -528,7 +553,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
                 }
                 Tail::Instance { kind, .. } => self.read_instance(*kind, value, out),
                 Tail::Union { union, tag, variants, optional, .. } => {
-                    let tag_local = locals.leaves[tag.index()];
+                    let tag_local = (!layout.leaf(node, *tag).is_constant()).then(|| locals.leaves[tag.index()]);
                     out.extend(self.read_union(context, *union, tag_local, variants, *optional, value));
                 }
             }
@@ -600,7 +625,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
             parameters.push(TypedName::new(Name::Fixed("InstanceCursor"), "number"));
         }
         if self.from == Side::Client {
-            parameters.push(TypedName::new(Name::Fixed("Sender"), SENDER_TYPE));
+            parameters.push(TypedName::new(Name::Fixed("Sender"), sender_type(self.mode)));
         }
         let name = reader_name(emitter, event);
         let function = Function::new(Compile::Native, parameters, Some("(number, number, number)".into()), body);

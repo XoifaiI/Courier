@@ -8,7 +8,7 @@
 	- Runtime: the child of ReplicatedStorage that holds the library's runtime, if it has one.
 	- Generated: set for a library whose Vendor folder holds a generated Client and Server module,
 	  with how the server's module is called to listen (Net[Test].On or Net[Test].SetCallback).
-	  Adapter.GeneratedFolder wraps it, and the Codec run loads the same folder.
+	  Adapter.GeneratedFolder wraps it, and the Serialize run loads the same folder.
 	A library with no Generated has its own adapter module here, named for it, which says which
 	tests it supports: its Tests list omits the tests it cannot send, and a run skips those.
 

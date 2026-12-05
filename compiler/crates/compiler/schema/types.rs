@@ -341,9 +341,17 @@ impl Declaration {
     }
 }
 
+/// What a function's name is followed by to name the event that carries its reply.
+const REPLY_SUFFIX: &str = "Reply";
+
 /// The name of the event that carries a function's reply.
 pub(super) fn reply_event_name(function: &str) -> String {
-    format!("{function}Reply")
+    format!("{function}{REPLY_SUFFIX}")
+}
+
+/// The function whose reply `event` would carry, by its name alone.
+pub fn replying_function(event: &str) -> Option<&str> {
+    event.strip_suffix(REPLY_SUFFIX)
 }
 
 /// The name of the union a function's reply holds.

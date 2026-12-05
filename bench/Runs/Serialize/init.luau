@@ -1,11 +1,11 @@
 --!strict
 
 --[=[
-	Codec run: how long each code-generating library takes to write and to read one message, and
+	Serialize run: how long each code-generating library takes to write and to read one message, and
 	how many bytes it sends for it, with no remotes and no network. Each library's real client and
 	server modules are loaded together through FakeGame, so a timing covers the library's own Fire,
 	the flush that builds its frame, and the receive loop that decodes it and calls the listener.
-	Courier runs through its codec output, which holds the writers and readers its API calls, so
+	Courier runs through its serializer output, which holds the writers and readers its API calls, so
 	its timing leaves out the API's Fire and dispatch that the other libraries' timings include.
 
 	Each test runs with frames of every size in MESSAGES_PER_FRAME, in payloads from the test's
@@ -18,7 +18,7 @@
 	the same frame, the pool's first payloads, and must deliver every message in it, so a library
 	that drops or refuses messages is reported rather than timed as fast. A warm-up sizes each
 	timing to about TARGET_SECONDS, then each round runs every variant in a shuffled order, and a
-	time is the mean over Config.Codec.Rounds rounds. The mean, not the best round, because a
+	time is the mean over Config.Serialize.Rounds rounds. The mean, not the best round, because a
 	library that allocates pays for collections that fall in some timings and not others, and
 	those are part of its cost. Courier runs twice in each mode; the gap between its two rows is
 	the noise.
@@ -26,8 +26,8 @@
 	The two timing loops carry @native, as servers and Android clients run native code, so they stay.
 	Rows are sorted by the native write plus read time.
 
-	Needs the copies codec.sh writes into vendor/codec. Set Config.Run to "Codec" and press Play;
-	it runs on the server alone and prints the results there.
+	Needs the copies serialize.sh writes into vendor/serialize. Set Config.Run to "Serialize" and
+	press Play; it runs on the server alone and prints the results there.
 --]=]
 
 local Config = require("../Config")
@@ -41,7 +41,7 @@ local TARGET_SECONDS = 0.06
 local MAX_FRAMES = 10000
 local STREAM_BYTES = 4 * 1024 * 1024
 
-type Codec = {
+type Serializer = {
 	Send: { [string]: (Value: any) -> () },
 	Flush: () -> (),
 	Receive: () -> (),
@@ -51,7 +51,7 @@ type Codec = {
 type Variant = {
 	Row: string,
 	Interpreted: boolean,
-	Codec: Codec,
+	Serializer: Serializer,
 }
 
 type Case = {
@@ -70,6 +70,7 @@ type Result = {
 }
 
 local CONTROL_ROW = "Courier (again)"
+local BEFORE_ROW = "Courier (before)"
 local SENDER = { Name = "BenchPlayer" }
 
 local Delivery = {
@@ -87,25 +88,25 @@ local function Deliver(_: any, Value: any)
 end
 
 local function FindCopies(Folder: string): Instance?
-	local Bench = assert(assert(script.Parent, "Bench: Codec has no parent").Parent, "Bench: Runs has no parent")
+	local Bench = assert(assert(script.Parent, "Bench: Serialize has no parent").Parent, "Bench: Runs has no parent")
 	local Vendor = Bench:FindFirstChild("Vendor")
 	if Vendor == nil then
 		return nil
 	end
-	local Codecs = Vendor:FindFirstChild("codec")
-	if Codecs == nil then
+	local Serializers = Vendor:FindFirstChild("serialize")
+	if Serializers == nil then
 		return nil
 	end
-	return Codecs:FindFirstChild(Folder)
+	return Serializers:FindFirstChild(Folder)
 end
 
 local function CopyIn(Folder: Instance, File: string): ModuleScript
 	local Copy = Folder:FindFirstChild(File)
-	assert(Copy and Copy:IsA("ModuleScript"), `missing codec copy: {Folder.Name}/{File}`)
+	assert(Copy and Copy:IsA("ModuleScript"), `missing from vendor/serialize: {Folder.Name}/{File}`)
 	return Copy
 end
 
-local function CourierCodec(Module: any, TestNames: { string }): Codec
+local function CourierSerializer(Module: any, TestNames: { string }): Serializer
 	local Stream = Module.NewStream(STREAM_BYTES)
 	local Frame = buffer.create(0)
 	local Send: { [string]: (Value: any) -> () } = {}
@@ -130,12 +131,12 @@ local function CourierCodec(Module: any, TestNames: { string }): Codec
 	}
 end
 
-local function GeneratedCodec(
+local function GeneratedSerializer(
 	Facts: Libraries.GeneratedFacts,
 	Folder: Instance,
 	Suffix: string,
 	TestNames: { string }
-): Codec
+): Serializer
 	local World = FakeGame.New()
 	local Server = FakeGame.Load(World, "Server", CopyIn(Folder, `Server{Suffix}`))
 	local Client = FakeGame.Load(World, "Client", CopyIn(Folder, `Client{Suffix}`))
@@ -171,10 +172,18 @@ local function LoadVariants(TestNames: { string }): ({ Variant }, { string })
 				continue
 			end
 			for _, Interpreted in { false, true } do
-				local File = if Interpreted then "CodecInterpreted" else "Codec"
-				local Codec = CourierCodec(require(CopyIn(Folder, File)) :: any, TestNames)
-				table.insert(Variants, { Row = "Courier", Interpreted = Interpreted, Codec = Codec })
-				table.insert(Variants, { Row = CONTROL_ROW, Interpreted = Interpreted, Codec = Codec })
+				local File = if Interpreted then "SerializerInterpreted" else "Serializer"
+				local Serializer = CourierSerializer(require(CopyIn(Folder, File)) :: any, TestNames)
+				table.insert(Variants, { Row = "Courier", Interpreted = Interpreted, Serializer = Serializer })
+				table.insert(Variants, { Row = CONTROL_ROW, Interpreted = Interpreted, Serializer = Serializer })
+			end
+			local Before = FindCopies("courier-before")
+			if Before ~= nil and Before:FindFirstChild("Serializer") ~= nil then
+				for _, Interpreted in { false, true } do
+					local File = if Interpreted then "SerializerInterpreted" else "Serializer"
+					local Serializer = CourierSerializer(require(CopyIn(Before, File)) :: any, TestNames)
+					table.insert(Variants, { Row = BEFORE_ROW, Interpreted = Interpreted, Serializer = Serializer })
+				end
 			end
 			continue
 		end
@@ -190,31 +199,31 @@ local function LoadVariants(TestNames: { string }): ({ Variant }, { string })
 		end
 		for _, Interpreted in { false, true } do
 			local Suffix = if Interpreted then "Interpreted" else ""
-			local Ok, Codec = pcall(GeneratedCodec, Facts, Folder, Suffix, TestNames)
+			local Ok, Serializer = pcall(GeneratedSerializer, Facts, Folder, Suffix, TestNames)
 			if not Ok then
-				table.insert(Missing, `{Name} (failed to load: {Codec})`)
+				table.insert(Missing, `{Name} (failed to load: {Serializer})`)
 				break
 			end
-			table.insert(Variants, { Row = Name, Interpreted = Interpreted, Codec = Codec })
+			table.insert(Variants, { Row = Name, Interpreted = Interpreted, Serializer = Serializer })
 		end
 	end
 	return Variants, Missing
 end
 
-local function SendFrame(Codec: Codec, Send: (Value: any) -> (), Pool: { any }, First: number, Last: number)
+local function SendFrame(Serializer: Serializer, Send: (Value: any) -> (), Pool: { any }, First: number, Last: number)
 	for Index = First, Last do
 		Send(Pool[Index])
 	end
-	Codec.Flush()
+	Serializer.Flush()
 end
 
-local function CheckFrame(Codec: Codec, Send: (Value: any) -> (), Pool: { any }, First: number, Last: number): string?
+local function CheckFrame(Serializer: Serializer, Send: (Value: any) -> (), Pool: { any }, First: number, Last: number): string?
 	table.clear(Delivery.Kept)
 	Delivery.Count = 0
 	Delivery.Keeping = true
 	local Ok, Problem = pcall(function()
-		SendFrame(Codec, Send, Pool, First, Last)
-		Codec.Receive()
+		SendFrame(Serializer, Send, Pool, First, Last)
+		Serializer.Receive()
 	end)
 	Delivery.Keeping = false
 	if not Ok then
@@ -233,32 +242,32 @@ local function CheckFrame(Codec: Codec, Send: (Value: any) -> (), Pool: { any },
 	return nil
 end
 
-local function Check(Codec: Codec, Case: Case, Pool: { any }): (string?, number)
-	local Send = Codec.Send[Case.Test]
+local function Check(Serializer: Serializer, Case: Case, Pool: { any }): (string?, number)
+	local Send = Serializer.Send[Case.Test]
 	local Bytes = 0
 	for First = 1, #Pool, Case.Messages do
-		local Problem = CheckFrame(Codec, Send, Pool, First, math.min(First + Case.Messages - 1, #Pool))
+		local Problem = CheckFrame(Serializer, Send, Pool, First, math.min(First + Case.Messages - 1, #Pool))
 		if Problem then
 			return Problem, 0
 		end
-		Bytes += Codec.FrameBytes()
+		Bytes += Serializer.FrameBytes()
 	end
 	return nil, Bytes / #Pool
 end
 
-local function SendReadFrame(Codec: Codec, Case: Case, Pool: { any })
-	SendFrame(Codec, Codec.Send[Case.Test], Pool, 1, Case.Messages)
+local function SendReadFrame(Serializer: Serializer, Case: Case, Pool: { any })
+	SendFrame(Serializer, Serializer.Send[Case.Test], Pool, 1, Case.Messages)
 end
 
 @native
 local function TimeWrite(
-	Codec: Codec,
+	Serializer: Serializer,
 	Send: (Value: any) -> (),
 	Pool: { any },
 	Messages: number,
 	Frames: number
 ): number
-	local Flush = Codec.Flush
+	local Flush = Serializer.Flush
 	local PoolSize = #Pool
 	local Next = 0
 	local Start = os.clock()
@@ -276,8 +285,8 @@ local function TimeWrite(
 end
 
 @native
-local function TimeRead(Codec: Codec, Frames: number): number
-	local Receive = Codec.Receive
+local function TimeRead(Serializer: Serializer, Frames: number): number
+	local Receive = Serializer.Receive
 	local Start = os.clock()
 	for _ = 1, Frames do
 		Receive()
@@ -289,25 +298,25 @@ local function FramesFor(SecondsPerFrame: number): number
 	return math.clamp(math.ceil(TARGET_SECONDS / SecondsPerFrame), 1, MAX_FRAMES)
 end
 
-local function WarmUp(Codec: Codec, Case: Case, Pool: { any }, Result: Result): string?
-	local Problem, Bytes = Check(Codec, Case, Pool)
+local function WarmUp(Serializer: Serializer, Case: Case, Pool: { any }, Result: Result): string?
+	local Problem, Bytes = Check(Serializer, Case, Pool)
 	if Problem then
 		return Problem
 	end
 	Result.Bytes = Bytes
-	local Send = Codec.Send[Case.Test]
-	Result.WriteFrames = FramesFor(TimeWrite(Codec, Send, Pool, Case.Messages, 1))
-	SendReadFrame(Codec, Case, Pool)
-	Result.ReadFrames = FramesFor(TimeRead(Codec, 1))
+	local Send = Serializer.Send[Case.Test]
+	Result.WriteFrames = FramesFor(TimeWrite(Serializer, Send, Pool, Case.Messages, 1))
+	SendReadFrame(Serializer, Case, Pool)
+	Result.ReadFrames = FramesFor(TimeRead(Serializer, 1))
 	return nil
 end
 
-local function Measure(Codec: Codec, Case: Case, Pool: { any }, Result: Result): string?
-	local Write = TimeWrite(Codec, Codec.Send[Case.Test], Pool, Case.Messages, Result.WriteFrames)
+local function Measure(Serializer: Serializer, Case: Case, Pool: { any }, Result: Result): string?
+	local Write = TimeWrite(Serializer, Serializer.Send[Case.Test], Pool, Case.Messages, Result.WriteFrames)
 
-	SendReadFrame(Codec, Case, Pool)
+	SendReadFrame(Serializer, Case, Pool)
 	Delivery.Count = 0
-	local Read = TimeRead(Codec, Result.ReadFrames)
+	local Read = TimeRead(Serializer, Result.ReadFrames)
 	local Expected = Result.ReadFrames * Case.Messages
 	if Delivery.Count ~= Expected then
 		return `delivered {Delivery.Count} of {Expected} while timed`
@@ -336,7 +345,7 @@ end
 
 local function Report(Cases: { Case }, Variants: { Variant }, Results: { { Result } }, Missing: { string })
 	local Out: { string } = {
-		`{Config.Codec.Rounds} rounds, times in µs per message, the mean of the rounds`,
+		`{Config.Serialize.Rounds} rounds, times in µs per message, the mean of the rounds`,
 	}
 	if #Missing > 0 then
 		table.insert(Out, `Left out: {table.concat(Missing, ", ")}`)
@@ -396,7 +405,7 @@ local function Report(Cases: { Case }, Variants: { Variant }, Results: { { Resul
 		end
 		table.insert(Out, Rendered.Text())
 	end
-	Harness.Print("Codec results", table.concat(Out, "\n\n"))
+	Harness.Print("Serialize results", table.concat(Out, "\n\n"))
 end
 
 local function Server()
@@ -426,7 +435,7 @@ local function Server()
 				Problem = nil,
 			}
 			Row[Index] = Result
-			local Ok, Problem = pcall(WarmUp, Variant.Codec, Case, Pool, Result)
+			local Ok, Problem = pcall(WarmUp, Variant.Serializer, Case, Pool, Result)
 			Result.Problem = if Ok then Problem else `failed: {Problem}`
 			task.wait()
 		end
@@ -436,8 +445,8 @@ local function Server()
 	for Index in Variants do
 		table.insert(Order, Index)
 	end
-	for Round = 1, Config.Codec.Rounds do
-		print(`Bench: codec round {Round} of {Config.Codec.Rounds}`)
+	for Round = 1, Config.Serialize.Rounds do
+		print(`Bench: serialize round {Round} of {Config.Serialize.Rounds}`)
 		for CaseIndex, Case in Cases do
 			local Pool = Tests.Pools[Case.Test]
 			for _, Index in Harness.Shuffled(Order, Round * 1000 + CaseIndex) do
@@ -445,7 +454,7 @@ local function Server()
 				if Result.Problem then
 					continue
 				end
-				local Ok, Problem = pcall(Measure, Variants[Index].Codec, Case, Pool, Result)
+				local Ok, Problem = pcall(Measure, Variants[Index].Serializer, Case, Pool, Result)
 				Result.Problem = if Ok then Problem else `failed: {Problem}`
 				task.wait()
 			end

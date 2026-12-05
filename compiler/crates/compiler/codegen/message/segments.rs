@@ -11,7 +11,7 @@ use std::ops::Range;
 
 use super::values::{CFrameAxis, cframe_axes, is_stored_early};
 use super::write::{Writer, local_number};
-use crate::layout::{Codec, Layout, LeafKind, NodeId, SEGMENT_WORDS, word_of};
+use crate::layout::{Encoding, Layout, LeafKind, NodeId, SEGMENT_WORDS, word_of};
 use crate::luau::limits::MAX_LOCALS;
 use crate::luau::{Block, ExprId, Name, Stmt, assign};
 
@@ -177,7 +177,9 @@ impl<'a> Writer<'_, '_, 'a> {
         for (slot, leaf) in leaves.iter().enumerate() {
             match leaf.kind {
                 LeafKind::Rotation { part, .. } if part > 0 => atoms[slot] = slot - part as usize,
-                LeafKind::Value(Codec::F64 { high: true }) | LeafKind::Unit { part: 1, .. } => atoms[slot] = slot - 1,
+                LeafKind::Value(Encoding::F64 { high: true }) | LeafKind::Unit { part: 1, .. } => {
+                    atoms[slot] = slot - 1
+                }
                 LeafKind::Rotation { .. }
                 | LeafKind::Unit { .. }
                 | LeafKind::Value(_)

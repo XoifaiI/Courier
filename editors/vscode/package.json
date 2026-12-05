@@ -27,6 +27,16 @@
 	],
 	"main": "./dist/extension.js",
 	"activationEvents": [],
+	"capabilities": {
+		"virtualWorkspaces": false,
+		"untrustedWorkspaces": {
+			"supported": "limited",
+			"description": "In a folder you have not trusted, Courier ignores a courier.path the folder sets, so opening it cannot run a program it chose.",
+			"restrictedConfigurations": [
+				"courier.path"
+			]
+		}
+	},
 	"contributes": {
 		"languages": [
 			{
@@ -54,6 +64,7 @@
 				"courier.path": {
 					"type": "string",
 					"default": "courier",
+					"scope": "machine-overridable",
 					"description": "The courier compiler to run as `courier lsp`; a name on PATH, as Rokit installs it, or a full path."
 				},
 				"courier.compileOnSave": {

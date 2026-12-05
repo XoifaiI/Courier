@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Vendors every library the bench compares, at pinned versions, into vendor/ (git-ignored), with
-# the limits the bench needs raised, compiles each code generator's schema from schemas/, then
-# runs codec.sh for the Codec run. Needs git, gh, curl and unzip, and Courier's release build.
-# It downloads the Windows builds of Blink and Zap, so it runs on Windows only.
+# Vendors every library the bench compares, at pinned versions, into vendor/ (git-ignored), with the
+# limits the bench needs raised, compiles each code generator's schema from schemas/, then runs
+# serialize.sh for the Serialize run. Needs git, gh, curl and unzip, and Courier's release build. It
+# downloads the Windows builds of Blink and Zap, so it runs on Windows only.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -119,4 +119,4 @@ cp "$WORK/netray/LICENSE" vendor/netraycompile.LICENSE
 
 ../compiler/target/release/courier.exe --runtime 'game:GetService("ReplicatedStorage"):WaitForChild("Courier")' schemas/Bench.courier vendor/net
 
-bash codec.sh
+bash serialize.sh

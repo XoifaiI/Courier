@@ -58,12 +58,15 @@ pub const HEADER_WORDS: [(&str, u32); 6] = [
 ];
 
 /// The largest frame whose scratch buffer a reader keeps for the next frame. A larger frame's
-/// is dropped, and the next frame makes one of its own size: a single frame of 2 MB would
-/// otherwise keep 2 MB alive. The buffer doubles as it grows, so a kept one is at most twice
-/// this. The frame's length is tested, not the buffer's.
+/// is dropped, and the next frame makes one of its own size, so one huge frame cannot keep huge
+/// memory alive. The buffer doubles as it grows, so a kept one is at most twice this: 2 MB, once
+/// per module. An API module never reads a frame over `Config.MaxFrameBytes` (64 KB unless a game
+/// raises it); a serializer has no such limit. The frame's length is tested, not the buffer's.
 ///
-/// Measured: `buffer.len` added 12 ns to every frame.
-pub(crate) const KEPT_SCRATCH_FRAME: u32 = 65536;
+/// Measured in Studio: kept up to 64 KB, every larger frame paid for a new buffer, and native
+/// reads of 77 KB frames of vectors took 2.1 us a message against 1.2 us with 1 MB kept.
+/// `buffer.len` in place of the frame's length added 12 ns to every frame.
+pub(crate) const KEPT_SCRATCH_FRAME: u32 = 1_048_576;
 
 /// The runtime's position of a remote's stream in a player's streams, and in the client's.
 pub(crate) fn stream_position(remote: Remote) -> u32 {

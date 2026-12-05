@@ -2,7 +2,7 @@
 
 --[=[
 	Bench client: starts the client half of the run Config.Run names, which sends what the server
-	measures. A run with no Client function, such as Codec, has nothing to do here.
+	measures. A run with no Client function, such as Serialize, has nothing to do here.
 --]=]
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")

@@ -1,28 +1,31 @@
 //! Compiling a unit's schemas and writing what the compiler generates: a module folder, with the
-//! runtime beside it when it is bundled, or one codec file.
+//! runtime beside it when it is bundled, or one serializer file.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use courier_compiler::codegen::{File, Generated, Options, Runtime};
+use courier_compiler::codegen::{File, Generated, MADE_BY, Options, Runtime};
 use courier_compiler::schema::SchemaFailure;
 
 use crate::command::Target;
 use crate::error::Error;
-use crate::schemas::{Source, file_name, file_names, tidy_path, units};
+use crate::schemas::{Source, file_name, file_names, read_schema, tidy_path, units};
 
 /// The runtime written beside a module whose runtime is `Runtime::Bundled`, as paths inside the
 /// module folder.
-const BUNDLED_RUNTIME: [(&str, &str); 4] = [
+const BUNDLED_RUNTIME: [(&str, &str); 5] = [
     ("Courier/init.luau", include_str!("../../src/init.luau")),
     ("Courier/Event.luau", include_str!("../../src/Event.luau")),
     ("Courier/Future.luau", include_str!("../../src/Future.luau")),
     ("Courier/Runner.luau", include_str!("../../src/Runner.luau")),
+    ("Courier/Timeouts.luau", include_str!("../../src/Timeouts.luau")),
 ];
 
-/// A line in every init.luau Courier writes. An init.luau without it was written by someone
-/// else, and is never overwritten.
-const GENERATED_INIT_MARKER: &str = "require(\"@self/Server\")";
+/// How a generated side's module starts the line that requires its runtime.
+const REQUIRE_RUNTIME: &str = "local Courier = require(";
+
+/// What that line requires when the runtime is bundled beside the module.
+const BUNDLED_REQUIRE: &str = "\"./Courier\"";
 
 /// Line `line` of `source`, with a `^` under `column` on the line below. `column` counts bytes
 /// from 1, as compiler spans do; one past the line's end, or inside a character, puts the caret
@@ -52,12 +55,26 @@ fn write_if_changed(path: &Path, text: &str) -> Result<(), Error> {
     std::fs::write(path, text).map_err(failed)
 }
 
+/// Whether the file at `path` exists and was not written by Courier, which never writes over one.
+/// A file that cannot be read is theirs: Courier cannot tell that it wrote it.
+fn is_theirs(path: &Path) -> bool {
+    match std::fs::read(path) {
+        Ok(bytes) => !bytes.windows(MADE_BY.len()).any(|window| window == MADE_BY.as_bytes()),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 /// Writes a module's files into the folder `output`, and the runtime beside them when it is
-/// bundled.
+/// bundled, unless a file of the module's is already there and was not written by Courier. An
+/// init.luau Courier wrote, which picked a side's module before a game required each side's
+/// itself, is removed; any other init.luau is left alone.
 fn write_module(output: &Path, files: &[File], runtime: &Runtime) -> Result<(), Error> {
+    if let Some(theirs) = files.iter().map(|file| output.join(file.path)).find(|path| is_theirs(path)) {
+        return Err(Error::NotOurs { path: theirs });
+    }
     let init = output.join("init.luau");
-    if std::fs::read_to_string(&init).is_ok_and(|text| !text.contains(GENERATED_INIT_MARKER)) {
-        return Err(Error::NotOurs { path: init });
+    if init.exists() && !is_theirs(&init) {
+        std::fs::remove_file(&init).map_err(|source| Error::Remove { path: init.clone(), source })?;
     }
     for file in files {
         write_if_changed(&output.join(file.path), &file.text)?;
@@ -73,11 +90,27 @@ fn write_module(output: &Path, files: &[File], runtime: &Runtime) -> Result<(), 
     Ok(())
 }
 
+/// The runtime the module in `folder` was built with, read from the line that requires it in
+/// either side's file: the expression `--runtime` gave, or `Runtime::Bundled` when the module
+/// bundles it, there is no module yet, or the line was edited out of the shape Courier writes.
+pub(crate) fn runtime_in(folder: &Path) -> Runtime {
+    for side in ["Server.luau", "Client.luau"] {
+        let Ok(text) = std::fs::read_to_string(folder.join(side)) else { continue };
+        let Some(line) = text.lines().find(|line| line.starts_with(REQUIRE_RUNTIME)) else { continue };
+        let expression = line[REQUIRE_RUNTIME.len()..].strip_suffix(')').unwrap_or_default();
+        return match expression {
+            "" | BUNDLED_REQUIRE => Runtime::Bundled,
+            _ => Runtime::Expression(expression.to_string()),
+        };
+    }
+    Runtime::Bundled
+}
+
 /// Reads each schema.
 fn read_sources(schemas: &[PathBuf]) -> Result<Vec<Source>, Error> {
     let mut sources = Vec::with_capacity(schemas.len());
     for path in schemas {
-        let text = std::fs::read_to_string(path).map_err(|source| Error::Read { path: path.clone(), source })?;
+        let text = read_schema(path).map_err(|source| Error::Read { path: path.clone(), source })?;
         sources.push(Source { name: file_name(path), text });
     }
     Ok(sources)
@@ -86,11 +119,11 @@ fn read_sources(schemas: &[PathBuf]) -> Result<Vec<Source>, Error> {
 /// A schema that does not parse, named by its file, with the line it fails on.
 fn schema_error(schemas: &[PathBuf], sources: &[Source], problem: SchemaFailure) -> Error {
     let file = problem.span.file as usize;
-    let excerpt = excerpt(&sources[file].text, problem.span.line, problem.span.column);
-    Error::Schema { schema: tidy_path(&schemas[file]).display().to_string(), problem, excerpt }
+    let lines = excerpt(&sources[file].text, problem.span.line, problem.span.column);
+    Error::Schema { schema: tidy_path(&schemas[file]).display().to_string(), problem, excerpt: lines }
 }
 
-/// Compiles one unit's schemas into `output`: a module folder, or with `Mode::Codec` one file.
+/// Compiles one unit's schemas into `output`: a module folder, or with `Mode::Serializer` one file.
 pub(crate) fn compile(options: &Options, schemas: &[PathBuf], output: &Path) -> Result<(), Error> {
     let sources = read_sources(schemas)?;
     let files: Vec<_> = sources.iter().map(Source::file).collect();
@@ -99,7 +132,8 @@ pub(crate) fn compile(options: &Options, schemas: &[PathBuf], output: &Path) -> 
     let generated = courier_compiler::compile_schema(&schema, options)
         .map_err(|problem| Error::Compile { folder: tidy_path(output).display().to_string(), problem })?;
     match generated {
-        Generated::Codec(text) => write_if_changed(output, &text),
+        Generated::Serializer(_) if is_theirs(output) => Err(Error::NotOurs { path: output.to_path_buf() }),
+        Generated::Serializer(text) => write_if_changed(output, &text),
         Generated::Module(files) => write_module(output, &files, &options.runtime),
     }
 }
@@ -136,23 +170,62 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_module_courier_wrote_is_written_again_and_others_are_left_alone() {
+    fn courier_writes_over_its_own_files_and_leaves_others_alone() {
         let root = std::env::temp_dir().join(format!("courier-generate-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let (ours, theirs) = (root.join("Ours"), root.join("Theirs"));
-        for folder in [&ours, &theirs] {
+        let [ours, theirs, their_init, their_bytes] =
+            ["Ours", "Theirs", "TheirInit", "TheirBytes"].map(|name| root.join(name));
+        for folder in [&ours, &theirs, &their_init, &their_bytes] {
             std::fs::create_dir_all(folder).expect("the folder is made");
         }
-        let init = "local Server = require(\"@self/Server\")\n";
-        std::fs::write(ours.join("init.luau"), format!("-- an older build\n{init}")).expect("written");
-        std::fs::write(theirs.join("init.luau"), "return {}\n").expect("written");
-        let files = [File { path: "init.luau", text: init.into() }];
+        let write = |path: PathBuf, text: &[u8]| std::fs::write(path, text).expect("written");
+        let read = |path: PathBuf| std::fs::read(path).expect("read");
+        write(ours.join("Server.luau"), format!("-- {MADE_BY}\nreturn 1\n").as_bytes());
+        write(ours.join("init.luau"), format!("-- {MADE_BY}\nreturn require(\"@self/Server\")\n").as_bytes());
+        write(theirs.join("Server.luau"), b"return {}\n");
+        write(their_init.join("init.luau"), b"return {}\n");
+        // Not UTF-8: a file Courier did not write, whatever its bytes.
+        let their_text = b"return \"\xff\"\n";
+        write(their_bytes.join("Server.luau"), their_text);
+        write(their_bytes.join("init.luau"), their_text);
+        let server = format!("-- {MADE_BY}\nreturn 2\n");
+        let files = [File { path: "Server.luau", text: server.clone() }];
         let runtime = Runtime::Expression("nil".into());
 
         write_module(&ours, &files, &runtime).expect("a module Courier wrote is written again");
-        assert_eq!(std::fs::read_to_string(ours.join("init.luau")).expect("read"), init);
+        assert_eq!(read(ours.join("Server.luau")), server.as_bytes());
+        assert!(!ours.join("init.luau").exists(), "the init.luau Courier wrote is removed");
+
         assert!(matches!(write_module(&theirs, &files, &runtime), Err(Error::NotOurs { .. })));
-        assert_eq!(std::fs::read_to_string(theirs.join("init.luau")).expect("read"), "return {}\n");
+        assert_eq!(read(theirs.join("Server.luau")), b"return {}\n");
+
+        write_module(&their_init, &files, &runtime).expect("a folder with its own init.luau is written");
+        assert_eq!(read(their_init.join("init.luau")), b"return {}\n");
+
+        assert!(matches!(write_module(&their_bytes, &files, &runtime), Err(Error::NotOurs { .. })));
+        assert_eq!(read(their_bytes.join("Server.luau")), their_text, "a file that is not UTF-8 is kept");
+        assert_eq!(read(their_bytes.join("init.luau")), their_text);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_modules_runtime_is_read_back_from_what_it_requires() {
+        let root = std::env::temp_dir().join(format!("courier-runtime-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let schema = root.join("Net").join("Net.courier");
+        std::fs::create_dir_all(schema.parent().expect("a folder")).expect("the folder is made");
+        std::fs::write(&schema, "event Hit from Client { Damage: u8 }\n").expect("written");
+        let folder = schema.parent().expect("a folder").to_path_buf();
+        assert_eq!(runtime_in(&folder), Runtime::Bundled, "a folder with no module");
+
+        let expression = "game:GetService(\"ReplicatedStorage\"):WaitForChild(\"Courier\")".to_string();
+        let built = Options { mode: courier_compiler::codegen::Mode::Api, runtime: Runtime::Expression(expression) };
+        compile(&built, std::slice::from_ref(&schema), &folder).expect("it compiles");
+        assert_eq!(runtime_in(&folder), built.runtime);
+
+        let bundled = Options { mode: courier_compiler::codegen::Mode::Api, runtime: Runtime::Bundled };
+        compile(&bundled, std::slice::from_ref(&schema), &folder).expect("it compiles");
+        assert_eq!(runtime_in(&folder), Runtime::Bundled);
         let _ = std::fs::remove_dir_all(&root);
     }
 

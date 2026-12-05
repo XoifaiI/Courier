@@ -2,11 +2,13 @@
 
 --[=[
 	Courier: fires and listens for each test through Courier, for the Throughput and Attack runs.
-	It raises Config.MaxFrameBytes to BENCH_MAX_FRAME_BYTES before the generated module is
+	It raises Config.MaxFrameBytes to BENCH_MAX_FRAME_BYTES before the side's generated module is
 	required, so the Attack run meets Courier with a larger frame limit than its default.
 
 	Return type: the Courier Library
 --]=]
+
+local RunService = game:GetService("RunService")
 
 local Adapter = require("./Adapter")
 local Libraries = require("../Libraries")
@@ -18,4 +20,5 @@ assert(Runtime:IsA("ModuleScript"), "Bench: the Courier runtime is not a module"
 local Config = (require(Runtime) :: any).Config
 Config.MaxFrameBytes = BENCH_MAX_FRAME_BYTES
 
-return Adapter.Generated(require("../Vendor/net"), "On")
+local Net = if RunService:IsServer() then require("../Vendor/net/Server") else require("../Vendor/net/Client")
+return Adapter.Generated(Net :: any, "On")

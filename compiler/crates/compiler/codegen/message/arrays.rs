@@ -26,7 +26,7 @@ use super::whole::{Direct, DirectLeaf};
 use super::write::{Context, Writer};
 use super::{BITS_PAST_CURSOR, HeadCheck};
 use crate::codegen::emitter::Binding;
-use crate::layout::{BytesKind, Chunk, Codec, Count, Layout, LeafKind, NodeId, PathId, Tail};
+use crate::layout::{BytesKind, Chunk, Count, Encoding, Layout, LeafKind, NodeId, PathId, Tail};
 use crate::luau::builtins::{RSHIFT, TABLE_CREATE};
 use crate::luau::{BinOp, Block, Entry, ExprId, Name, Stmt, TableStyle, assign, increase, local, when};
 use crate::schema::{ListForm, Side};
@@ -336,7 +336,7 @@ impl<'a> Reader<'_, '_, 'a> {
             has_fixed_head(layout, *node)
                 && layout.groups(*node).is_empty()
                 && layout.leaves(*node).iter().all(|leaf| {
-                    leaf.is_placed() && !matches!(leaf.kind, LeafKind::Value(Codec::F32 | Codec::F64 { .. }))
+                    leaf.is_placed() && !matches!(leaf.kind, LeafKind::Value(Encoding::F32 | Encoding::F64 { .. }))
                 })
         })
     }
@@ -426,10 +426,12 @@ impl<'a> Reader<'_, '_, 'a> {
     ) -> Option<(Stmt<'a>, ExprId)> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let per_word = self.items_per_word(&[element]);
-        let [Tail::Bytes { count: Count::Head { leaf: slot, .. }, kind, .. }] = emitter.layout.tails(element) else {
+        let [Tail::Bytes { path, count: Count::Head { leaf: slot, .. }, kind }] = emitter.layout.tails(element) else {
             return None;
         };
-        let head_end = items.head_end.filter(|_| per_word > 1 && slot.0 == 0)?;
+        // An item that is a struct of one string is a table, not the string.
+        let is_bytes = *path == emitter.layout.node(element).base;
+        let head_end = items.head_end.filter(|_| is_bytes && per_word > 1 && slot.0 == 0)?;
         let leaf = emitter.layout.leaves(element)[0];
         let word = emitter.temp('I');
         let mut body = self.load_head(items, element, FirstWord::Load);
@@ -550,10 +552,12 @@ impl<'a> Reader<'_, '_, 'a> {
     ) -> Block<'a> {
         let check = reading.heads.check();
         let mut body = Vec::new();
+        let context =
+            ReadContext { only_head_in_block: self.emitter.layout.tails(element).is_empty(), ..reading.context };
         if let Some(columns) = columns {
-            self.read_into_columns(reading.context, element, check, columns, position, &mut body);
+            self.read_into_columns(context, element, check, columns, position, &mut body);
         } else {
-            let value = self.node_read(reading.context, element, check, None, &mut body);
+            let value = self.node_read(context, element, check, None, &mut body);
             body.extend(self.store_item(element, value, list, position, out));
         }
         body

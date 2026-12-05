@@ -14,7 +14,7 @@ use super::numbers::{bits_for, float_steps, mask, rotation_steps, unit_steps};
 use super::order::{MAX_ARRANGED_BITS, arrange};
 use super::packing::{Chunk, group_bits, groups};
 use super::types::{
-    BytesKind, Channel, Codec, Count, Digit, EventLayout, Group, GroupId, InstanceKind, Layout, Leaf, LeafKind,
+    BytesKind, Channel, Count, Digit, Encoding, EventLayout, Group, GroupId, InstanceKind, Layout, Leaf, LeafKind,
     LeafSlot, MAX_LEAF_BITS, Node, NodeId, Path, PathId, Remote, SORTED_K_BITS, Shape, ShapeField, ShapeId, Tail,
     TailSlot,
 };
@@ -279,8 +279,16 @@ impl<'a> Builder<'a> {
     }
 
     /// Adds a leaf wide enough for `0..=max`. A reader refuses a value above `max` when the
-    /// leaf's bits could hold more (`Leaf::check_max`).
+    /// leaf's bits could hold more (`Leaf::check_max`). An enum or union that is not optional and
+    /// has one name gets a constant leaf of no bits: there is nothing to send.
     fn leaf(&mut self, kind: LeafKind, max: u64, path: PathId) -> Result<LeafSlot, LayoutFailure> {
+        let never_nil_name = matches!(
+            kind,
+            LeafKind::Tag { optional: false, .. } | LeafKind::Value(Encoding::Enum { optional: false, .. })
+        );
+        if max == 0 && never_nil_name {
+            return Ok(LeafSlot::push(&mut self.current().leaves, Leaf::constant(kind, path)));
+        }
         let bits = bits_for(max);
         if bits > MAX_LEAF_BITS {
             return Err(self.fail(LayoutError::LeafTooWide(bits)));
@@ -451,13 +459,14 @@ impl<'a> Builder<'a> {
         Ok(self.shape(Shape::Struct(start..self.layout.shape_fields.len() as u32)))
     }
 
-    /// A vector's three axes, each a leaf of `codec` up to `max`, is_delta_field together on the wire.
-    fn axes(&mut self, codec: Codec, max: u64, path: PathId) -> Result<[LeafSlot; 3], LayoutFailure> {
+    /// A vector's three axes, each a leaf of `encoding` up to `max`, is_delta_field together on the
+    /// wire.
+    fn axes(&mut self, encoding: Encoding, max: u64, path: PathId) -> Result<[LeafSlot; 3], LayoutFailure> {
         let first = self.current().leaves.len();
         let mut axes = [LeafSlot(0); 3];
         for (slot, axis) in axes.iter_mut().zip(["X", "Y", "Z"]) {
             let axis_path = self.path(Some(path), Some(axis));
-            *slot = self.leaf(LeafKind::Value(codec), max, axis_path)?;
+            *slot = self.leaf(LeafKind::Value(encoding), max, axis_path)?;
         }
         self.current().vectors.push(first..first + 3);
         Ok(axes)
@@ -466,7 +475,7 @@ impl<'a> Builder<'a> {
     /// The axes of a quantized vector, or of a CFrame's position.
     fn quantized_axes(&mut self, min: f64, max: f64, step: f64, path: PathId) -> Result<[LeafSlot; 3], LayoutFailure> {
         let steps = float_steps(min, max, step);
-        self.axes(Codec::Float { min, step, steps }, steps, path)
+        self.axes(Encoding::Float { min, step, steps }, steps, path)
     }
 
     /// A map's key or value, as a node of its own.
@@ -528,34 +537,34 @@ impl<'a> Builder<'a> {
     /// Lays out a value of `ty` in the open node and returns its shape.
     fn add(&mut self, ty: TypeId, path: PathId) -> Result<ShapeId, LayoutFailure> {
         let schema = self.schema;
-        let value_leaf = |builder: &mut Self, codec: Codec, max: u64| -> Result<ShapeId, LayoutFailure> {
-            let slot = builder.leaf(LeafKind::Value(codec), max, path)?;
+        let value_leaf = |builder: &mut Self, encoding: Encoding, max: u64| -> Result<ShapeId, LayoutFailure> {
+            let slot = builder.leaf(LeafKind::Value(encoding), max, path)?;
             Ok(builder.shape(Shape::Leaf(slot)))
         };
         match schema.ty(ty) {
-            Type::Bool => value_leaf(self, Codec::Bool, 1),
+            Type::Bool => value_leaf(self, Encoding::Bool, 1),
             &Type::Int { min, max, wraps } => {
                 let span = (max - min) as u64;
-                value_leaf(self, Codec::Int { min, span, wraps }, span)
+                value_leaf(self, Encoding::Int { min, span, wraps }, span)
             }
             &Type::Float { min, max, step } => {
                 let steps = float_steps(min, max, step);
-                value_leaf(self, Codec::Float { min, step, steps }, steps)
+                value_leaf(self, Encoding::Float { min, step, steps }, steps)
             }
             &Type::Vector { min, max, step } => {
                 let axes = self.quantized_axes(min, max, step, path)?;
                 Ok(self.shape(Shape::Vector(axes)))
             }
             Type::Real { .. } | Type::RealVector if self.align_floats => self.aligned(ty, path),
-            Type::Real { wide: false } => value_leaf(self, Codec::F32, u64::from(u32::MAX)),
+            Type::Real { wide: false } => value_leaf(self, Encoding::F32, u64::from(u32::MAX)),
             // The low word, then the high word, whose leaf stands for the whole value.
             Type::Real { wide: true } => {
-                self.leaf(LeafKind::Value(Codec::F64 { high: false }), u64::from(u32::MAX), path)?;
-                let high = self.leaf(LeafKind::Value(Codec::F64 { high: true }), u64::from(u32::MAX), path)?;
+                self.leaf(LeafKind::Value(Encoding::F64 { high: false }), u64::from(u32::MAX), path)?;
+                let high = self.leaf(LeafKind::Value(Encoding::F64 { high: true }), u64::from(u32::MAX), path)?;
                 Ok(self.shape(Shape::Leaf(high)))
             }
             Type::RealVector => {
-                let axes = self.axes(Codec::F32, u64::from(u32::MAX), path)?;
+                let axes = self.axes(Encoding::F32, u64::from(u32::MAX), path)?;
                 Ok(self.shape(Shape::Vector(axes)))
             }
             &Type::Map { key, value, bounds } => self.map(key, value, bounds, path),
@@ -567,7 +576,7 @@ impl<'a> Builder<'a> {
             }
             &Type::Enum(id) => {
                 let largest = largest_tag(schema.enumeration(id).values.len(), false);
-                value_leaf(self, Codec::Enum { id, optional: false }, largest)
+                value_leaf(self, Encoding::Enum { id, optional: false }, largest)
             }
             &Type::Union(id) => self.union(id, false, path),
             &Type::Struct(id) => self.fields(&schema.structure(id).fields, path),
@@ -589,7 +598,7 @@ impl<'a> Builder<'a> {
         match *self.schema.ty(inner) {
             Type::Enum(id) => {
                 let largest = largest_tag(self.schema.enumeration(id).values.len(), true);
-                let slot = self.leaf(LeafKind::Value(Codec::Enum { id, optional: true }), largest, path)?;
+                let slot = self.leaf(LeafKind::Value(Encoding::Enum { id, optional: true }), largest, path)?;
                 Ok(self.shape(Shape::Leaf(slot)))
             }
             Type::Union(id) => self.union(id, true, path),
@@ -632,10 +641,6 @@ impl<'a> Builder<'a> {
         let base = self.path(None, None);
         let node = self.node(0, base, |builder, base| builder.add(element, base))?;
         let element_node = self.layout.node(node);
-        let holds_instance = self.layout.tails(node).iter().any(|tail| matches!(tail, Tail::Instance { .. }));
-        if element_node.min_bits == 0 && !holds_instance {
-            return Err(self.fail(LayoutError::EmptyElement));
-        }
         let element_bits = u64::from(element_node.min_bits);
         // A list of one small leaf may be chunked. A sorted list sends gaps, and a list of columns
         // or a view reads its items one by one, so none of them is.
@@ -681,7 +686,7 @@ impl<'a> Builder<'a> {
         let floats = layout
             .leaves(element)
             .iter()
-            .any(|leaf| matches!(leaf.kind, LeafKind::Value(Codec::F32 | Codec::F64 { .. })));
+            .any(|leaf| matches!(leaf.kind, LeafKind::Value(Encoding::F32 | Encoding::F64 { .. })));
         let long = count.max().is_none_or(|max| u64::from(max) * element_bits >= MIN_PADDED_BITS);
         self.may_pad && whole_bytes && (long || floats)
     }
@@ -717,7 +722,7 @@ fn largest_tag(count: usize, optional: bool) -> u64 {
 fn atoms(leaves: &[Leaf], vectors: &[Range<usize>]) -> Vec<Range<usize>> {
     // Whether the leaf at `slot` stays with the one before it.
     let joined = |slot: usize| match (leaves[slot - 1].kind, leaves[slot].kind) {
-        (LeafKind::Value(Codec::F64 { high: false }), LeafKind::Value(Codec::F64 { high: true })) => true,
+        (LeafKind::Value(Encoding::F64 { high: false }), LeafKind::Value(Encoding::F64 { high: true })) => true,
         (LeafKind::Rotation { part: before, .. }, LeafKind::Rotation { part, .. }) => part == before + 1,
         (LeafKind::Unit { part: 0, .. }, LeafKind::Unit { part: 1, .. }) => true,
         (LeafKind::Group { group: before, .. }, LeafKind::Group { group, part: 1 }) => group == before,
@@ -842,7 +847,21 @@ mod tests {
         let node = layout.channels[0].events[0].node;
         let bits: Vec<u32> = layout.leaves(node).iter().map(|leaf| leaf.bits()).collect();
         assert_eq!(bits, [2, 2]);
-        assert!(matches!(layout.leaves(node)[0].kind, LeafKind::Value(Codec::Enum { optional: true, .. })));
+        assert!(matches!(layout.leaves(node)[0].kind, LeafKind::Value(Encoding::Enum { optional: true, .. })));
+    }
+
+    #[test]
+    fn the_only_value_of_an_enum_or_union_takes_no_bits() {
+        let source = "enum Lone { Solo } union Bare { Alone } union Only { Single { Value: u8 } } enum Two { A, B } \
+                      event A from Server { L: Lone, B: Bare, O: Only, T: Two, M: Lone?, N: Bare? }";
+        let schema = parse(source).expect("valid");
+        let layout = layout(&schema).expect("lays out");
+        let node = layout.channels[0].events[0].node;
+        let bits: Vec<u32> = layout.leaves(node).iter().map(|leaf| leaf.bits()).collect();
+        // Lone, Bare and Only send nothing; Two takes a bit; the optional ones keep 0 for nil.
+        assert_eq!(bits, [0, 0, 0, 1, 1, 1]);
+        // Those three bits and the one bit of the event's id: a message of one bit would read as padding.
+        assert_eq!(layout.node(node).bits, 4);
     }
 
     #[test]
@@ -882,12 +901,15 @@ mod tests {
         let schema = parse(text).expect("valid");
         let layout = layout(&schema).expect("lays out");
         let leaves = layout.leaves(optional_node(&layout));
-        let first = |codec: fn(&Codec) -> bool| {
-            let slot = leaves.iter().position(|leaf| matches!(&leaf.kind, LeafKind::Value(value) if codec(value)));
+        let first = |encoding: fn(&Encoding) -> bool| {
+            let slot = leaves.iter().position(|leaf| matches!(&leaf.kind, LeafKind::Value(value) if encoding(value)));
             let slot = slot.expect("the vector is laid out");
             slot..slot + 3
         };
-        let vectors = [first(|codec| *codec == Codec::F32), first(|codec| matches!(codec, Codec::Float { .. }))];
+        let vectors = [
+            first(|encoding| *encoding == Encoding::F32),
+            first(|encoding| matches!(encoding, Encoding::Float { .. })),
+        ];
         let runs: Vec<usize> = atoms(leaves, &vectors).iter().map(|run| run.len()).collect();
         // The flag; the double; the vector; the rotation; the quantized vector; the group's words.
         assert_eq!(runs, [1, 2, 3, 4, 3, 2], "{leaves:?}");
@@ -909,13 +931,13 @@ mod tests {
                 );
             }
         };
-        follows(|kind| matches!(kind, LeafKind::Value(Codec::F64 { high: false })), 2);
-        follows(|kind| matches!(kind, LeafKind::Value(Codec::F32)), 3);
+        follows(|kind| matches!(kind, LeafKind::Value(Encoding::F64 { high: false })), 2);
+        follows(|kind| matches!(kind, LeafKind::Value(Encoding::F32)), 3);
         follows(|kind| matches!(kind, LeafKind::Rotation { part: 0, .. }), 4);
         follows(|kind| matches!(kind, LeafKind::Group { part: 0, .. }), 2);
         assert!(leaves.iter().any(|leaf| matches!(leaf.kind, LeafKind::Group { part: 1, .. })));
         // Ordering moves leaves: the double does not sit right after the flag.
-        let double = leaves.iter().find(|leaf| matches!(leaf.kind, LeafKind::Value(Codec::F64 { high: false })));
+        let double = leaves.iter().find(|leaf| matches!(leaf.kind, LeafKind::Value(Encoding::F64 { high: false })));
         assert_ne!(double.map(|leaf| leaf.position()), Some(leaves[0].position() + 1));
     }
 

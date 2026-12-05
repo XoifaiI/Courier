@@ -22,7 +22,7 @@
 		for _, Test in Harness.Tests() do
 			local Pool = Tests.Pools[Test]
 		end
-		Harness.Print("Codec results", Rows.Text())
+		Harness.Print("Serialize results", Rows.Text())
 --]=]
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")

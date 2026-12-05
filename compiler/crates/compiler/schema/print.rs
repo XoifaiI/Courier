@@ -8,7 +8,9 @@ use super::keyword::{DeclarationKind, Keyword};
 use super::types::{Bounds, COLD_WEIGHT, DEFAULT_WEIGHT, Declaration, Field, HOT_WEIGHT, Role, Schema, Type, TypeId};
 
 impl Schema<'_> {
-    /// The schema as source text, which parses back to the same schema.
+    /// The schema as source text, which parses back to a schema that prints the same: the same
+    /// schema, unless its source put an event or function before a type declaration: the types are
+    /// numbered in the order they are first used, and the text prints the declarations first.
     pub fn text(&self) -> String {
         let mut out = String::new();
         self.write(&mut out).expect("writing to a String does not fail");

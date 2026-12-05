@@ -90,6 +90,14 @@ pub struct SizedInt {
 }
 
 impl SizedInt {
+    /// The widest a sized integer can be, in bits; the narrowest is 1.
+    pub const MAX_WIDTH: u64 = 32;
+
+    /// Whether the width is one a schema can use, from 1 to `MAX_WIDTH`.
+    pub fn is_supported(self) -> bool {
+        (1..=Self::MAX_WIDTH).contains(&self.width)
+    }
+
     /// Reads the name as a sized integer, whatever its width. `None` if it is not one.
     pub fn parse(name: &str) -> Option<SizedInt> {
         let is_signed = match name.as_bytes().first() {
@@ -116,10 +124,10 @@ impl SizedInt {
     ///
     /// # Errors
     ///
-    /// `SchemaError::IntWidth` for a width outside 1 to 32.
+    /// `SchemaError::IntWidth` for a width that is not supported (`is_supported`).
     pub(super) fn to_type<'s>(self) -> Result<Type<'s>, SchemaError> {
         let width = self.width;
-        if !(1..=32).contains(&width) {
+        if !self.is_supported() {
             return Err(SchemaError::IntWidth(width));
         }
         let (min, max): (i64, i64) =

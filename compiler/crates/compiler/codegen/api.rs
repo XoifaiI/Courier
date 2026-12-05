@@ -6,10 +6,9 @@ use super::luau_types::{
     Perspective, Typed, arguments, call_type, function_type, handler_type, luau_type, parameters, returns, typed_fields,
 };
 use super::message::{deliver_function, writer, writer_name};
-use super::options::{ApiFile, Mode, Storage, Target};
+use super::options::{Mode, Storage, Target};
 use super::pieces::{Piece, stream_position};
 use crate::layout::{EventLayout, Remote};
-use crate::luau::builtins::ERROR;
 use crate::luau::{
     Block, Compile, Entry, ExprId, Function, Name, Stmt, TableStyle, TypeBody, TypeField, TypedName, assign, local,
     typed_local, when, when_else,
@@ -90,15 +89,15 @@ struct Object {
     ty: String,
 }
 
-/// Builds the objects of the `API` table of `side`'s module. A method of the other side's
-/// raises: it keeps its place so both modules have one `Api` type.
+/// Builds the objects of the `API` table of `side`'s module, each with only the methods that
+/// side calls: the sender's `Fire` or `Invoke`, the receiver's `On` and `AddMiddleware`.
 struct Api<'f, 'e, 'a> {
     emitter: &'f Emitter<'e, 'a>,
     side: Side,
 }
 
 /// Every event that is not a reply. Replies complete invokes instead of reaching a handler.
-fn received<'e, 'a>(emitter: &'e Emitter<'_, 'a>) -> impl Iterator<Item = &'e EventLayout> {
+pub(crate) fn received<'e, 'a>(emitter: &'e Emitter<'_, 'a>) -> impl Iterator<Item = &'e EventLayout> {
     emitter.layout.events().map(|(_, event)| event).filter(|event| !matches!(event.role, Role::Reply(_)))
 }
 
@@ -164,24 +163,6 @@ impl<'a> Api<'_, '_, 'a> {
         ast.run(ast.call(ast.name(writer_name(self.emitter, event)), all))
     }
 
-    /// `method` when `side` is this module's side. Otherwise a method of the same type that
-    /// raises an error saying `label.<key>` is for `side` only.
-    fn on_side(&self, side: Side, label: &str, method: Method<'a>) -> Method<'a> {
-        if side == self.side {
-            return method;
-        }
-        let ast = self.emitter.ast;
-        let side_name = match side {
-            Side::Server => "server",
-            Side::Client => "client",
-        };
-        let message = format!("{label}.{} is {side_name} only", method.key);
-        let body = vec![ast.run(ast.invoke(ERROR, [ast.string(message), ast.number(2)]))];
-        // Luau sees a body that only raises as returning anything, so the type says it is none.
-        let returns = Some(method.returns.unwrap_or_else(|| "()".into()));
-        Method { compile: Compile::Interpreted, returns, body, ..method }
-    }
-
     /// The remote the event's messages go out on.
     fn remote(&self, event: &EventLayout) -> Remote {
         Remote::of(&self.emitter.schema.events[event.event])
@@ -202,23 +183,23 @@ impl<'a> Api<'_, '_, 'a> {
     }
 
     /// `On(Handler)`: sets the event's handler and returns a function that removes it.
-    fn on(&self, event: &EventLayout, label: &str, receiver: Side, handler: String) -> Method<'a> {
+    fn on(&self, event: &EventLayout, handler: String) -> Method<'a> {
         let ast = self.emitter.ast;
-        let slot = || ast.field(ast.fixed(handler_names(receiver.other()).table), self.event_name(event));
+        let sender = self.side.other();
+        let slot = || ast.field(ast.fixed(handler_names(sender).table), self.event_name(event));
         let disconnect = self.closure(
             Vec::new(),
             None,
             vec![when(ast.eq(slot(), ast.fixed("Handler")), vec![assign(slot(), ast.nil())])],
         );
         let body = vec![assign(slot(), ast.fixed("Handler")), Stmt::Return(vec![disconnect])];
-        let method = Method::new("On", vec![Typed::new("Handler", handler)], Some("() -> ()"), body);
-        self.on_side(receiver, label, method)
+        Method::new("On", vec![Typed::new("Handler", handler)], Some("() -> ()"), body)
     }
 
     /// `AddMiddleware(Middleware)`. A message's record, which runs its middleware, is made here
     /// the first time: until then its handler is spawned with no record, and the module holds
     /// none. A function's record answers its invokes, so `bindings` makes it.
-    fn add_middleware(&self, event: &EventLayout, label: &str, receiver: Side) -> Method<'a> {
+    fn add_middleware(&self, event: &EventLayout) -> Method<'a> {
         let ast = self.emitter.ast;
         let name = self.event_name(event);
         let mut body = Vec::new();
@@ -240,21 +221,18 @@ impl<'a> Api<'_, '_, 'a> {
             ast.field(ast.fixed("EVENTS"), name)
         };
         body.push(Stmt::Return(vec![ast.method(record, "AddMiddleware", [ast.fixed("Middleware")])]));
-        let call = call_type(self.emitter.schema, &self.emitter.schema.events[event.event]);
-        let parameters = vec![Typed::new("Middleware", format!("(Call: {call}) -> ()"))];
-        self.on_side(receiver, label, Method::new("AddMiddleware", parameters, Some("() -> ()"), body))
+        // `Call<N>` (`middleware_types`) names the call type of each event this side receives.
+        let name = &self.emitter.schema.events[event.event].name;
+        let parameters = vec![Typed::new("Middleware", format!("(Call: Call<\"{name}\">) -> ()"))];
+        Method::new("AddMiddleware", parameters, Some("() -> ()"), body)
     }
 
     /// `API.AddMiddleware`: adds a middleware to every event `RECEIVED` names, through the
     /// event's own `AddMiddleware`, which makes a message's record. A function's object has its
-    /// request's name. On a side that receives nothing it adds none.
+    /// request's name.
     fn add_everywhere(&self) -> ExprId {
         let ast = self.emitter.ast;
         let parameters = vec![TypedName::new(Name::Fixed("Middleware"), "(Call: Calls) -> ()")];
-        if received_on(self.emitter, self.side).next().is_none() {
-            let nothing = self.closure(Vec::new(), None, Vec::new());
-            return self.closure(parameters, Some("() -> ()"), vec![Stmt::Return(vec![nothing])]);
-        }
         let removers = ast.fixed("Removers");
         let index = ast.fixed("Index");
         let object = ast.index(ast.cast(ast.fixed("API"), "any"), ast.fixed("Name"));
@@ -356,30 +334,22 @@ impl<'a> Api<'_, '_, 'a> {
         body
     }
 
-    /// `Fire` to one player, `FireAll`, `FireExcept` and `FireList`. On a client each only
-    /// raises, so its body is left empty.
+    /// `Fire` to one player, `FireAll`, `FireExcept` and `FireList`.
     fn server_fires(&self, event: &EventLayout, typed: Vec<Typed<'a>>) -> Vec<Method<'a>> {
-        let is_server = self.side == Side::Server;
         let with = |first: Typed<'a>| {
             let mut all = vec![first];
             all.extend(typed.iter().cloned());
             all
         };
         let many = |audience: Audience, parameters| {
-            let body = if is_server { self.fire_many(event, audience) } else { Vec::new() };
-            Method::new(audience.method(), parameters, None, body).native()
+            Method::new(audience.method(), parameters, None, self.fire_many(event, audience)).native()
         };
-        let one = if is_server { self.fire_one(event) } else { Vec::new() };
-        let label = self.event_name(event);
-        [
-            Method::new("Fire", with(Typed::new("Recipient", "Player")), None, one),
+        vec![
+            Method::new("Fire", with(Typed::new("Recipient", "Player")), None, self.fire_one(event)),
             many(Audience::All, typed.clone()),
             many(Audience::Except, with(Typed::new("Except", "Player"))),
             many(Audience::List, with(Typed::new("Recipients", "{ Player }"))),
         ]
-        .into_iter()
-        .map(|method| self.on_side(Side::Server, label, method))
-        .collect()
     }
 
     /// The methods that send a message.
@@ -391,21 +361,22 @@ impl<'a> Api<'_, '_, 'a> {
             return self.server_fires(event, typed);
         }
         let body = vec![self.write_call(event, self.client_stream(self.remote(event)), self.names(&declared.fields))];
-        vec![self.on_side(Side::Client, self.event_name(event), Method::new("Fire", typed, None, body))]
+        vec![Method::new("Fire", typed, None, body)]
+    }
+
+    /// The receiver's methods of an event or a function: `On` and `AddMiddleware`.
+    fn receives(&self, event: &EventLayout) -> Vec<Method<'a>> {
+        let declared = &self.emitter.schema.events[event.event];
+        let handler = handler_type(self.emitter.schema, declared, Mode::Api).expect("a received event has a handler");
+        vec![self.on(event, handler), self.add_middleware(event)]
     }
 
     fn event_object(&self, event: &EventLayout) -> Object {
-        let declared = &self.emitter.schema.events[event.event];
-        let receiver = declared.from.other();
-        let handler = handler_type(self.emitter.schema, declared, Mode::Api).expect("a message has a handler");
-        let mut methods = self.fires(event);
-        methods.push(self.on(event, &declared.name, receiver, handler));
-        methods.push(self.add_middleware(event, &declared.name, receiver));
-        let mut prelude = Vec::new();
-        if declared.from == self.side {
-            prelude.push(writer(self.emitter, event, Storage::Locals, Mode::Api));
+        if self.emitter.schema.events[event.event].from != self.side {
+            return self.object(Vec::new(), self.receives(event));
         }
-        self.object(prelude, methods)
+        let prelude = vec![writer(self.emitter, event, Storage::Locals, Mode::Api)];
+        self.object(prelude, self.fires(event))
     }
 
     /// The function that answers an invoke: the handler's results, or the error it raised,
@@ -442,10 +413,15 @@ impl<'a> Api<'_, '_, 'a> {
         assign(target, ast.function_value(function))
     }
 
+    /// A function's object: `Invoke` on the side that calls it, which writes the request; `On`
+    /// and `AddMiddleware` on the side that answers it with the reply.
     fn function_object(&self, request: &EventLayout, reply: &EventLayout, function: FunctionId) -> Object {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let declared = &emitter.schema.events[request.event];
-        let label: &str = &emitter.schema.function(function).name;
+        if declared.from != self.side {
+            let prelude = vec![writer(emitter, reply, Storage::Locals, Mode::Api), self.reply(request, reply)];
+            return self.object(prelude, self.receives(request));
+        }
         let argument_fields = arguments(declared);
         let typed = typed_fields(emitter.schema, argument_fields, Perspective::Sender);
         let future = format!(
@@ -466,46 +442,34 @@ impl<'a> Api<'_, '_, 'a> {
         let invoked = ast.invoke("INVOKE", invoke_arguments);
         let invoke =
             Method::new("Invoke", parameters, Some(&future), vec![Stmt::Return(vec![ast.cast(invoked, "any")])]);
-        let receiver = declared.from.other();
-        let handler = handler_type(emitter.schema, declared, Mode::Api).expect("a request has a handler");
-        let methods = vec![
-            self.on_side(declared.from, label, invoke),
-            self.on(request, label, receiver, handler),
-            self.add_middleware(request, label, receiver),
-        ];
-        // The side that invokes writes the request; the other answers it with the reply.
-        let prelude = if declared.from == self.side {
-            vec![writer(emitter, request, Storage::Locals, Mode::Api)]
-        } else {
-            vec![writer(emitter, reply, Storage::Locals, Mode::Api), self.reply(request, reply)]
-        };
-        self.object(prelude, methods)
+        self.object(vec![writer(emitter, request, Storage::Locals, Mode::Api)], vec![invoke])
     }
 }
 
-/// The `Calls` type, one call per handled event, and in `init.luau` the `Call<Name>` type.
-pub(crate) fn middleware_types<'a>(emitter: &Emitter<'_, 'a>, file: ApiFile) -> Vec<Stmt<'a>> {
+/// The `Calls` type, one call per event `handled` names, and `Call<Name>`, the call of one of
+/// them; nothing when it names none.
+pub(crate) fn middleware_types<'e, 'a: 'e>(
+    emitter: &Emitter<'_, 'a>,
+    handled: impl Iterator<Item = &'e EventLayout>,
+) -> Vec<Stmt<'a>> {
     let calls: Vec<String> =
-        received(emitter).map(|event| call_type(emitter.schema, &emitter.schema.events[event.event])).collect();
+        handled.map(|event| call_type(emitter.schema, &emitter.schema.events[event.event])).collect();
     if calls.is_empty() {
         return Vec::new();
     }
-    let mut out = Vec::new();
-    if file == ApiFile::Init {
-        out.extend([Stmt::Verbatim(PICK_CALL.into()), Stmt::Blank]);
-    }
     let union = TypeBody::Inline(calls.join("\n\t| ").into());
-    out.push(Stmt::TypeAlias { name: "Calls".into(), generics: "", body: union });
-    if file == ApiFile::Init {
-        let pick = TypeBody::Inline("PickCall<Calls, N>".into());
-        out.push(Stmt::TypeAlias { name: "Call".into(), generics: "<N>", body: pick });
-    }
-    out.push(Stmt::Blank);
-    out
+    let pick = TypeBody::Inline("PickCall<Calls, N>".into());
+    vec![
+        Stmt::Verbatim(PICK_CALL.into()),
+        Stmt::Blank,
+        Stmt::TypeAlias { name: "Calls".into(), generics: "", body: union },
+        Stmt::TypeAlias { name: "Call".into(), generics: "<N>", body: pick },
+        Stmt::Blank,
+    ]
 }
 
 /// The events `side` handles: those the other side sends, except replies.
-fn received_on<'e, 'a>(emitter: &'e Emitter<'_, 'a>, side: Side) -> impl Iterator<Item = &'e EventLayout> {
+pub(crate) fn received_on<'e, 'a>(emitter: &'e Emitter<'_, 'a>, side: Side) -> impl Iterator<Item = &'e EventLayout> {
     received(emitter).filter(move |event| Target::Api(side).reads(emitter.schema.events[event.event].from))
 }
 
@@ -575,7 +539,7 @@ pub(crate) struct ApiTable<'a> {
     pub statements: Block<'a>,
 }
 
-/// The `Api` type, the same on both sides, and the statements that build `side`'s `API` table.
+/// The `Api` type of `side`'s module, and the statements that build its `API` table.
 pub(crate) fn api<'a>(emitter: &Emitter<'_, 'a>, side: Side) -> ApiTable<'a> {
     let api = Api { emitter, side };
     let mut entries = Vec::new();
@@ -596,7 +560,7 @@ pub(crate) fn api<'a>(emitter: &Emitter<'_, 'a>, side: Side) -> ApiTable<'a> {
         entries.push(assign(emitter.ast.field(emitter.ast.fixed("API"), key), object.value));
         types.push(TypeField { name: key.into(), ty: object.ty.into() });
     }
-    if received(emitter).next().is_some() {
+    if received_on(emitter, side).next().is_some() {
         entries.push(assign(emitter.ast.field(emitter.ast.fixed("API"), "AddMiddleware"), api.add_everywhere()));
         types.push(TypeField {
             name: "AddMiddleware".into(),

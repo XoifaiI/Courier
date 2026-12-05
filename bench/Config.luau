@@ -4,8 +4,8 @@
 	Config: which run Play starts (any run Runs names), which libraries and tests it covers (nil
 	for all), and each run's own settings. Throughput fires FiresPerFrame payloads a frame for
 	Seconds per library and test, Rounds times, pools the samples of all rounds and reports their
-	median and P10 to P90. Codec reports the mean of Rounds timings per library and test, by
-	design: see Runs/Codec/init.luau.
+	median and P10 to P90. Serialize reports the mean of Rounds timings per library and test, by
+	design: see Runs/Serialize/init.luau.
 
 	Return type: the Config table
 --]=]
@@ -21,19 +21,19 @@ export type Config = {
 		Rounds: number,
 		FiresPerFrame: number,
 	},
-	Codec: {
+	Serialize: {
 		Rounds: number,
 	},
 }
 
 local Config: Config = {
-	Run = "Codec",
+	Run = "Serialize",
 	Throughput = {
 		Seconds = 1,
 		Rounds = 2,
 		FiresPerFrame = 250,
 	},
-	Codec = {
+	Serialize = {
 		Rounds = 9,
 	},
 }

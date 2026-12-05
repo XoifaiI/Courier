@@ -1,8 +1,8 @@
 //! Courier schema compiler. What it can be asked to do is listed in `command::USAGE`, which it
 //! prints when its arguments are wrong.
 //!
-//! A folder's schemas are compiled together, in file name order, as one unit. Without `--codec`
-//! the unit becomes a module folder; with it, one file at `<output>`.
+//! A folder's schemas are compiled together, in file name order, as one unit. Without
+//! `--serializer` the unit becomes a module folder; with it, one file at `<output>`.
 
 mod command;
 mod error;

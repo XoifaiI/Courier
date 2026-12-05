@@ -8,7 +8,7 @@ use super::read::{ReadContext, Reader};
 use super::write::{Context, WriteLocals, Writer, local_number};
 use crate::codegen::declarations::{compares_names_in_turn, index_table_name};
 use crate::layout::{NodeId, Tail};
-use crate::luau::{Block, Branch, Name, Stmt, assign, local};
+use crate::luau::{Block, Branch, Name, Stmt, assign, local, when};
 use crate::schema::{RESULT_OK, UNION_TAG, UnionId};
 
 /// The tag of the variant at `position` in the union: its position, from 1 in an optional union,
@@ -41,6 +41,12 @@ impl<'a> Writer<'_, '_, 'a> {
                 self.place(context, path),
                 declared.name
             );
+            if emitter.layout.leaf(node, tag).is_constant() {
+                let kind = ast.field(ast.name(value), UNION_TAG);
+                let name = declared.variants[0].name.to_string();
+                out.push(when(ast.ne(kind, ast.string(name)), vec![self.fail(message)]));
+                continue;
+            }
             let tag_value = if !compares_names_in_turn(declared.variants.len()) {
                 let key = ast.field(ast.name(value), UNION_TAG);
                 let position = self.look_up(index_table_name(ast, &declared.name), key, u32::from(optional), message);
@@ -69,15 +75,21 @@ impl<'a> Writer<'_, '_, 'a> {
     }
 
     /// `if tag == 1 then <variant 1> elseif ...`, for the variants `write` writes anything for.
-    /// Returns `None` when no variant has anything to write.
+    /// `tag` is `None` for a union of one variant, whose tag is constant: that variant is written
+    /// alone. Returns `None` when no variant has anything to write.
     pub(super) fn write_variants(
         &self,
-        tag: Name<'a>,
+        tag: Option<Name<'a>>,
         variants: &Range<u32>,
         optional: bool,
         mut write: impl FnMut(NodeId) -> Block<'a>,
     ) -> Option<Stmt<'a>> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let Some(tag) = tag else {
+            let statements = write(emitter.layout.variant_nodes(variants)[0]);
+            let nothing = statements.iter().all(|statement| matches!(statement, Stmt::Slot(_)));
+            return (!nothing).then_some(Stmt::Do(statements));
+        };
         let mut branches = Vec::new();
         for (position, variant) in emitter.layout.variant_nodes(variants).iter().enumerate() {
             let statements = write(*variant);
@@ -95,12 +107,13 @@ impl<'a> Writer<'_, '_, 'a> {
 }
 
 impl<'a> Reader<'_, '_, 'a> {
-    /// Reads the variant the tag names into the local `value`.
+    /// Reads the variant the tag names into the local `value`. `tag` is `None` for a union of one
+    /// variant, whose tag is constant: that variant is read alone.
     pub(super) fn read_union(
         &self,
         context: ReadContext<'a>,
         union: UnionId,
-        tag: Name<'a>,
+        tag: Option<Name<'a>>,
         variants: &Range<u32>,
         optional: bool,
         value: Name<'a>,
@@ -108,6 +121,13 @@ impl<'a> Reader<'_, '_, 'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let declared = emitter.schema.union(union);
         let nodes = emitter.layout.variant_nodes(variants);
+        let Some(tag) = tag else {
+            let mut body = Vec::new();
+            let name = Some(&*declared.variants[0].name);
+            let read = self.node_read(context, nodes[0], HeadCheck::Needed, name, &mut body);
+            body.push(assign(ast.name(value), read));
+            return vec![local(value, ast.cast(ast.nil(), "any")), Stmt::Do(body)];
+        };
         let mut branches = Vec::new();
         for (position, (node, variant)) in nodes.iter().zip(&declared.variants).enumerate() {
             let mut body = Vec::new();

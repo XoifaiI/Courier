@@ -5,12 +5,12 @@
 		{ "include": "#comment" },
 		{ "include": "#declaration" },
 		{ "include": "#field" },
+		{ "include": "#userType" },
 		{ "include": "#type" },
 		{ "include": "#side" },
 		{ "include": "#keyword" },
 		{ "include": "#attribute" },
 		{ "include": "#number" },
-		{ "include": "#text" },
 		{ "include": "#operator" }
 	],
 	"repository": {
@@ -28,6 +28,12 @@
 		"field": {
 			"match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(?=:)",
 			"name": "variable.other.member.courier"
+		},
+		"userType": {
+			"match": "(?<=:)\\s*(?!(?:Instance|Handle)\\b)([A-Z][A-Za-z0-9_]*)",
+			"captures": {
+				"1": { "name": "entity.name.type.courier" }
+			}
 		},
 		"type": {
 			"patterns": [
@@ -57,13 +63,9 @@
 			"name": "constant.numeric.courier",
 			"match": "-?\\b[0-9]+(\\.[0-9]+)?\\b"
 		},
-		"text": {
-			"name": "string.quoted.double.courier",
-			"match": "\"[^\"\\n]*\""
-		},
 		"operator": {
 			"name": "keyword.operator.courier",
-			"match": "\\.\\.|->|\\?|="
+			"match": "\\.\\.|->|\\?"
 		}
 	}
 }

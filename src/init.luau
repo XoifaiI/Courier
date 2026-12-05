@@ -4,12 +4,14 @@
 --[=[
 	Courier: the runtime behind a compiled schema. It owns the remotes, sends each player's
 	messages once per Heartbeat, and runs calls. Event holds an event's middleware and handler,
-	Runner the threads handlers run on, and Future what an invoke gives back
+	Runner the threads handlers run on, Future what an invoke gives back, and Timeouts the timer
+	that fails an invoke nobody answered within Config.InvokeTimeout
 
-	A Schema is one side's module, tagged by its Side: it has the frame readers of that side
-	only, OnServer or OnClient, and Forget only on the server, where a client sends a delta event
-	and Forget drops what a player that left last sent of it. SetOnFull is there only where the
-	module writes messages, as a side that sends nothing never fills a stream
+	A side's generated module binds itself when required: Server.luau through BindServer and
+	Client.luau through BindClient, each refusing the other side. Its schema has the frame readers
+	of that side only, and Forget only on the server, where a client sends a delta event and
+	Forget drops what a player that left last sent of it. SetOnFull is there only where the module
+	writes messages, as a side that sends nothing never fills a stream
 
 	Call ids are 16 bit and count up across every peer; a new call skips an id whose call is still
 	waiting for its results, and fails only when all of that peer's ids are waiting. Complete frees
@@ -38,7 +40,7 @@
 		local Courier = require(ReplicatedStorage.Courier)
 		Courier.Config.InvokeTimeout = 10
 		Courier.Config.MaxFrameBytes = 1048576
-		local Net = require(ReplicatedStorage.Net)
+		local Net = require(ReplicatedStorage.Net.Server)
 --]=]
 
 local Players = game:GetService("Players")
@@ -47,6 +49,7 @@ local RunService = game:GetService("RunService")
 local Event = require("@self/Event")
 local Future = require("@self/Future")
 local Runner = require("@self/Runner")
+local Timeouts = require("@self/Timeouts")
 
 export type Call = Event.Call
 export type Event = Event.Event
@@ -59,34 +62,30 @@ type Remote = {
 	FireServer: (self: any, ...any) -> (),
 }
 type Stream = buffer
-type Done = (Success: boolean, ...any) -> ()
+type Done = Future.Done
 type ServerReader = (Frame: buffer, Sender: Player, Received: { any }?) -> boolean
 type ClientReader = (Frame: buffer, Received: { any }?) -> boolean
 
 type CommonSchema = {
-	NewStream: (Capacity: number) -> Stream,
-	SetOnFull: ((Handler: (Stream: Stream) -> ()) -> ())?,
-	IsEmpty: (Stream: Stream) -> boolean,
-	Finish: (Stream: Stream) -> (buffer, { any }?),
-	SchemaHash: number,
+	read NewStream: (Capacity: number) -> Stream,
+	read SetOnFull: ((Handler: (Stream: Stream) -> ()) -> ())?,
+	read IsEmpty: (Stream: Stream) -> boolean,
+	read Finish: (Stream: Stream) -> (buffer, { any }?),
+	read SchemaHash: number,
 }
 
 type ServerSchema = CommonSchema & {
-	Side: "Server",
-	ReadReliableOnServer: ServerReader,
-	ReadUnreliableOnServer: ServerReader,
-	Forget: ((Player: Player) -> ())?,
+	read ReadReliableOnServer: ServerReader,
+	read ReadUnreliableOnServer: ServerReader,
+	read Forget: ((Player: Player) -> ())?,
 }
 
 type ClientSchema = CommonSchema & {
-	Side: "Client",
-	ReadReliableOnClient: ClientReader,
-	ReadUnreliableOnClient: ClientReader,
+	read ReadReliableOnClient: ClientReader,
+	read ReadUnreliableOnClient: ClientReader,
 }
 
-type Schema = ServerSchema | ClientSchema
-
-type Config = {
+export type Config = {
 	ReliableCapacity: number,
 	UnreliableCapacity: number,
 	InvokeTimeout: number,
@@ -123,7 +122,6 @@ local Config: Config = {
 	MaxFrameBytes = 65536,
 }
 
-local IsBound = false
 local Bound: CommonSchema = UnboundSchema
 local Forget: ((Player: Player) -> ())? = nil
 
@@ -297,7 +295,7 @@ local function Invoke(
 	end
 	NextCallId = (CallId + 1) % CALL_IDS
 
-	local Job, Settled = Future.Pending(Config.InvokeTimeout, function()
+	local Job, Settled = Future.Pending(function()
 		Pending[CallId] = nil
 	end)
 	Pending[CallId] = Settled
@@ -305,7 +303,9 @@ local function Invoke(
 	if not Written then
 		Pending[CallId] = nil
 		Settled(false, tostring(Problem))
+		return Job
 	end
+	Timeouts.Watch(Config.InvokeTimeout, Pending, CallId, Settled)
 	return Job
 end
 
@@ -322,7 +322,22 @@ local function Complete(Peer: Player?, CallId: number, Success: boolean, ...: an
 	Settled(Success, ...)
 end
 
+local function TakeSchema(Schema: CommonSchema)
+	assert(Bound == UnboundSchema, "Courier: a schema is already bound; a game uses one schema")
+	Bound = Schema
+	local SetOnFull = Schema.SetOnFull
+	if SetOnFull then
+		SetOnFull(Send)
+	end
+	RunService.Heartbeat:Connect(Flush)
+end
+
 local function BindServer(Schema: ServerSchema)
+	if not IS_SERVER then
+		error("Courier: the Server module was required on a client; client scripts require the Client module", 2)
+	end
+	TakeSchema(Schema)
+
 	local Remotes = Instance.new("Folder")
 	Remotes.Name = "Remotes"
 	Reliable = Instance.new("RemoteEvent")
@@ -351,14 +366,18 @@ local function BindServer(Schema: ServerSchema)
 end
 
 local function BindClient(Schema: ClientSchema)
+	if IS_SERVER then
+		error("Courier: the Client module was required on the server; server scripts require the Server module", 2)
+	end
 	local Remotes = script:WaitForChild("Remotes")
 	local ServerHash = Remotes:GetAttribute("SchemaHash")
 	if ServerHash ~= Schema.SchemaHash then
 		error(
 			`Courier: this client's schema (hash {Schema.SchemaHash}) is not the server's (hash {ServerHash}); build both from the same schema with the same compiler`,
-			3
+			2
 		)
 	end
+	TakeSchema(Schema)
 	Reliable = Remotes:WaitForChild("Reliable") :: RemoteEvent
 	Unreliable = Remotes:WaitForChild("Unreliable") :: UnreliableRemoteEvent
 
@@ -370,28 +389,10 @@ local function BindClient(Schema: ClientSchema)
 	Unreliable.OnClientEvent:Connect(Schema.ReadUnreliableOnClient :: (...any) -> ())
 end
 
-local function Bind(Schema: Schema)
-	assert(not IsBound, "Courier: a schema is already bound; a game uses one schema")
-	IsBound = true
-	Bound = Schema
-	local SetOnFull = Schema.SetOnFull
-	if SetOnFull then
-		SetOnFull(Send)
-	end
-
-	if Schema.Side == "Server" then
-		BindServer(Schema)
-	else
-		BindClient(Schema)
-	end
-
-	RunService.Heartbeat:Connect(Flush)
-end
-
 return table.freeze({
-	IsServer = IS_SERVER,
 	Config = Config,
-	Bind = Bind,
+	BindServer = BindServer,
+	BindClient = BindClient,
 	Event = Event.New,
 	Invoke = Invoke,
 	Complete = Complete,

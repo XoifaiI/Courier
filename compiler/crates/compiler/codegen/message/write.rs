@@ -17,7 +17,7 @@ use crate::codegen::emitter::{Binding, Emitter};
 use crate::codegen::luau_types::{Perspective, parameters, typed_fields};
 use crate::codegen::options::{Mode, Storage};
 use crate::codegen::pieces::Piece;
-use crate::layout::{Count, EventLayout, Layout, NodeId, PathId, Tail};
+use crate::layout::{Count, EventLayout, Layout, LeafKind, NodeId, PathId, Tail};
 use crate::luau::builtins::{ERROR, READU32, WRITEU32};
 use crate::luau::{
     BinOp, Block, Compile, ExprId, Function, Name, Stmt, TypedName, assign, increase, local, typed_local, when,
@@ -93,7 +93,7 @@ impl Context<'_> {
 
 /// The Luau locals that hold a node's values while it is written.
 pub(super) struct WriteLocals<'a> {
-    /// One per leaf: its stored number.
+    /// One per leaf: its stored number. A count stored from 0 shares its count's local.
     pub(super) leaves: Vec<Name<'a>>,
     /// One per tail whose count is sent: that count.
     pub(super) counts: Vec<Option<Name<'a>>>,
@@ -103,9 +103,9 @@ pub(super) struct WriteLocals<'a> {
 
 impl<'a> WriteLocals<'a> {
     pub(super) fn new(emitter: &Emitter<'_, 'a>, node: NodeId) -> WriteLocals<'a> {
-        let leaves = emitter.layout.leaves(node).iter().map(|_| emitter.temp('V')).collect();
+        let mut leaves: Vec<Name<'a>> = emitter.layout.leaves(node).iter().map(|_| emitter.temp('V')).collect();
         let tails = emitter.layout.tails(node);
-        let counts = tails
+        let counts: Vec<Option<Name<'a>>> = tails
             .iter()
             .map(|tail| match tail {
                 Tail::Array { count, .. } | Tail::Map { count, .. } | Tail::Bytes { count, .. } => {
@@ -114,8 +114,25 @@ impl<'a> WriteLocals<'a> {
                 Tail::Optional { .. } | Tail::Instance { .. } | Tail::Aligned { .. } | Tail::Union { .. } => None,
             })
             .collect();
+        // A count stored as it is, from 0, is its own count's local.
+        for (tail, count) in tails.iter().zip(&counts) {
+            let (Tail::Array { count: Count::Head { leaf, .. }, .. }
+            | Tail::Map { count: Count::Head { leaf, .. }, .. }
+            | Tail::Bytes { count: Count::Head { leaf, .. }, .. }) = tail
+            else {
+                continue;
+            };
+            if let (LeafKind::Count { min: 0 }, Some(count)) = (emitter.layout.leaf(node, *leaf).kind, count) {
+                leaves[leaf.index()] = *count;
+            }
+        }
         let unions = tails.iter().map(|tail| matches!(tail, Tail::Union { .. }).then(|| emitter.temp('U'))).collect();
         WriteLocals { leaves, counts, unions }
+    }
+
+    /// Whether the leaf at `slot` is stored in its count's local: a count stored as it is.
+    pub(super) fn is_count(&self, slot: usize) -> bool {
+        self.counts.contains(&Some(self.leaves[slot]))
     }
 
     /// The count of the tail at `tail_index`: a number when fixed, else its local.
@@ -291,7 +308,7 @@ impl<'a> Writer<'_, '_, 'a> {
                 Tail::Union { path, union, tag, ref variants, optional } => {
                     let prefix = self.inner_prefix(context, path, ".");
                     let inner = Context { prefix: &prefix, ..context };
-                    let tag = locals.leaves[tag.index()];
+                    let tag = (!emitter.layout.leaf(node, tag).is_constant()).then(|| locals.leaves[tag.index()]);
                     let value = locals.unions[index].expect("a union tail has a union local");
                     out.extend(self.write_variants(tag, variants, optional, |variant| {
                         if self.reply == Some(path) {
@@ -356,8 +373,9 @@ impl<'a> Writer<'_, '_, 'a> {
         }
         if self.sized || layout.tails(event.node).is_empty() {
             // A message of a known size calls `Full` if it does not fit, which empties the stream
-            // through the full handler.
-            let full = self.emitter.call(Piece::Full, [self.stream(), ast.number(bits), ast.number(0)]);
+            // through the full handler. Its bits count any padding already, so none is aligned.
+            let (rest, aligned, bytes) = (ast.number(0), ast.boolean(false), ast.number(0));
+            let full = self.emitter.call(Piece::Full, [self.stream(), ast.number(bits), rest, aligned, bytes]);
             out.push(when(
                 ast.gt(ast.add(self.cursor(), ast.number(bits)), self.header(Piece::HeaderLimit)),
                 vec![ast.run(full), assign(self.cursor(), self.header(Piece::HeaderCursor))],
@@ -473,7 +491,7 @@ pub(crate) fn writer<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout, storage
     let mut signature = vec![TypedName::new(Name::Fixed("Stream"), "Stream")];
     let reply_signature = match mode {
         Mode::Api => reply_parameters(emitter, event),
-        Mode::Codec => None,
+        Mode::Serializer => None,
     };
     let reply = match reply_signature {
         Some(ReplySignature { parameters, result }) => {

@@ -9,6 +9,8 @@
 //! - A statement holds registers while it computes, above the live locals: a call's callee
 //!   and arguments side by side, a table's array items sixteen at a time, and one for each
 //!   level of a chain of operators, so `A + B + C + D` holds three.
+//! - A local declared as a literal, such as `local HEADER_CURSOR = 0`, and never assigned to takes
+//!   none: Luau folds its reads into constants at -O1 and above, whatever the debug level.
 //! - A numeric or generic `for` holds three registers of its own for the whole loop.
 //!
 //! `check` measures a finished chunk, so a function over the limits is an error naming it,
@@ -57,6 +59,10 @@ struct Measured<'a> {
     free_names: Vec<Name<'a>>,
     /// The functions inside it that do not fit.
     oversized: Vec<Oversized>,
+    /// The names it assigns to that it does not declare.
+    written_free: Vec<Name<'a>>,
+    /// The names its verbatim text may assign to.
+    text_writes: Vec<String>,
 }
 
 /// A local of the function being measured.
@@ -68,6 +74,10 @@ struct Local {
     /// How many loops were open where it was declared.
     loop_depth: usize,
     captured: bool,
+    /// The name of a local declared as a constant, which takes no register if nothing assigns to it.
+    constant: Option<String>,
+    /// Whether the function, or one inside it, assigns to it.
+    written: bool,
 }
 
 /// How a local was declared: by a statement, or by a line of a template's text, which the
@@ -100,6 +110,28 @@ fn template_local(line: &str) -> Option<&str> {
     (!name.is_empty()).then_some(name)
 }
 
+/// The names a template's text may assign to: each name followed by `=` or an operator and `=`.
+/// A declaration, a field and a loop variable of that name count too.
+fn assigned_in_text(text: &str) -> Vec<String> {
+    let is_name = |character: char| character.is_ascii_alphanumeric() || character == '_';
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut rest = line;
+        while let Some(start) = rest.find(is_name) {
+            let after = &rest[start..];
+            let end = after.find(|character: char| !is_name(character)).unwrap_or(after.len());
+            let (name, tail) = after.split_at(end);
+            let tail = tail.trim_start();
+            let operator = tail.trim_start_matches(|character| "+-*/%^.".contains(character));
+            if operator.starts_with('=') && !operator.starts_with("==") && tail.len() - operator.len() <= 2 {
+                out.push(name.to_owned());
+            }
+            rest = tail;
+        }
+    }
+    out
+}
+
 /// Walks one function's statements in order, giving each a step, and records when each local
 /// is declared and last used and what each step needs on top of the live locals.
 struct Walker<'t, 'a> {
@@ -116,6 +148,10 @@ struct Walker<'t, 'a> {
     /// The registers the open loops keep.
     loop_registers: u32,
     free_names: Vec<Name<'a>>,
+    /// The names assigned to that are not this function's locals.
+    written_free: Vec<Name<'a>>,
+    /// The names assigned to in the verbatim text of this function and those inside it.
+    text_writes: Vec<String>,
     oversized: Vec<Oversized>,
     /// The name of the next function expression: the field or key it is stored in.
     function_name: Option<String>,
@@ -132,6 +168,8 @@ impl<'t, 'a> Walker<'t, 'a> {
             extra: vec![0],
             loop_registers: 0,
             free_names: Vec::new(),
+            written_free: Vec::new(),
+            text_writes: Vec::new(),
             oversized: Vec::new(),
             function_name: None,
         }
@@ -141,7 +179,7 @@ impl<'t, 'a> Walker<'t, 'a> {
     fn usage(&self) -> Usage {
         let steps = self.step as usize + 1;
         let mut change = vec![0i64; steps + 1];
-        for local in &self.locals {
+        for local in self.locals.iter().filter(|local| !self.takes_no_register(local)) {
             change[local.declared as usize] += 1;
             change[local.last_use as usize + 1] -= 1;
         }
@@ -152,6 +190,13 @@ impl<'t, 'a> Walker<'t, 'a> {
             registers = registers.max(live as u32 + extra);
         }
         Usage { locals, registers }
+    }
+
+    /// Whether Luau gives a local no register: it is declared as a constant and nothing assigns to
+    /// it, so every read of it is the constant.
+    fn takes_no_register(&self, local: &Local) -> bool {
+        let Some(name) = &local.constant else { return false };
+        !local.written && !self.text_writes.contains(name)
     }
 
     /// Starts the next statement's step, which holds the open loops' registers.
@@ -192,6 +237,8 @@ impl<'t, 'a> Walker<'t, 'a> {
             last_use: self.step,
             loop_depth: self.loop_uses.len(),
             captured: false,
+            constant: None,
+            written: false,
         });
         self.scopes.last_mut().expect("a block is open").push((declared, local));
     }
@@ -231,6 +278,10 @@ impl<'t, 'a> Walker<'t, 'a> {
         }
         self.oversized.extend(measured.oversized);
         self.capture(measured.free_names);
+        for name in measured.written_free {
+            self.write(name);
+        }
+        self.text_writes.extend(measured.text_writes);
     }
 
     /// Records the names a closure made here uses from outside it. Those that are this
@@ -285,6 +336,10 @@ impl<'t, 'a> Walker<'t, 'a> {
                 let needed = self.value(*value);
                 self.needs(needed.saturating_sub(1));
                 self.declare(*name);
+                if self.is_constant(*value) {
+                    let local = self.locals.len() - 1;
+                    self.locals[local].constant = Some(self.ast.name_text(*name));
+                }
             }
             Stmt::Locals { names, ty: _, value } => {
                 let needed = self.value(*value);
@@ -362,6 +417,7 @@ impl<'t, 'a> Walker<'t, 'a> {
             // A template's top-level locals are taken to live to the end of the block, as
             // its functions capture them.
             Stmt::Verbatim(text) => {
+                self.text_writes.extend(assigned_in_text(text));
                 for name in text.lines().filter_map(template_local) {
                     let local = self.locals.len();
                     self.declare_as(Declared::Text(name.to_owned()));
@@ -369,6 +425,15 @@ impl<'t, 'a> Walker<'t, 'a> {
                 }
             }
             Stmt::Break | Stmt::TypeAlias { .. } | Stmt::Blank | Stmt::Slot(_) => {}
+        }
+    }
+
+    /// Whether `expr` is a constant Luau folds into the reads of a local: a literal, or one cast.
+    fn is_constant(&self, expr: ExprId) -> bool {
+        match self.ast.expr(expr) {
+            Expr::Number(_) | Expr::Hex(_) | Expr::Str(_) | Expr::Nil | Expr::Bool(_) => true,
+            Expr::Cast(inner, _) => self.is_constant(inner),
+            _ => false,
         }
     }
 
@@ -408,11 +473,21 @@ impl<'t, 'a> Walker<'t, 'a> {
         }
     }
 
+    /// Records an assignment to `name`: to a local of this function, or to a name from outside it.
+    fn write(&mut self, name: Name<'a>) {
+        match self.resolve(name) {
+            Some(local) => self.locals[local].written = true,
+            None if !self.written_free.contains(&name) => self.written_free.push(name),
+            None => {}
+        }
+    }
+
     /// Registers held to assign to `target`: a field's object, an index's object and key.
     fn target(&mut self, target: ExprId) -> u32 {
         match self.ast.expr(target) {
             Expr::Name(name) => {
                 self.use_name(name);
+                self.write(name);
                 0
             }
             Expr::Field(object, _) => self.operand(object),
@@ -570,7 +645,13 @@ fn measure<'a>(ast: &Ast<'a>, parameters: &[TypedName<'a>], body: &Block<'a>) ->
     }
     walker.block(body);
     walker.close_block();
-    Measured { usage: walker.usage(), free_names: walker.free_names, oversized: walker.oversized }
+    Measured {
+        usage: walker.usage(),
+        free_names: walker.free_names,
+        oversized: walker.oversized,
+        written_free: walker.written_free,
+        text_writes: walker.text_writes,
+    }
 }
 
 impl Usage {
@@ -601,7 +682,7 @@ pub fn check<'a>(ast: &Ast<'a>, chunk: &Block<'a>) -> Vec<Oversized> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::luau::{Compile, Entry, TableStyle, local};
+    use crate::luau::{Compile, Entry, TableStyle, assign, increase, local};
 
     fn parameter(name: &'static str) -> TypedName<'static> {
         TypedName::new(Name::Fixed(name), "number")
@@ -728,5 +809,89 @@ mod tests {
         let chunk = vec![Stmt::Function { name: Name::Fixed("Big"), function }];
         let found = check(&ast, &chunk);
         assert_eq!(found.iter().map(|oversized| oversized.function.as_deref()).collect::<Vec<_>>(), [Some("Big")]);
+    }
+    /// 250 constants `C0..`, then a table that each is stored in, then the table returned.
+    fn constants_stored_in_a_table<'a>(ast: &Ast<'a>, constant: impl Fn(u32) -> ExprId) -> Block<'a> {
+        let mut body: Block<'a> = (0..250).map(|index| local(Name::Temp('C', index), constant(index))).collect();
+        body.push(local(Name::Fixed("T"), ast.table([], TableStyle::OneLine)));
+        for index in 0..250 {
+            let slot = ast.index(ast.fixed("T"), ast.number(index));
+            body.push(assign(slot, ast.name(Name::Temp('C', index))));
+        }
+        body.push(Stmt::Return(vec![ast.fixed("T")]));
+        body
+    }
+
+    /// `statement` placed before the return of `constants_stored_in_a_table`.
+    fn with_before_return<'a>(mut body: Block<'a>, statement: Stmt<'a>) -> Block<'a> {
+        let last = body.pop().expect("the return");
+        body.push(statement);
+        body.push(last);
+        body
+    }
+
+    // Checked against luau-compile 0.748 at -O2 and -g1: a local that is declared as a constant and never
+    // assigned to takes no register, so 250 of them all alive at once fit; at -O0 they would not.
+    #[test]
+    fn a_constant_nothing_assigns_to_takes_no_register() {
+        let ast = Ast::default();
+        let literals: [&dyn Fn(u32) -> ExprId; 6] = [
+            &|index| ast.number(index),
+            &|index| ast.hex(u64::from(index)),
+            &|index| ast.string(format!("s{index}")),
+            &|_| ast.boolean(true),
+            &|_| ast.nil(),
+            &|index| ast.cast(ast.number(index), "number"),
+        ];
+        for literal in literals {
+            let body = constants_stored_in_a_table(&ast, literal);
+            assert_eq!(Usage::of(&ast, &[parameter("X")], &body).locals, 1);
+        }
+    }
+
+    #[test]
+    fn a_local_with_a_value_that_is_not_a_constant_takes_a_register() {
+        let ast = Ast::default();
+        let body = constants_stored_in_a_table(&ast, |index| ast.add(ast.fixed("X"), ast.number(index)));
+        assert!(!Usage::of(&ast, &[parameter("X")], &body).fits());
+    }
+
+    #[test]
+    fn a_constant_that_is_assigned_to_takes_a_register() {
+        let ast = Ast::default();
+        let body = constants_stored_in_a_table(&ast, |index| ast.number(index));
+        let set = assign(ast.name(Name::Temp('C', 7)), ast.number(1));
+        assert_eq!(Usage::of(&ast, &[parameter("X")], &with_before_return(body.clone(), set)).locals, 2);
+        let add = increase(ast.name(Name::Temp('C', 7)), ast.number(1));
+        assert_eq!(Usage::of(&ast, &[parameter("X")], &with_before_return(body, add)).locals, 2);
+    }
+
+    #[test]
+    fn a_constant_assigned_to_inside_a_function_takes_a_register() {
+        let ast = Ast::default();
+        let body = constants_stored_in_a_table(&ast, |index| ast.number(index));
+        let set = assign(ast.name(Name::Temp('C', 7)), ast.number(1));
+        let function = Function::new(Compile::Interpreted, Vec::new(), None, vec![set]);
+        let body = with_before_return(body, Stmt::Function { name: Name::Fixed("Set"), function });
+        assert_eq!(Usage::of(&ast, &[parameter("X")], &body).locals, 3);
+    }
+
+    #[test]
+    fn a_constant_a_template_may_assign_to_takes_a_register() {
+        let ast = Ast::default();
+        let body = constants_stored_in_a_table(&ast, |index| ast.number(index));
+        for text in ["C7 = 1\n", "\tC7 += 1\n", "\tC7 ..= \"x\"\n", "local function Set()\n\tC7 //= 2\nend\n"] {
+            let body = with_before_return(body.clone(), Stmt::Verbatim(text.into()));
+            assert!(Usage::of(&ast, &[parameter("X")], &body).locals >= 2, "{text}");
+        }
+        let compared = Stmt::Verbatim("if C7 == 1 and C7 ~= 2 and C7 <= 3 then\nend\n".into());
+        let body = with_before_return(body, compared);
+        assert_eq!(Usage::of(&ast, &[parameter("X")], &body).locals, 1, "comparisons assign nothing");
+    }
+
+    #[test]
+    fn the_names_a_text_assigns_to() {
+        assert_eq!(assigned_in_text("A = 1\nB += 2\nC ..= \"x\"\nD == 3\nE ~= 4\nF <= 5\n"), ["A", "B", "C"]);
+        assert_eq!(assigned_in_text("local G = 1\nT.H = 2\nfor I = 1, 2 do\n"), ["G", "H", "I"]);
     }
 }

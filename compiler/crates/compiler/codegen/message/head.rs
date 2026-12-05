@@ -166,7 +166,7 @@ impl<'a> Writer<'_, '_, 'a> {
             return out;
         }
         let predeclared: Vec<Declaration<'a>> = (0..segments.predeclared.len())
-            .filter(|slot| segments.predeclared[*slot])
+            .filter(|slot| segments.predeclared[*slot] && !locals.is_count(*slot))
             .map(|slot| Declaration::typed(locals.leaves[slot], "number"))
             .collect();
         let mut out = Vec::new();

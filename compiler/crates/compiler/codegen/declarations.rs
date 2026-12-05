@@ -5,10 +5,10 @@
 //! index tables.
 
 use super::emitter::Emitter;
-use super::luau_types::{Perspective, handler_type, luau_type};
+use super::luau_types::{Perspective, handler_type, luau_type, union_body};
 use super::options::{Mode, Target};
 use crate::luau::{Ast, Entry, Name, Stmt, TableStyle, TypeBody, TypeField, typed_local};
-use crate::schema::{Enum, Event, Schema, Side, Struct, UNION_TAG, Union};
+use crate::schema::{Declaration, Enum, Event, Schema, Side, Struct, Union};
 
 /// Enums and unions with at most this many names are matched by comparing names in turn;
 /// larger ones look the name up in an index table, which only they declare.
@@ -67,11 +67,13 @@ pub(crate) fn alias<'a>(name: &'a str, generics: &'static str, body: TypeBody<'a
     Stmt::TypeAlias { name: name.into(), generics, body }
 }
 
+/// `export type Team = "Red" | "Blue"`: an enum as its names.
 fn enum_alias<'a>(declared: &'a Enum) -> Stmt<'a> {
     let union: Vec<String> = declared.values.iter().map(|value| format!("\"{value}\"")).collect();
     alias(&declared.name, "", TypeBody::Inline(union.join(" | ").into()))
 }
 
+/// `export type Point = { X: number, Y: number }`: a struct as its receiver sees it.
 fn struct_alias<'a>(schema: &Schema, declared: &'a Struct) -> Stmt<'a> {
     let fields = declared.fields.iter().map(|field| TypeField {
         name: field.name.as_ref().into(),
@@ -80,34 +82,39 @@ fn struct_alias<'a>(schema: &Schema, declared: &'a Struct) -> Stmt<'a> {
     alias(&declared.name, "", TypeBody::Fields(fields.collect()))
 }
 
-/// A union whose variants all lack fields is one table type, with the tag one of the names.
-/// Otherwise it is one table type per variant.
+/// `export type Shape = { Kind: "Circle", ... } | ...`: a union as its receiver sees it.
 fn union_alias<'a>(schema: &Schema, declared: &'a Union) -> Stmt<'a> {
-    if declared.variants.iter().all(|variant| variant.fields.is_empty()) {
-        let names: Vec<String> = declared.variants.iter().map(|variant| format!("\"{}\"", variant.name)).collect();
-        return alias(&declared.name, "", TypeBody::Inline(format!("{{ {UNION_TAG}: {} }}", names.join(" | ")).into()));
-    }
-    let variants: Vec<String> = declared
-        .variants
-        .iter()
-        .map(|variant| {
-            let mut fields = vec![format!("{UNION_TAG}: \"{}\"", variant.name)];
-            let typed = variant
-                .fields
-                .iter()
-                .map(|field| format!("{}: {}", field.name, luau_type(schema, field.ty, Perspective::Receiver)));
-            fields.extend(typed);
-            format!("{{ {} }}", fields.join(", "))
-        })
-        .collect();
-    alias(&declared.name, "", TypeBody::Inline(variants.join(" | ").into()))
+    alias(&declared.name, "", TypeBody::Inline(union_body(schema, declared, Perspective::Receiver).into()))
 }
 
-/// The type of every enum, struct and union, for `init.luau`.
+/// The unions a module declares a type for. Only a serializer's caller sees a function's
+/// `{name}Result` union, which it writes and reads as the reply's field; an API module takes and
+/// gives a function's results as values, so in `Mode::Api` only the unions the schema declared
+/// are typed.
+fn typed_unions<'a>(schema: &'a Schema<'a>, mode: Mode) -> Vec<&'a Union<'a>> {
+    match mode {
+        Mode::Serializer => schema.unions.iter().collect(),
+        Mode::Api => declared_unions(schema),
+    }
+}
+
+/// The unions the schema declared, without the `{name}Result` union of each function.
+fn declared_unions<'a>(schema: &'a Schema<'a>) -> Vec<&'a Union<'a>> {
+    schema
+        .declarations
+        .iter()
+        .filter_map(|declaration| match *declaration {
+            Declaration::Union(id) => Some(schema.union(id)),
+            Declaration::Enum(_) | Declaration::Struct(_) => None,
+        })
+        .collect()
+}
+
+/// The type of every enum, struct and union, for `Types.luau`.
 pub(crate) fn schema_types<'a>(schema: &'a Schema<'a>) -> Vec<Stmt<'a>> {
     let mut out: Vec<Stmt> = schema.enums.iter().map(enum_alias).collect();
     out.extend(schema.structs.iter().map(|declared| struct_alias(schema, declared)));
-    out.extend(schema.unions.iter().map(|declared| union_alias(schema, declared)));
+    out.extend(declared_unions(schema).into_iter().map(|declared| union_alias(schema, declared)));
     out.push(Stmt::Blank);
     out
 }
@@ -165,9 +172,9 @@ fn handler_declarations<'a>(emitter: &Emitter<'_, 'a>, from: Side, mode: Mode) -
         })
         .collect();
     let mut out = vec![alias(names.type_name, "", TypeBody::Fields(handlers))];
-    // A codec returns both tables to its user (`module::codec_exports`), so it declares them
-    // even when empty. An API module reads a side's table only for the events that side sends.
-    if mode == Mode::Codec || !sent.is_empty() {
+    // A serializer returns both tables to its user (`module::serializer_exports`), so it declares
+    // them even when empty. An API module reads a side's table only for the events that side sends.
+    if mode == Mode::Serializer || !sent.is_empty() {
         let table = emitter.ast.table([], TableStyle::OneLine);
         out.push(typed_local(Name::Fixed(names.table), names.type_name, table));
     }
@@ -176,7 +183,7 @@ fn handler_declarations<'a>(emitter: &Emitter<'_, 'a>, from: Side, mode: Mode) -
 }
 
 /// The types and tables the writers and readers use. An API module holds only the handlers of
-/// what the other side sends; a codec holds both sides'.
+/// what the other side sends; a serializer holds both sides'.
 pub(crate) fn declarations<'a>(emitter: &Emitter<'_, 'a>, target: Target) -> Vec<Stmt<'a>> {
     let schema = emitter.schema;
     let mut out = vec![alias("Stream", "", TypeBody::Inline("buffer".into())), Stmt::Blank];
@@ -186,7 +193,7 @@ pub(crate) fn declarations<'a>(emitter: &Emitter<'_, 'a>, target: Target) -> Vec
     for declared in &schema.structs {
         out.extend([struct_alias(schema, declared), Stmt::Blank]);
     }
-    for declared in &schema.unions {
+    for declared in typed_unions(schema, target.mode()) {
         out.extend([union_alias(schema, declared), Stmt::Blank]);
     }
     for from in Side::BOTH.into_iter().filter(|&from| target.reads(from)) {

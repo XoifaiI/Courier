@@ -10,7 +10,7 @@
 	Every library is loaded and connected before the first cell, so the background work of the
 	others runs during each cell. Libraries take turns in a shuffled order each round, and the first
 	payload each delivers is compared with the one sent. Measures the whole path, remotes and network included, so it is
-	noisier than the Codec run. Set Config.Run to "Throughput" and press Play; the server prints
+	noisier than the Serialize run. Set Config.Run to "Throughput" and press Play; the server prints
 	the results.
 --]=]
 

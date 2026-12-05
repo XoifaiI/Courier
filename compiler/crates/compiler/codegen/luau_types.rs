@@ -3,7 +3,7 @@
 
 use super::options::Mode;
 use crate::luau::{Name, TypedName};
-use crate::schema::{Event, Field, Role, Schema, Side, Type, TypeId};
+use crate::schema::{Event, Field, Role, Schema, Side, Type, TypeId, UNION_TAG, Union};
 
 /// The fields of a view (`@view`) that its receiver gets, and the name of `Read`'s parameter. A
 /// view's type is built here (`luau_type`) and its value in `message/view.rs`.
@@ -11,7 +11,9 @@ pub(crate) const VIEW_COUNT: &str = "Count";
 pub(crate) const VIEW_READ: &str = "Read";
 pub(crate) const VIEW_INDEX: &str = "Index";
 
-/// Whose view of a value a Luau type describes.
+/// Whose view of a value a Luau type describes. The schema's structs and unions are declared as
+/// the receiver sees them, so a sender's view of one that holds an instance or a view is spelled
+/// out where it is used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Perspective {
     /// What a sender passes.
@@ -34,6 +36,30 @@ fn non_nil_type(schema: &Schema, ty: TypeId, perspective: Perspective) -> String
     }
 }
 
+/// `Name: Type` for each of `fields`, as `perspective` sees them.
+fn entries(schema: &Schema, fields: &[Field], perspective: Perspective) -> Vec<String> {
+    fields.iter().map(|field| format!("{}: {}", field.name, luau_type(schema, field.ty, perspective))).collect()
+}
+
+/// A union's table types, as `perspective` sees them. A union whose variants all lack fields is
+/// one table type, with the tag one of the names; otherwise there is one per variant.
+pub(crate) fn union_body(schema: &Schema, declared: &Union, perspective: Perspective) -> String {
+    if declared.variants.iter().all(|variant| variant.fields.is_empty()) {
+        let names: Vec<String> = declared.variants.iter().map(|variant| format!("\"{}\"", variant.name)).collect();
+        return format!("{{ {UNION_TAG}: {} }}", names.join(" | "));
+    }
+    let variants: Vec<String> = declared
+        .variants
+        .iter()
+        .map(|variant| {
+            let mut fields = vec![format!("{UNION_TAG}: \"{}\"", variant.name)];
+            fields.extend(entries(schema, &variant.fields, perspective));
+            format!("{{ {} }}", fields.join(", "))
+        })
+        .collect();
+    variants.join(" | ")
+}
+
 /// The Luau type of a schema type, as `perspective` sees it.
 pub(crate) fn luau_type(schema: &Schema, ty: TypeId, perspective: Perspective) -> String {
     match schema.ty(ty) {
@@ -42,8 +68,24 @@ pub(crate) fn luau_type(schema: &Schema, ty: TypeId, perspective: Perspective) -
         Type::Vector { .. } | Type::RealVector | Type::Unit { .. } => "Vector3".to_string(),
         Type::Rotation { .. } | Type::CFrame { .. } => "CFrame".to_string(),
         Type::Enum(id) => schema.enumeration(*id).name.to_string(),
-        Type::Struct(id) => schema.structure(*id).name.to_string(),
-        Type::Union(id) => schema.union(*id).name.to_string(),
+        Type::Struct(id) => {
+            let declared = schema.structure(*id);
+            let seen = entries(schema, &declared.fields, perspective);
+            if perspective == Perspective::Sender && seen != entries(schema, &declared.fields, Perspective::Receiver) {
+                format!("{{ {} }}", seen.join(", "))
+            } else {
+                declared.name.to_string()
+            }
+        }
+        Type::Union(id) => {
+            let declared = schema.union(*id);
+            let seen = union_body(schema, declared, perspective);
+            if perspective == Perspective::Sender && seen != union_body(schema, declared, Perspective::Receiver) {
+                format!("({seen})")
+            } else {
+                declared.name.to_string()
+            }
+        }
         Type::Optional(inner) => {
             let inner = luau_type(schema, *inner, perspective);
             // Not marked a second time: a receiver's instance is already `Class?`.
@@ -129,9 +171,20 @@ pub(crate) fn parameters<'a>(typed: &[Typed<'a>]) -> Vec<TypedName<'a>> {
     typed.iter().map(Typed::parameter).collect()
 }
 
-/// `(Name: Type, ...) -> results`.
+/// `(Name: Type, ...) -> results`. A parameter whose name a later one has too, such as the
+/// `Sender` before a field named `Sender`, is left unlabelled, so the field keeps its name.
 pub(crate) fn function_type(typed: &[Typed], results: &str) -> String {
-    let labelled: Vec<String> = typed.iter().map(|each| format!("{}: {}", each.name, each.ty)).collect();
+    let labelled: Vec<String> = typed
+        .iter()
+        .enumerate()
+        .map(|(index, each)| {
+            if typed[index + 1..].iter().any(|later| later.name == each.name) {
+                each.ty.clone()
+            } else {
+                format!("{}: {}", each.name, each.ty)
+            }
+        })
+        .collect();
     format!("({}) -> {results}", labelled.join(", "))
 }
 
@@ -141,8 +194,16 @@ pub(crate) fn returns(schema: &Schema, fields: &[Field], perspective: Perspectiv
     format!("({})", types.join(", "))
 }
 
-/// The Luau type of the player who sent a message.
-pub(crate) const SENDER_TYPE: &str = "Player";
+/// The Luau type of whoever sent a message, as readers and handlers take it: a Player in an API
+/// module, which the runtime passes; anything in a serializer, whose caller chooses what stands for
+/// a sender. A native function given an argument that does not match its annotation runs
+/// interpreted, so a serializer's readers must not narrow it.
+pub(crate) fn sender_type(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Api => "Player",
+        Mode::Serializer => "any",
+    }
+}
 
 /// The fields a caller passes: a request's first field is its call id.
 pub(crate) fn arguments<'e, 's>(event: &'e Event<'s>) -> &'e [Field<'s>] {
@@ -152,15 +213,15 @@ pub(crate) fn arguments<'e, 's>(event: &'e Event<'s>) -> &'e [Field<'s>] {
     }
 }
 
-/// The type of an event's handler. `None` only for a reply in an API module: a codec has a
+/// The type of an event's handler. `None` only for a reply in an API module: a serializer has a
 /// handler for every event, replies included.
 pub(crate) fn handler_type(schema: &Schema, event: &Event, mode: Mode) -> Option<String> {
     let mut handler_parameters = Vec::new();
     if event.from == Side::Client {
-        handler_parameters.push(Typed::new("Sender", SENDER_TYPE));
+        handler_parameters.push(Typed::new("Sender", sender_type(mode)));
     }
     match (mode, event.role) {
-        (Mode::Codec, _) | (Mode::Api, Role::Message) => {
+        (Mode::Serializer, _) | (Mode::Api, Role::Message) => {
             handler_parameters.extend(typed_fields(schema, &event.fields, Perspective::Receiver));
             Some(function_type(&handler_parameters, "()"))
         }
@@ -192,6 +253,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_sender_passes_every_instance_its_structs_and_unions_hold() {
+        let schema = crate::schema::parse(
+            "struct Holder { Part: Instance(BasePart), Label: u8 }
+struct Plain { Label: u8 }
+struct Outer { Inner: Holder, Parts: Instance(BasePart)[] }
+union Pick { Some { Part: Instance(BasePart) }, None }
+event Hit from Client { A: Holder, B: Plain, C: Outer, D: Pick?, E: Holder[] }",
+        )
+        .expect("the schema parses");
+        let fields = &schema.events[0].fields;
+        let seen = |perspective| -> Vec<String> {
+            fields.iter().map(|field| luau_type(&schema, field.ty, perspective)).collect()
+        };
+        assert_eq!(seen(Perspective::Receiver), ["Holder", "Plain", "Outer", "Pick?", "{ Holder }"]);
+        assert_eq!(
+            seen(Perspective::Sender),
+            [
+                "{ Part: BasePart, Label: number }",
+                "Plain",
+                "{ Inner: { Part: BasePart, Label: number }, Parts: { BasePart } }",
+                "({ Kind: \"Some\", Part: BasePart } | { Kind: \"None\" })?",
+                "{ { Part: BasePart, Label: number } }",
+            ]
+        );
+    }
+
+    #[test]
     fn calls_name_their_event_sender_and_arguments() {
         let schema = crate::schema::parse(
             "event Move from Client { X: u8, Part: Instance(BasePart) }
@@ -209,5 +297,11 @@ function Buy from Client { Item: u16 } -> { Ok: bool }",
     fn function_types_name_their_parameters() {
         let arguments = [Typed::new("Sender", "Player"), Typed::new("Hit", "number")];
         assert_eq!(function_type(&arguments, "()"), "(Sender: Player, Hit: number) -> ()");
+        let clashing = [Typed::new("Sender", "Player"), Typed::field("Sender", "number")];
+        assert_eq!(
+            function_type(&clashing, "()"),
+            "(Player, Sender: number) -> ()",
+            "a field keeps the label it shares"
+        );
     }
 }

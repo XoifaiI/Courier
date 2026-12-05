@@ -1,8 +1,11 @@
-//! What a name in a schema is: the name a declaration gives, a field's name, or a type a field
-//! uses. It is read from the tokens alone, so it works while the schema does not parse.
+//! What a name in a schema is: the name a declaration gives, a field's name, an enum's value or a
+//! union's variant, an instance's class, or a type a field uses. It is read from the tokens alone,
+//! so it works while the schema does not parse.
 
 use courier_compiler::Span;
-use courier_compiler::schema::{DeclarationKind, Field, Keyword, Role, Schema, SpannedToken, Token, TypeId};
+use courier_compiler::schema::{
+    BuiltInType, DeclarationKind, Field, Keyword, Role, Schema, SpannedToken, Token, TypeId,
+};
 
 /// A declaration found in a file's tokens. `span` is where its name starts.
 #[derive(Debug, Clone, Copy)]
@@ -23,9 +26,70 @@ pub(crate) fn declared_kind(tokens: &[SpannedToken], index: usize) -> Option<Dec
     (keywords_before % 2 == 0).then_some(kind)
 }
 
+/// A token of a unit: the index of its file, and its index among that file's tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UnitToken {
+    pub(crate) file: usize,
+    pub(crate) index: usize,
+}
+
+/// The token where the unit first declares `name`.
+pub(crate) fn declared_name_token(tokens: &[Vec<SpannedToken>], name: &str) -> Option<UnitToken> {
+    tokens.iter().enumerate().find_map(|(file, file_tokens)| {
+        let index = (1..file_tokens.len()).find(|&index| {
+            file_tokens[index].token.word() == Some(name) && declared_kind(file_tokens, index).is_some()
+        })?;
+        Some(UnitToken { file, index })
+    })
+}
+
+/// The index of the last token of the field type that starts at `start`. The type ends before the
+/// next `,` outside its `(` and `[`, `}`, `@` (its attributes) or end of file, or before a `)` that
+/// does not close a `(` of its own.
+pub(crate) fn type_end(tokens: &[SpannedToken], start: usize) -> usize {
+    let mut depth = 0;
+    let mut last = start;
+    for (index, SpannedToken { token, .. }) in tokens.iter().enumerate().skip(start) {
+        match token {
+            Token::Symbol("(" | "[") => depth += 1,
+            Token::Symbol(")" | "]") if depth > 0 => depth -= 1,
+            // Inside `(` or `[`, a comma separates the type's arguments, as in `float(0..1, 0.5)`.
+            Token::Symbol(",") if depth > 0 => {}
+            Token::Symbol("," | "}" | ")" | "@") | Token::End => break,
+            Token::Name(_) | Token::Keyword(_) | Token::Number(_) | Token::Symbol(_) => {}
+        }
+        last = index;
+    }
+    last
+}
+
+/// The index of the last token of the attributes that follow the token at `last`, such as
+/// `@sorted @distinct` or `@weight(2)`, or `last` when none do.
+pub(crate) fn attributes_end(tokens: &[SpannedToken], mut last: usize) -> usize {
+    while tokens.get(last + 1).is_some_and(|next| next.token == Token::Symbol("@"))
+        && tokens.get(last + 2).is_some_and(|name| name.token.word().is_some())
+    {
+        last += 2;
+        if tokens.get(last + 1).is_some_and(|next| next.token == Token::Symbol("(")) {
+            let close = tokens[last + 1..].iter().position(|spanned| spanned.token == Token::Symbol(")"));
+            let Some(close) = close else { return tokens.len().saturating_sub(1) };
+            last += 1 + close;
+        }
+    }
+    last
+}
+
 /// Whether the token at `index` names a field: a name followed by `:`.
 pub(crate) fn is_field_name(tokens: &[SpannedToken], index: usize) -> bool {
     tokens.get(index + 1).is_some_and(|next| next.token == Token::Symbol(":"))
+}
+
+/// Whether the name at `index` is the Roblox class of an `Instance(Class)`, which names no
+/// declaration even when one has its name.
+pub(crate) fn is_instance_class(tokens: &[SpannedToken], index: usize) -> bool {
+    index >= 2
+        && tokens[index - 1].token == Token::Symbol("(")
+        && tokens[index - 2].token.word() == Some(BuiltInType::Instance.text())
 }
 
 /// Every declaration in a file's tokens, in order.
@@ -48,6 +112,11 @@ pub(crate) enum NameUse<'s> {
     Declaration { kind: DeclarationKind, name: &'s str },
     /// A field's name, before its `:`.
     Field { owner: FieldOwner<'s>, name: &'s str },
+    /// An enum's value or a union's variant, where it is declared: `kind` is the enum's or
+    /// union's, and `owner` its name.
+    Member { kind: DeclarationKind, owner: &'s str, name: &'s str },
+    /// The Roblox class of an `Instance(Class)`.
+    InstanceClass,
     /// Any other name, such as a type a field uses.
     Type(&'s str),
 }
@@ -62,50 +131,100 @@ pub(crate) enum FieldOwner<'s> {
     Results(&'s str),
 }
 
-/// How the name at `index` is used; `None` when the token is no name.
+/// How the name at `index` is used; `None` when the token is no name. To ask of every token,
+/// `name_uses` reads the file once.
 pub(crate) fn name_use<'s>(tokens: &[SpannedToken<'s>], index: usize) -> Option<NameUse<'s>> {
+    name_use_in(tokens, index, || Context::at(tokens, index))
+}
+
+/// How each token is used, as `name_use` says, in one pass over the tokens.
+pub(crate) fn name_uses<'s>(tokens: &[SpannedToken<'s>]) -> Vec<Option<NameUse<'s>>> {
+    let mut context = Context::START;
+    (0..tokens.len())
+        .map(|index| {
+            let found = name_use_in(tokens, index, || context);
+            context.pass(tokens, index);
+            found
+        })
+        .collect()
+}
+
+/// How the name at `index` is used, given the `context` it is in when that is needed.
+fn name_use_in<'s>(
+    tokens: &[SpannedToken<'s>],
+    index: usize,
+    context: impl FnOnce() -> Context<'s>,
+) -> Option<NameUse<'s>> {
     let name = tokens[index].token.word()?;
     if let Some(kind) = declared_kind(tokens, index) {
         return Some(NameUse::Declaration { kind, name });
     }
     if is_field_name(tokens, index) {
-        return field_owner(tokens, index).map(|owner| NameUse::Field { owner, name });
+        return field_owner(context()).map(|owner| NameUse::Field { owner, name });
+    }
+    if is_instance_class(tokens, index) {
+        return Some(NameUse::InstanceClass);
+    }
+    if let Some((kind, owner)) = member_owner(context()) {
+        return Some(NameUse::Member { kind, owner, name });
     }
     Some(NameUse::Type(name))
 }
 
-/// What declares the field named at `index`, found by reading the tokens before it: the top level
-/// declaration it is in, the variant for a union's field (the name before a `{` one level in), and
-/// for a function whether a `->` came first, making it a result.
-fn field_owner<'s>(tokens: &[SpannedToken<'s>], index: usize) -> Option<FieldOwner<'s>> {
-    let mut declaration: Option<(DeclarationKind, &str)> = None;
-    let mut variant = None;
-    let mut in_results = false;
-    let mut depth = 0;
-    for before in 0..index {
-        match tokens[before].token {
-            Token::Keyword(Keyword::Declaration(_)) if depth == 0 => {
-                if let Some(kind) = declared_kind(tokens, before + 1)
-                    && let Some(name) = tokens.get(before + 1).and_then(|next| next.token.word())
+/// Where a token is, read from the tokens before it: the top level declaration it is in, the
+/// variant for a token in a union variant's fields (the name before a `{` one level in), whether a
+/// function's `->` came first, and how many braces are open.
+#[derive(Debug, Clone, Copy)]
+struct Context<'s> {
+    declaration: Option<(DeclarationKind, &'s str)>,
+    variant: Option<&'s str>,
+    in_results: bool,
+    depth: usize,
+}
+
+impl<'s> Context<'s> {
+    /// Where the first token is.
+    const START: Context<'static> = Context { declaration: None, variant: None, in_results: false, depth: 0 };
+
+    /// Where the token at `index` is.
+    fn at(tokens: &[SpannedToken<'s>], index: usize) -> Context<'s> {
+        let mut context = Context::START;
+        for before in 0..index {
+            context.pass(tokens, before);
+        }
+        context
+    }
+
+    /// Moves past the token at `index`, to where the next one is.
+    fn pass(&mut self, tokens: &[SpannedToken<'s>], index: usize) {
+        match tokens[index].token {
+            Token::Keyword(Keyword::Declaration(_)) if self.depth == 0 => {
+                if let Some(kind) = declared_kind(tokens, index + 1)
+                    && let Some(name) = tokens.get(index + 1).and_then(|next| next.token.word())
                 {
-                    declaration = Some((kind, name));
-                    variant = None;
-                    in_results = false;
+                    self.declaration = Some((kind, name));
+                    self.variant = None;
+                    self.in_results = false;
                 }
             }
             Token::Symbol("{") => {
-                if depth == 1
-                    && let Some(name) = before.checked_sub(1).and_then(|previous| tokens[previous].token.word())
+                if self.depth == 1
+                    && let Some(name) = index.checked_sub(1).and_then(|previous| tokens[previous].token.word())
                 {
-                    variant = Some(name);
+                    self.variant = Some(name);
                 }
-                depth += 1;
+                self.depth += 1;
             }
-            Token::Symbol("}") => depth -= 1,
-            Token::Symbol("->") if depth == 0 => in_results = true,
+            Token::Symbol("}") => self.depth = self.depth.saturating_sub(1),
+            Token::Symbol("->") if self.depth == 0 => self.in_results = true,
             Token::Name(_) | Token::Keyword(_) | Token::Number(_) | Token::Symbol(_) | Token::End => {}
         }
     }
+}
+
+/// What declares a field named in `context`.
+fn field_owner(context: Context<'_>) -> Option<FieldOwner<'_>> {
+    let Context { declaration, variant, in_results, .. } = context;
     let (kind, name) = declaration?;
     match kind {
         DeclarationKind::Event => Some(FieldOwner::Event(name)),
@@ -115,6 +234,14 @@ fn field_owner<'s>(tokens: &[SpannedToken<'s>], index: usize) -> Option<FieldOwn
         DeclarationKind::Function => Some(FieldOwner::Arguments(name)),
         DeclarationKind::Enum => None,
     }
+}
+
+/// The enum or union whose value or variant a name in `context` is: a name directly inside its
+/// braces that names no field.
+fn member_owner(context: Context<'_>) -> Option<(DeclarationKind, &str)> {
+    let Context { declaration, depth, .. } = context;
+    let (kind, name) = declaration?;
+    (depth == 1 && matches!(kind, DeclarationKind::Enum | DeclarationKind::Union)).then_some((kind, name))
 }
 
 /// The fields `owner` declares, in the parsed schema.
@@ -160,9 +287,8 @@ pub(crate) fn enclosing_field(tokens: &[SpannedToken], index: usize) -> Option<u
     None
 }
 
-/// The type of the field named at `index`.
-pub(crate) fn field_type(schema: &Schema, tokens: &[SpannedToken], index: usize) -> Option<TypeId> {
-    let Some(NameUse::Field { owner, name }) = name_use(tokens, index) else { return None };
+/// The type of the field `owner` declares as `name`, in the parsed schema.
+pub(crate) fn field_type(schema: &Schema, owner: FieldOwner, name: &str) -> Option<TypeId> {
     owner_fields(schema, owner)?.iter().find(|field| field.name == name).map(|field| field.ty)
 }
 
@@ -224,7 +350,11 @@ mod tests {
         let declared = name_use(&tokens, find(&tokens, "Point", 0));
         assert_eq!(declared, Some(NameUse::Declaration { kind: DeclarationKind::Struct, name: "Point" }));
         assert_eq!(name_use(&tokens, find(&tokens, "Point", 1)), Some(NameUse::Type("Point")));
-        assert_eq!(name_use(&tokens, find(&tokens, "Line", 0)), Some(NameUse::Type("Line")), "a variant has no `:`");
+        let line = NameUse::Member { kind: DeclarationKind::Union, owner: "Shape", name: "Line" };
+        assert_eq!(name_use(&tokens, find(&tokens, "Line", 0)), Some(line), "a variant has no `:`");
+        let enum_value = tokenize("enum W { Sword, Bow }").expect("the schema tokenizes");
+        let bow = NameUse::Member { kind: DeclarationKind::Enum, owner: "W", name: "Bow" };
+        assert_eq!(name_use(&enum_value, find(&enum_value, "Bow", 0)), Some(bow));
     }
 
     #[test]
@@ -240,10 +370,20 @@ mod tests {
     fn a_field_name_gives_its_type() {
         let tokens = tokenize(SCHEMA).expect("the schema tokenizes");
         let schema = parse(SCHEMA).expect("the schema parses");
-        let answer = field_type(&schema, &tokens, find(&tokens, "Answer", 0)).expect("a field's type");
+        let Some(NameUse::Field { owner, name }) = name_use(&tokens, find(&tokens, "Answer", 0)) else {
+            panic!("`Answer` names a field")
+        };
+        let answer = field_type(&schema, owner, name).expect("a field's type");
         assert!(matches!(schema.ty(answer), Type::Int { .. }), "{:?}", schema.ty(answer));
         let reply = schema.functions[0].results[0].ty;
         assert_eq!(answer, reply);
-        assert_eq!(field_type(&schema, &tokens, find(&tokens, "Hit", 0)), None, "an event's name is no field");
+        assert_eq!(field_type(&schema, owner, "Missing"), None, "a name the owner does not declare");
+    }
+
+    #[test]
+    fn one_pass_finds_what_each_token_alone_does() {
+        let tokens = tokenize(SCHEMA).expect("the schema tokenizes");
+        let each: Vec<Option<NameUse>> = (0..tokens.len()).map(|index| name_use(&tokens, index)).collect();
+        assert_eq!(name_uses(&tokens), each);
     }
 }

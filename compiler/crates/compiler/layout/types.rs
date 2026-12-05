@@ -16,7 +16,7 @@ use crate::schema::{EnumId, Event, ListForm, Role, Side, UnionId};
 /// The version of the frame format (see the `layout` module's doc). Raise it with every change
 /// to what a frame holds or where; the schema hash covers it, so a server and a client built
 /// with two formats refuse each other when the schema binds.
-pub const WIRE_FORMAT: u32 = 6;
+pub const WIRE_FORMAT: u32 = 7;
 
 id! {
     /// A node in `Layout::nodes`.
@@ -51,7 +51,7 @@ pub fn offset_in_word(position: u32) -> u32 {
 
 /// How a value becomes the whole number a leaf stores.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Codec {
+pub enum Encoding {
     Bool,
     /// Stored as `value - min`, at most `span`. A sized int such as `u8` wraps when out of
     /// range; a ranged one is clamped.
@@ -82,7 +82,7 @@ pub enum Codec {
 /// What a leaf stores.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LeafKind {
-    Value(Codec),
+    Value(Encoding),
     /// Whether an optional value is there.
     Presence,
     /// Whether a delta event's field changed since its last message on the stream, and so is
@@ -153,6 +153,9 @@ pub enum Placement {
     },
     /// Packed into a group, so it has no bits of its own.
     Packed(Digit),
+    /// Always 0, so it takes no bits and nothing is read from the frame: the only value of an
+    /// enum or union.
+    Constant,
 }
 
 impl Group {
@@ -179,7 +182,30 @@ impl Leaf {
 
     /// Whether the leaf is a single bit that is true or false.
     pub fn is_flag(&self) -> bool {
-        matches!(self.kind, LeafKind::Presence | LeafKind::Changed | LeafKind::ByItem | LeafKind::Value(Codec::Bool))
+        matches!(self.kind, LeafKind::Presence | LeafKind::Changed | LeafKind::ByItem | LeafKind::Value(Encoding::Bool))
+    }
+
+    /// A leaf that is always 0, with no bits.
+    pub(super) fn constant(kind: LeafKind, path: PathId) -> Leaf {
+        Leaf { kind, path, placement: Placement::Constant }
+    }
+
+    /// Whether the leaf is always 0, takes no bits and is not read from the frame.
+    pub fn is_constant(&self) -> bool {
+        matches!(self.placement, Placement::Constant)
+    }
+
+    /// The enum whose only value the leaf is, when it is a constant enum.
+    pub fn constant_enum(&self) -> Option<EnumId> {
+        match self.kind {
+            LeafKind::Value(Encoding::Enum { id, .. }) if self.is_constant() => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Whether the leaf is the constant tag of a union of one variant, which is always that one.
+    pub fn is_constant_tag(&self) -> bool {
+        self.is_constant() && matches!(self.kind, LeafKind::Tag { .. })
     }
 
     /// Whether the leaf has bits of its own, rather than being a digit of a group.
@@ -191,7 +217,7 @@ impl Leaf {
     pub fn bits(&self) -> u32 {
         match self.placement {
             Placement::Placed { bits, .. } => bits,
-            Placement::Packed(_) => 0,
+            Placement::Packed(_) | Placement::Constant => 0,
         }
     }
 
@@ -199,7 +225,7 @@ impl Leaf {
     pub fn position(&self) -> u32 {
         match self.placement {
             Placement::Placed { position, .. } => position,
-            Placement::Packed(_) => 0,
+            Placement::Packed(_) | Placement::Constant => 0,
         }
     }
 
@@ -208,14 +234,14 @@ impl Leaf {
     pub fn check_max(&self) -> Option<u64> {
         match self.placement {
             Placement::Placed { check_max, .. } => check_max,
-            Placement::Packed(_) => None,
+            Placement::Packed(_) | Placement::Constant => None,
         }
     }
 
     /// Where the leaf sits in its group's number, if it is packed into one.
     pub fn digit(&self) -> Option<Digit> {
         match self.placement {
-            Placement::Placed { .. } => None,
+            Placement::Placed { .. } | Placement::Constant => None,
             Placement::Packed(digit) => Some(digit),
         }
     }
@@ -225,6 +251,7 @@ impl Leaf {
         match self.placement {
             Placement::Placed { bits, check_max, .. } => check_max.unwrap_or_else(|| mask(bits)),
             Placement::Packed(digit) => digit.base - 1,
+            Placement::Constant => 0,
         }
     }
 
@@ -306,9 +333,16 @@ pub enum BytesKind {
     Buffer,
 }
 
-/// The bytes `characters` of ASCII take, at 7 bits each.
+/// The bits an ASCII character takes in the byte section.
+pub const ASCII_CHARACTER_BITS: u32 = 7;
+
+/// The most bits of padding before a value that starts on a byte: a padded list or an aligned
+/// float.
+pub const MAX_PADDING_BITS: u32 = 7;
+
+/// The bytes `characters` of ASCII take, at `ASCII_CHARACTER_BITS` each.
 pub fn ascii_bytes(characters: u32) -> u32 {
-    (7 * characters).div_ceil(8)
+    (ASCII_CHARACTER_BITS * characters).div_ceil(8)
 }
 
 /// What a `Tail::Instance` holds.
@@ -512,7 +546,7 @@ impl<'a> Layout<'a> {
 
     /// Whether the node is a single bool and nothing else.
     pub fn is_bare_bool(&self, node: NodeId) -> bool {
-        matches!(self.leaves(node), [leaf] if matches!(leaf.kind, LeafKind::Value(Codec::Bool)) && leaf.is_placed())
+        matches!(self.leaves(node), [leaf] if matches!(leaf.kind, LeafKind::Value(Encoding::Bool)) && leaf.is_placed())
             && matches!(self.shape(self.node(node).shape), Shape::Leaf(_))
             && self.tails(node).is_empty()
     }
@@ -603,8 +637,9 @@ impl<'a> Layout<'a> {
         match self.shape(shape) {
             Shape::Vector(axes) => {
                 let [x, y, z] = axes.map(|axis| self.leaf(node, axis));
-                let real =
-                    [x, y, z].iter().all(|leaf| matches!(leaf.kind, LeafKind::Value(Codec::F32)) && leaf.is_placed());
+                let real = [x, y, z]
+                    .iter()
+                    .all(|leaf| matches!(leaf.kind, LeafKind::Value(Encoding::F32)) && leaf.is_placed());
                 if real
                     && x.position().is_multiple_of(8)
                     && y.position() == x.position() + 32

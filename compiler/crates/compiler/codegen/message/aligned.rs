@@ -8,7 +8,7 @@
 use super::head::byte_plus;
 use super::read::Reader;
 use super::write::{Writer, local_number};
-use crate::layout::{Codec, Layout, LeafKind, NodeId, PathId, Tail};
+use crate::layout::{Encoding, Layout, LeafKind, NodeId, PathId, Tail};
 use crate::luau::builtins::{BAND, READF32, READF64, RSHIFT, WRITEF32, WRITEF64};
 use crate::luau::{Ast, Block, ExprId, Name, Stmt, assign, increase, local};
 
@@ -64,9 +64,9 @@ enum Float {
 /// The float of a leaf, none for a double's high word, which its low word's call covers.
 fn float_of(kind: LeafKind) -> Option<Float> {
     match kind {
-        LeafKind::Value(Codec::F32) => Some(Float::Single),
-        LeafKind::Value(Codec::F64 { high: false }) => Some(Float::Double),
-        LeafKind::Value(Codec::F64 { high: true }) => None,
+        LeafKind::Value(Encoding::F32) => Some(Float::Single),
+        LeafKind::Value(Encoding::F64 { high: false }) => Some(Float::Double),
+        LeafKind::Value(Encoding::F64 { high: true }) => None,
         _ => panic!("an aligned float's leaves are floats"),
     }
 }

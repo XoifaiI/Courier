@@ -1,54 +1,43 @@
-//! The errors the editor marks: the compiler's first error in a unit, placed in the file and at the
-//! token it is about.
+//! What the editor marks: every error in a unit (`recovery`), each placed in the file and at the
+//! token it is about, and the warnings (`warnings`) of the part of it that lays out.
 
 use courier_compiler::layout::{self, LayoutFailure, PathStep};
-use courier_compiler::schema::{SchemaFailure, SourceFile, SpannedToken, parse_unit};
+use courier_compiler::schema::{SchemaFailure, SourceFile, parse_unit};
 use lsp_types::{Diagnostic, DiagnosticSeverity, Range};
 
-use crate::declarations::{declared_kind, is_field_name};
+use crate::declarations::{UnitToken, declared_name_token, is_field_name};
+use crate::recovery::{UnitError, recover};
 use crate::source::{FileTokens, lsp_range, token_range, token_width, tokenize_unit};
+use crate::warnings::warnings;
 
-/// The first error in a unit, placed in the file it is in.
-struct FileError {
-    file: usize,
-    range: Range,
-    message: String,
+/// An error or warning, placed in the file it is in.
+pub(crate) struct Finding {
+    pub(crate) file: usize,
+    pub(crate) range: Range,
+    pub(crate) message: String,
+    pub(crate) severity: DiagnosticSeverity,
 }
 
-impl FileError {
+impl Finding {
+    fn error(file: usize, range: Range, message: String) -> Finding {
+        Finding { file, range, message, severity: DiagnosticSeverity::ERROR }
+    }
+
     /// An error with no place to point at, shown at the top of the first file.
-    fn at_top(message: String) -> FileError {
-        FileError { file: 0, range: Range::default(), message }
+    fn at_top(message: String) -> Finding {
+        Finding::error(0, Range::default(), message)
     }
-}
-
-/// A token of a unit: the index of its file, and its index among that file's tokens.
-struct UnitToken {
-    file: usize,
-    index: usize,
-}
-
-/// The first declaration called `name`.
-fn find_declaration(tokens: &[FileTokens], name: &str) -> Option<UnitToken> {
-    for (file, file_tokens) in tokens.iter().enumerate() {
-        for (index, SpannedToken { token, .. }) in file_tokens.iter().enumerate().skip(1) {
-            if token.word() == Some(name) && declared_kind(file_tokens, index).is_some() {
-                return Some(UnitToken { file, index });
-            }
-        }
-    }
-    None
 }
 
 /// A layout error, placed where its path points: the declaration it names, then each field name
 /// in turn. Each field is looked for after the last one found, and one that is not found is
 /// skipped. A path whose declaration is not found points at the top of the first file.
-fn layout_error(files: &[SourceFile], tokens: &[FileTokens], failure: &LayoutFailure) -> FileError {
+fn layout_error(files: &[SourceFile], tokens: &[FileTokens], failure: &LayoutFailure) -> Finding {
     let message = failure.to_string();
     let mut steps = failure.path.iter();
-    let Some(PathStep::Name(declared_name)) = steps.next() else { return FileError::at_top(message) };
-    let Some(UnitToken { file, index: mut found }) = find_declaration(tokens, declared_name) else {
-        return FileError::at_top(message);
+    let Some(PathStep::Name(declared_name)) = steps.next() else { return Finding::at_top(message) };
+    let Some(UnitToken { file, index: mut found }) = declared_name_token(tokens, declared_name) else {
+        return Finding::at_top(message);
     };
     let tokens = &tokens[file];
     for step in steps {
@@ -60,41 +49,63 @@ fn layout_error(files: &[SourceFile], tokens: &[FileTokens], failure: &LayoutFai
         }
     }
     let spanned = &tokens[found];
-    FileError { file, range: lsp_range(files[file].text, spanned.span, token_width(spanned)), message }
+    Finding::error(file, lsp_range(files[file].text, spanned.span, token_width(spanned)), message)
 }
 
 /// A schema error, placed in its file at the token it is about.
-fn schema_error(files: &[SourceFile], tokens: &[FileTokens], failure: &SchemaFailure) -> FileError {
+fn schema_error(files: &[SourceFile], tokens: &[FileTokens], failure: &SchemaFailure) -> Finding {
     let message = failure.error.to_string();
     let file = failure.span.file as usize;
     let (Some(source), Some(file_tokens)) = (files.get(file), tokens.get(file)) else {
-        return FileError::at_top(message);
+        return Finding::at_top(message);
     };
-    FileError { file, range: token_range(source.text, file_tokens, failure.span), message }
+    Finding::error(file, token_range(source.text, file_tokens, failure.span), message)
 }
 
-/// The unit's first error: the compiler's, placed in its file at the token it is about.
-fn first_error(files: &[SourceFile]) -> Option<FileError> {
+/// The unit's errors, each placed in its file at the token it is about, then the warnings of the
+/// part of it that lays out.
+fn findings(files: &[SourceFile]) -> Vec<Finding> {
     let tokens = tokenize_unit(files);
-    let schema = match parse_unit(files) {
-        Ok(schema) => schema,
-        Err(failure) => return Some(schema_error(files, &tokens, &failure)),
-    };
-    layout::layout(&schema).err().map(|failure| layout_error(files, &tokens, &failure))
+    let recovered = recover(files);
+    let mut found: Vec<Finding> = recovered
+        .errors
+        .iter()
+        .map(|error| match error {
+            UnitError::Schema(failure) => schema_error(files, &tokens, failure),
+            UnitError::Layout(failure) => layout_error(files, &tokens, failure),
+        })
+        .collect();
+    if recovered.lays_out
+        && let Ok(schema) = parse_unit(&recovered.files(files))
+        && let Ok(layout) = layout::layout(&schema)
+    {
+        found.extend(warnings(&tokens, &schema, &layout).into_iter().map(|warning| {
+            let UnitToken { file, index } = warning.at;
+            let spanned = &tokens[file][index];
+            Finding {
+                file,
+                range: lsp_range(files[file].text, spanned.span, token_width(spanned)),
+                message: warning.message,
+                severity: DiagnosticSeverity::WARNING,
+            }
+        }));
+    }
+    found
 }
 
-/// The errors of each file of a unit, in the order the files were given. The compiler stops at the
-/// first error, so at most one file gets one. An empty unit still gets one list.
+/// The errors and warnings of each file of a unit, in the order the files were given. An empty
+/// unit still gets one list.
 pub fn diagnose_unit(files: &[SourceFile]) -> Vec<Vec<Diagnostic>> {
     let mut diagnostics = vec![Vec::new(); files.len().max(1)];
-    let Some(error) = first_error(files) else { return diagnostics };
-    diagnostics[error.file].push(Diagnostic {
-        range: error.range,
-        severity: Some(DiagnosticSeverity::ERROR),
-        source: Some("courier".into()),
-        message: error.message,
-        ..Diagnostic::default()
-    });
+    for found in findings(files) {
+        diagnostics[found.file].push(Diagnostic {
+            range: found.range,
+            severity: Some(found.severity),
+            source: Some("courier".into()),
+            message: found.message,
+            ..Diagnostic::default()
+        });
+    }
     diagnostics
 }
 
@@ -103,7 +114,6 @@ mod tests {
     use lsp_types::Position;
 
     use super::*;
-    use crate::hover_unit;
 
     #[test]
     fn a_folder_is_read_as_one() {
@@ -112,9 +122,6 @@ mod tests {
             SourceFile { name: "B.courier", text: "enum Weapon { Sword, Bow }" },
         ];
         assert!(diagnose_unit(&files).iter().all(Vec::is_empty));
-        let hovered = hover_unit(&files, 0, Position { line: 0, character: 28 }).expect("a hover on Weapon");
-        let lsp_types::HoverContents::Markup(shown) = hovered.contents else { panic!("markdown") };
-        assert!(shown.value.starts_with("**Weapon**"));
         let files = [
             SourceFile { name: "A.courier", text: "event Hit from Server { W: Weapon }" },
             SourceFile { name: "B.courier", text: "enum Weapon {}" },
@@ -122,5 +129,31 @@ mod tests {
         let found = diagnose_unit(&files);
         assert!(found[0].is_empty());
         assert_eq!(found[1][0].range.start, Position { line: 0, character: 5 });
+    }
+
+    #[test]
+    fn every_error_is_marked_and_the_rest_still_warns() {
+        let files = [
+            SourceFile {
+                name: "A.courier",
+                text: "struct S { X: Missing }
+event Big from Server unreliable { B: buffer(..2000) }",
+            },
+            SourceFile {
+                name: "B.courier",
+                text: "enum E {}
+event Uses from Server { V: S }",
+            },
+        ];
+        let found: Vec<Vec<(u32, Option<DiagnosticSeverity>)>> = diagnose_unit(&files)
+            .into_iter()
+            .map(|file| file.into_iter().map(|diagnostic| (diagnostic.range.start.line, diagnostic.severity)).collect())
+            .collect();
+        let (error, warning) = (Some(DiagnosticSeverity::ERROR), Some(DiagnosticSeverity::WARNING));
+        assert_eq!(
+            found,
+            [vec![(0, error), (1, warning)], vec![(0, error)]],
+            "Uses breaks only on S, so it is not marked"
+        );
     }
 }

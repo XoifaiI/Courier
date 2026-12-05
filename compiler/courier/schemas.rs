@@ -9,7 +9,7 @@ use crate::command::Target;
 use crate::error::Error;
 
 /// Folders never searched for schemas, besides hidden ones.
-const SKIPPED_FOLDERS: [&str; 3] = ["node_modules", "Packages", "target"];
+const SKIPPED_FOLDERS: [&str; 4] = ["node_modules", "Packages", "DevPackages", "target"];
 
 /// A folder's schemas, compiled together into `output`.
 pub(crate) struct Unit {
@@ -28,6 +28,16 @@ impl Source {
     pub(crate) fn file(&self) -> SourceFile<'_> {
         SourceFile { name: &self.name, text: &self.text }
     }
+}
+
+/// The text of the schema at `path`, without the byte order mark some editors put first, which
+/// the editor's own copy of an open file does not have either.
+pub(crate) fn read_schema(path: &Path) -> std::io::Result<String> {
+    let text = std::fs::read_to_string(path)?;
+    Ok(match text.strip_prefix('\u{feff}') {
+        Some(rest) => rest.to_string(),
+        None => text,
+    })
 }
 
 /// Whether `path` names a schema: a `.courier` file.
@@ -117,10 +127,10 @@ fn find_schema_folders(folder: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
-/// Every folder under the current one that holds a schema, sorted.
-pub(crate) fn schema_folders() -> Vec<PathBuf> {
+/// Every folder from `root` down that holds a schema, sorted.
+pub(crate) fn schema_folders(root: &Path) -> Vec<PathBuf> {
     let mut folders = Vec::new();
-    find_schema_folders(Path::new("."), &mut folders);
+    find_schema_folders(root, &mut folders);
     folders.sort();
     folders
 }
@@ -132,7 +142,7 @@ pub(crate) fn schema_folders() -> Vec<PathBuf> {
 /// `Error::NoSchemas` when a path names a folder with no schema in it.
 pub(crate) fn units(target: &Target) -> Result<Vec<Unit>, Error> {
     match target {
-        Target::EveryFolder => Ok(schema_folders()
+        Target::EveryFolder => Ok(schema_folders(Path::new("."))
             .into_iter()
             .map(|folder| Unit { schemas: schemas_in(&folder), output: tidy_path(&folder) })
             .collect()),
@@ -154,6 +164,15 @@ pub(crate) fn units(target: &Target) -> Result<Vec<Unit>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_schema_is_read_without_its_byte_order_mark() {
+        let path = std::env::temp_dir().join(format!("courier-bom-test-{}.courier", std::process::id()));
+        std::fs::write(&path, "\u{feff}event Hit from Client {}\n").expect("written");
+        let text = read_schema(&path).expect("read");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(text, "event Hit from Client {}\n");
+    }
 
     /// Makes `link` a link to the folder `target`: a symbolic link, or on Windows a junction,
     /// which needs no administrator rights where a symbolic link does.

@@ -10,7 +10,7 @@ use super::read::{ReadContext, Reader};
 use super::values::Stores;
 use super::write::{Context, WriteLocals, Writer, local_number};
 use crate::codegen::emitter::Binding;
-use crate::layout::{Codec, Layout, Leaf, LeafKind, LeafSlot, NodeId, PathId, WORD_BITS, mask};
+use crate::layout::{Encoding, Layout, Leaf, LeafKind, LeafSlot, NodeId, PathId, WORD_BITS, mask};
 use crate::luau::builtins::{
     BAND, BOR, EXTRACT, LSHIFT, MAX, READF32, READF64, READU8, READU16, READU32, READVEC, RSHIFT, WRITEF32, WRITEF64,
     WRITEU8, WRITEU16, WRITEU32, WRITEVEC,
@@ -72,9 +72,9 @@ impl DirectLeaf {
             return None;
         }
         let call = match (leaf.kind, leaf.bits()) {
-            (LeafKind::Value(Codec::F32), _) => Direct::F32,
-            (LeafKind::Value(Codec::F64 { high: false }), _) => Direct::F64,
-            (LeafKind::Value(Codec::F64 { high: true }), _) => return Some(DirectLeaf::HighWord),
+            (LeafKind::Value(Encoding::F32), _) => Direct::F32,
+            (LeafKind::Value(Encoding::F64 { high: false }), _) => Direct::F64,
+            (LeafKind::Value(Encoding::F64 { high: true }), _) => return Some(DirectLeaf::HighWord),
             (_, 8) => Direct::U8,
             (_, 16) => Direct::U16,
             (_, WORD_BITS) => Direct::U32,
@@ -124,7 +124,7 @@ pub(super) struct WordLoop<'a> {
 /// Whether a leaf is an int that wraps over all of its 8, 16 or 32 bits, so its stored number
 /// is its value less its minimum, with no masking.
 pub(super) fn is_raw_int(leaf: &Leaf) -> bool {
-    matches!(leaf.kind, LeafKind::Value(Codec::Int { wraps: true, span, .. }) if span == mask(leaf.bits()))
+    matches!(leaf.kind, LeafKind::Value(Encoding::Int { wraps: true, span, .. }) if span == mask(leaf.bits()))
         && matches!(leaf.bits(), 8 | 16 | WORD_BITS)
 }
 
@@ -139,7 +139,7 @@ impl<'a> Writer<'_, '_, 'a> {
         }
         let leaves = layout.leaves(element);
         let writes = leaves.iter().map(DirectLeaf::of).collect::<Option<Vec<_>>>()?;
-        let is_float = |leaf: &Leaf| matches!(leaf.kind, LeafKind::Value(Codec::F32 | Codec::F64 { .. }));
+        let is_float = |leaf: &Leaf| matches!(leaf.kind, LeafKind::Value(Encoding::F32 | Encoding::F64 { .. }));
         let has_float = leaves.iter().any(is_float);
         let all_raw = leaves.iter().all(|leaf| is_raw_int(leaf) || is_float(leaf));
         (leaves.len() == 1 || has_float || all_raw).then_some(writes)
@@ -195,17 +195,32 @@ impl<'a> Writer<'_, '_, 'a> {
                 .filter_map(|(slot, leaf)| leaf.call().filter(|_| !is_other_axis(slot)).map(|call| (slot, call)))
                 .collect();
             order.sort_by_key(|(slot, _)| std::cmp::Reverse(leaves[*slot].position()));
-            for (slot, call) in order {
+            let at_offset =
+                |offset: u32| if offset == 0 { ast.name(byte) } else { ast.add(ast.name(byte), ast.number(offset)) };
+            let value_of = |slot: usize| match leaves[slot].kind {
+                LeafKind::Value(Encoding::Int { min, .. }) if is_read_in_write(slot) => {
+                    ast.minus(emitter.read(leaves[slot].path), min as f64)
+                }
+                _ => ast.name(locals.leaves[slot]),
+            };
+            let mut rest = order.as_slice();
+            while let Some(&(slot, call)) = rest.first() {
                 let offset = leaves[slot].position() / 8;
-                let at = if offset == 0 { ast.name(byte) } else { ast.add(ast.name(byte), ast.number(offset)) };
+                // Two bytes next to each other go in one `writeu16`, the low byte first and the
+                // high byte times 256, with no `% 256`: a value outside its byte is the
+                // developer's bug and spills into its neighbour.
+                if let (Direct::U8, Some(&(low, Direct::U8))) = (call, rest.get(1))
+                    && !is_first_axis(slot)
+                    && leaves[low].position() / 8 + 1 == offset
+                {
+                    let packed = ast.add(value_of(low), ast.mul(value_of(slot), ast.number(256)));
+                    out.push(ast.run(ast.invoke(WRITEU16, [self.stream(), at_offset(offset - 1), packed])));
+                    rest = &rest[2..];
+                    continue;
+                }
                 let write = if is_first_axis(slot) { WRITEVEC } else { call.write() };
-                let value = match leaves[slot].kind {
-                    LeafKind::Value(Codec::Int { min, .. }) if is_read_in_write(slot) => {
-                        ast.minus(emitter.read(leaves[slot].path), min as f64)
-                    }
-                    _ => ast.name(locals.leaves[slot]),
-                };
-                out.push(ast.run(ast.invoke(write, [self.stream(), at, value])));
+                out.push(ast.run(ast.invoke(write, [self.stream(), at_offset(offset), value_of(slot)])));
+                rest = &rest[1..];
             }
             out.push(increase(ast.name(byte), ast.number(bytes)));
             out
@@ -263,7 +278,7 @@ impl<'a> Writer<'_, '_, 'a> {
             each_word.push(local(item, ast.index(list, index)));
             let value = match leaf.kind {
                 // The top item's shift drops its high bits, so it needs no mask.
-                LeafKind::Value(Codec::Int { min, .. }) if at == per_word - 1 && is_raw_int(&leaf) => {
+                LeafKind::Value(Encoding::Int { min, .. }) if at == per_word - 1 && is_raw_int(&leaf) => {
                     let mut read = None;
                     each_word.extend(emitter.scope(base, || {
                         read = Some(ast.minus(emitter.read(leaf.path), min as f64));

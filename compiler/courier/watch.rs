@@ -1,7 +1,7 @@
 //! `courier watch`: compiling every folder of schemas again whenever its schemas change.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -50,7 +50,7 @@ pub(crate) fn watch(options: &Options) -> ! {
     loop {
         if last_scan.is_none_or(|scanned| scanned.elapsed() >= RESCAN_INTERVAL) {
             last_scan = Some(Instant::now());
-            for folder in schema_folders() {
+            for folder in schema_folders(Path::new(".")) {
                 let output = tidy_path(&folder);
                 watched.entry(folder).or_insert(WatchedFolder { output, snapshot: None });
             }

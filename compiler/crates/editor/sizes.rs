@@ -7,9 +7,11 @@
 
 use std::collections::HashMap;
 
-use courier_compiler::layout::{self, EventLayout, Layout, LeafKind, Measure, Shape, Tail};
+use courier_compiler::layout::{
+    self, ASCII_CHARACTER_BITS, EventLayout, Layout, LeafKind, MAX_PADDING_BITS, MaxSize, Measure, Shape, Tail,
+};
 use courier_compiler::schema::{
-    Bounds, Declaration, Field, ListForm, Role, Schema, Struct, StructId, Type, TypeId, UnionId,
+    Bounds, Declaration, Field, ListForm, Role, Schema, Struct, StructId, Type, TypeId, Variant,
 };
 
 use crate::declarations::FieldOwner;
@@ -185,13 +187,22 @@ pub(crate) fn type_text(schema: &Schema, ty: TypeId) -> String {
                 format!("exactly {fixed} characters in {} bytes, in the byte section", layout::ascii_bytes(fixed))
             }
             (None, Bounds::Within { .. }) => {
-                format!("{}, then 7 bits a character in the byte section", sized_text(bits, "length"))
+                format!(
+                    "{}, then {ASCII_CHARACTER_BITS} bits a character in the byte section",
+                    sized_text(bits, "length")
+                )
             }
             (None, Bounds::Unbounded) => {
-                format!("a length of at least {}, then 7 bits a character in the byte section", bits_text(min_bits))
+                let length = bits_text(min_bits);
+                format!(
+                    "a length of at least {length}, then {ASCII_CHARACTER_BITS} bits a character in the byte section"
+                )
             }
         },
         Type::Instance { .. } | Type::Handle => "no bits; it is sent beside the frame as an InstanceHandle".to_string(),
+        Type::Union(_) if bits == 0 => {
+            "no variant tag, as it has one variant, then the chosen variant's fields".to_string()
+        }
         Type::Union(_) => format!("{}, then the chosen variant's fields", sized_text(bits, "variant tag")),
         Type::Optional(inner) if matches!(schema.ty(*inner), Type::Union(_)) => {
             format!("{}, 0 for nil, then the chosen variant's fields", sized_text(bits, "variant tag"))
@@ -201,6 +212,7 @@ pub(crate) fn type_text(schema: &Schema, ty: TypeId) -> String {
             format!("{}, nil or one of {} names", bits_text(bits), schema.enumeration(*id).values.len())
         }
         Type::Optional(inner) => format!("a presence bit; when present, {}", type_text(schema, *inner)),
+        Type::Enum(id) if schema.enumeration(*id).values.len() == 1 => format!("{}, its one name", bits_text(bits)),
         Type::Enum(id) => format!("{}, one of {} names", bits_text(bits), schema.enumeration(*id).values.len()),
         Type::Struct(id) if variable => {
             let variable_fields = quoted_list(&variable_field_names(schema, &schema.structure(*id).fields));
@@ -323,19 +335,25 @@ fn message_heading(layout: &Layout, message: &EventLayout, name: &str, variable_
         0 => "with no id, as no other event shares its remote".to_string(),
         bits => format!("the {bits} bit id included"),
     };
-    // An event's floats on bytes after its head take up to 7 bits of padding before them.
+    // An event's floats on bytes after its head take up to `MAX_PADDING_BITS` before them.
     let aligned = layout.tails(message.node).iter().any(|tail| matches!(tail, Tail::Aligned { .. }));
     if aligned && variable_fields.is_empty() {
         format!(
-            "**{name}**: {total} to {} per message, {id_text}; up to 7 bits before its floats put them on a byte",
-            bits_text(total + 7)
+            "**{name}**: {total} to {} per message, {id_text}; up to {MAX_PADDING_BITS} bits before its floats put \
+             them on a byte",
+            bits_text(total + MAX_PADDING_BITS)
         )
     } else if layout::varies(layout, message.node) {
         let mut more = if variable_fields.is_empty() { "its fields".to_string() } else { quoted_list(variable_fields) };
         if aligned {
-            more.push_str(" and the up to 7 bits before its floats");
+            more.push_str(&format!(" and the up to {MAX_PADDING_BITS} bits before its floats"));
         }
-        format!("**{name}**: at least {} per message, {id_text}; more with {more}", bits_text(total))
+        let most = match layout.max_size(message.node) {
+            MaxSize::Bytes(bytes) => format!("; at most {bytes} bytes in a frame of its own"),
+            MaxSize::Unbounded => "; no maximum, as a list, map or text has no bound".to_string(),
+            MaxSize::Unknown => String::new(),
+        };
+        format!("**{name}**: at least {} per message, {id_text}; more with {more}{most}", bits_text(total))
     } else {
         format!("**{name}**: {} per message ({}), {id_text}", bits_text(total), bytes_text(total))
     }
@@ -355,14 +373,11 @@ pub(crate) fn message_text(schema: &Schema, layout: &Layout, message: &EventLayo
         lines.push(format!("- `{}`: {}", field.name, sent_field_text(schema, field.ty, delta)));
     }
     lines.insert(0, message_heading(layout, message, &declared.name, &variable_fields));
-    lines.join(
-        "
-",
-    )
+    lines.join("\n")
 }
 
 /// The struct, union or enum called `name`.
-fn find_declaration(schema: &Schema, name: &str) -> Option<Declaration> {
+fn declared_type(schema: &Schema, name: &str) -> Option<Declaration> {
     schema.declarations.iter().copied().find(|declaration| declaration.name(schema) == name)
 }
 
@@ -373,17 +388,17 @@ fn declared_size(sized: &SizedSchema, declaration: Declaration) -> String {
 
 /// How the struct, union or enum called `name` is sent, as its hover text starts: `24 bits`.
 pub(crate) fn declaration_size(sized: &SizedSchema, name: &str) -> Option<String> {
-    let declaration = find_declaration(sized.schema(), name)?;
+    let declaration = declared_type(sized.schema(), name)?;
     Some(declared_size(sized, declaration))
 }
 
-/// A markdown list item per variant of the union, saying how its fields are sent. A variant's
+/// A markdown list item per variant of `variants`, saying how its fields are sent. A variant's
 /// fields are measured as a struct of them, and a variant is no struct of the schema, so each is
 /// added to one copy of it.
-fn variant_lines(schema: &Schema, union: UnionId) -> Vec<String> {
+fn variant_lines<'v>(schema: &Schema, variants: impl IntoIterator<Item = &'v Variant<'v>>) -> Vec<String> {
     let mut copy = schema.clone();
     let mut lines = Vec::new();
-    for variant in &schema.union(union).variants {
+    for variant in variants {
         if variant.fields.is_empty() {
             lines.push(format!("- `{}`: no fields", variant.name));
             continue;
@@ -400,22 +415,48 @@ fn variant_lines(schema: &Schema, union: UnionId) -> Vec<String> {
 /// variants or its values.
 pub(crate) fn declaration_text(sized: &SizedSchema, name: &str) -> Option<String> {
     let schema = sized.schema();
-    let declaration = find_declaration(schema, name)?;
-    let mut lines = vec![format!("**{name}**: {}", declared_size(sized, declaration))];
-    match declaration {
-        Declaration::Struct(id) => lines.extend(field_lines(schema, &schema.structure(id).fields)),
-        Declaration::Union(id) => lines.extend(variant_lines(schema, id)),
+    let declaration = declared_type(schema, name)?;
+    let heading = format!("**{name}**: {}", declared_size(sized, declaration));
+    let lines = match declaration {
+        Declaration::Struct(id) => [vec![heading], field_lines(schema, &schema.structure(id).fields)].concat(),
+        Declaration::Union(id) => [vec![heading], variant_lines(schema, &schema.union(id).variants)].concat(),
         Declaration::Enum(id) => {
             let values: Vec<&str> = schema.enumeration(id).values.iter().map(|value| value.as_ref()).collect();
             if values.len() <= MAX_LISTED_ENUM_VALUES {
-                lines[0] = format!("{}: {}", lines[0], quoted_list(&values));
+                vec![format!("{heading}: {}", quoted_list(&values))]
+            } else {
+                vec![heading]
             }
         }
-    }
-    Some(lines.join(
-        "
-",
-    ))
+    };
+    Some(lines.join("\n"))
+}
+
+/// Hover text for the value or variant `name` of the enum or union `owner`: where it comes among
+/// them, the tag it is sent as, and for a variant how its fields are sent.
+pub(crate) fn member_text(sized: &SizedSchema, owner: &str, name: &str) -> Option<String> {
+    let schema = sized.schema();
+    let (position, count, lines) = match declared_type(schema, owner)? {
+        Declaration::Enum(id) => {
+            let values = &schema.enumeration(id).values;
+            (values.iter().position(|value| value == name)?, values.len(), Vec::new())
+        }
+        Declaration::Union(id) => {
+            let variants = &schema.union(id).variants;
+            let position = variants.iter().position(|variant| variant.name == name)?;
+            (position, variants.len(), variant_lines(schema, [&variants[position]]))
+        }
+        Declaration::Struct(_) => return None,
+    };
+    let what = if lines.is_empty() { "name" } else { "variant" };
+    // A tag counts from 0, or from 1 where the type is optional, which keeps 0 for nil.
+    let mut text = vec![format!(
+        "**{name}**: {what} {} of {count} of `{owner}`, sent as {position}, or {} where it is optional",
+        position + 1,
+        position + 1
+    )];
+    text.extend(lines);
+    Some(text.join("\n"))
 }
 
 #[cfg(test)]
@@ -428,6 +469,8 @@ mod tests {
 enum Many { M1, M2, M3, M4, M5, M6, M7, M8, M9 }
 struct Point { X: u8, Y: u8 }
 union Shape { Dot { Size: u8 }, Line }
+union Lonely { Alone }
+enum Solo { Only }
 event Hit from Server { Damage: u8 }
 event Say from Client { Text: string, Loud: bool }
 event Aim from Client unreliable { At: vector, Turn: f32 }
@@ -489,6 +532,12 @@ event Types from Client {
         );
         assert_eq!(text("Weapon"), "**Weapon**: 2 bits, one of 3 names: `Sword`, `Bow` and `Axe`");
         assert_eq!(text("Many"), "**Many**: 4 bits, one of 9 names", "only a short enum lists its names");
+        assert_eq!(
+            text("Lonely"),
+            "**Lonely**: no variant tag, as it has one variant, then the chosen variant's fields
+- `Alone`: no fields"
+        );
+        assert_eq!(text("Solo"), "**Solo**: 0 bits, its one name: `Only`");
         assert_eq!(declaration_text(&schema, "Hit"), None, "an event is not a declaration with a size");
     }
 
@@ -503,7 +552,7 @@ event Types from Client {
         );
         let [say] = message_layouts(&schema, &layout, "Say")[..] else { panic!("one message") };
         let text = message_text(&schema, &layout, say);
-        assert!(text.ends_with("; more with `Text`\n- `Text`: a length of at least 4 bits, then its bytes in the byte section\n- `Loud`: 1 bit"), "{text}");
+        assert!(text.ends_with("; more with `Text`; no maximum, as a list, map or text has no bound\n- `Text`: a length of at least 4 bits, then its bytes in the byte section\n- `Loud`: 1 bit"), "{text}");
         assert!(text.starts_with("**Say**: at least "), "{text}");
     }
 

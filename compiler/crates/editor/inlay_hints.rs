@@ -1,35 +1,14 @@
 //! Inlay hints: the bits each field and each message takes, shown after it.
 
 use courier_compiler::Span;
-use courier_compiler::layout::{self, EventLayout, Layout};
-use courier_compiler::schema::{
-    DeclarationKind, Schema, SourceFile, SpannedToken, Token, Type, TypeId, parse_unit, tokenize,
-};
+use courier_compiler::layout::{self, EventLayout, Layout, MaxSize};
+use courier_compiler::schema::{DeclarationKind, Schema, SourceFile, SpannedToken, Type, TypeId, parse_unit, tokenize};
 use lsp_types::{InlayHint, InlayHintLabel};
 
-use crate::declarations::{FieldOwner, NameUse, field_type, name_use};
+use crate::declarations::{FieldOwner, NameUse, field_type, name_uses, type_end};
+use crate::recovery::recover;
 use crate::sizes::{DOES_NOT_LAY_OUT, Size, field_changed_flag_bits, message_layouts, message_min_bits};
 use crate::source::{lsp_position, token_width};
-
-/// The index of the last token of the field type that starts at `start`. The type ends before the
-/// next `,` outside its `(` and `[`, `}`, `@` (its attributes) or end of file, or before a `)` that
-/// does not close a `(` of its own.
-fn type_end(tokens: &[SpannedToken], start: usize) -> usize {
-    let mut depth = 0;
-    let mut last = start;
-    for (index, SpannedToken { token, .. }) in tokens.iter().enumerate().skip(start) {
-        match token {
-            Token::Symbol("(" | "[") => depth += 1,
-            Token::Symbol(")" | "]") if depth > 0 => depth -= 1,
-            // Inside `(` or `[`, a comma separates the type's arguments, as in `float(0..1, 0.5)`.
-            Token::Symbol(",") if depth > 0 => {}
-            Token::Symbol("," | "}" | ")" | "@") | Token::End => break,
-            Token::Name(_) | Token::Keyword(_) | Token::Number(_) | Token::Symbol(_) => {}
-        }
-        last = index;
-    }
-    last
-}
 
 /// The inlay hint after the type of the field `field` of `owner`: its bits in its message.
 fn field_hint(schema: &Schema, layout: &Layout, owner: FieldOwner, field: &str, ty: TypeId) -> String {
@@ -46,9 +25,14 @@ fn field_hint(schema: &Schema, layout: &Layout, owner: FieldOwner, field: &str, 
     }
 }
 
-/// The inlay hint after an event or function name: each message's bits.
+/// The inlay hint after an event or function name: each message's bits, and the most bytes one
+/// whose size varies can take when that has a bound.
 fn message_hint(layout: &Layout, message: &EventLayout) -> String {
-    Size::new(message_min_bits(layout, message), layout::varies(layout, message.node)).short_text()
+    let size = Size::new(message_min_bits(layout, message), layout::varies(layout, message.node));
+    match (size, layout.max_size(message.node)) {
+        (Size::AtLeast(_), MaxSize::Bytes(bytes)) => format!("{}, \u{2264} {bytes} bytes", size.short_text()),
+        (Size::AtLeast(_) | Size::Exactly(_), _) => size.short_text(),
+    }
 }
 
 /// A hint placed just after `after`.
@@ -67,17 +51,18 @@ fn hint_after(text: &str, after: SpannedToken, label: String) -> InlayHint {
 }
 
 /// A hint after each field's type with its bits, and after each event or function name with its
-/// messages' bits (`, reply ` between a function's request and reply). Empty when the unit does not lay
-/// out.
+/// messages' bits (`, reply ` between a function's request and reply), for each declaration that
+/// lays out.
 pub fn inlay_hints_unit(files: &[SourceFile], current: usize) -> Vec<InlayHint> {
     let Some(text) = files.get(current).map(|file| file.text) else { return Vec::new() };
-    let (Ok(tokens), Ok(schema)) = (tokenize(text), parse_unit(files)) else { return Vec::new() };
+    let recovered = recover(files);
+    let (Ok(tokens), Ok(schema)) = (tokenize(text), parse_unit(&recovered.files(files))) else { return Vec::new() };
     let Ok(layout) = layout::layout(&schema) else { return Vec::new() };
     let mut hints = Vec::new();
-    for index in 0..tokens.len() {
-        let (label, end) = match name_use(&tokens, index) {
+    for (index, used) in name_uses(&tokens).into_iter().enumerate() {
+        let (label, end) = match used {
             Some(NameUse::Field { owner, name }) => {
-                let Some(ty) = field_type(&schema, &tokens, index) else { continue };
+                let Some(ty) = field_type(&schema, owner, name) else { continue };
                 // The type starts after the field's name and its `:`.
                 (field_hint(&schema, &layout, owner, name, ty), type_end(&tokens, index + 2))
             }
@@ -86,6 +71,10 @@ pub fn inlay_hints_unit(files: &[SourceFile], current: usize) -> Vec<InlayHint> 
                     .iter()
                     .map(|message| message_hint(&layout, message))
                     .collect();
+                // A declaration recovery blanked out has no messages.
+                if sizes.is_empty() {
+                    continue;
+                }
                 (sizes.join(", reply "), index)
             }
             Some(
@@ -93,6 +82,8 @@ pub fn inlay_hints_unit(files: &[SourceFile], current: usize) -> Vec<InlayHint> 
                     kind: DeclarationKind::Enum | DeclarationKind::Struct | DeclarationKind::Union,
                     ..
                 }
+                | NameUse::Member { .. }
+                | NameUse::InstanceClass
                 | NameUse::Type(_),
             )
             | None => continue,
@@ -124,7 +115,7 @@ mod tests {
     #[test]
     fn hints_give_each_field_and_message_its_bits() {
         let hints = hints("event Hit from Server { Damage: int(0..100), Tags: u8[..4] }");
-        assert_eq!(hints[0].1, "9+ bits");
+        assert_eq!(hints[0].1, "9+ bits, \u{2264} 6 bytes", "7 + 3 + 4 * 8 bits");
         assert_eq!(hints[1], (Position::new(0, 43), "7 bits".to_string()));
         assert_eq!(hints[2], (Position::new(0, 58), "3+ bits".to_string()));
     }

@@ -22,7 +22,7 @@ use super::read::{ReadContext, Reader, Start};
 use super::write::{Context, Writer};
 use crate::codegen::emitter::{Binding, Emitter};
 use crate::codegen::pieces::Piece;
-use crate::layout::{Codec, Layout, LeafKind, NodeId, PathId, Tail};
+use crate::layout::{Encoding, Layout, LeafKind, NodeId, PathId, Tail};
 use crate::luau::builtins::{BAND, COUNTRZ, LSHIFT, MIN, TABLE_CLONE};
 use crate::luau::{Ast, BinOp, Block, ExprId, Name, Stmt, TableStyle, assign, increase, local, typed_local, when};
 use crate::schema::Side;
@@ -378,7 +378,7 @@ impl<'a> Writer<'_, '_, 'a> {
         let value = self.emitter.read(field.path);
         match (layout.leaves(field.node), layout.tails(field.node)) {
             ([leaf], []) => match leaf.kind {
-                LeafKind::Value(Codec::Float { min, step, steps }) => self.stored_float(min, step, steps, value),
+                LeafKind::Value(Encoding::Float { min, step, steps }) => self.stored_float(min, step, steps, value),
                 _ => value,
             },
             _ => value,

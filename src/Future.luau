@@ -5,13 +5,13 @@
 	Future: a call whose results you can wait on
 
 	A Future is Pending until it ends as Succeeded, Failed or Cancelled, and every change of
-	Status goes through Conclude. Wait gives the results of a Succeeded Future and nothing for any
-	other: a Failed one, a cancelled one, or a Wait that timed out. Happened is true when the call
-	succeeded. Cancelled is true for a cancelled or failed Future, and gives the reason if it
-	failed. Data gives the results of an ended Future. A Future whose callback returns another
-	Future ends when that one does, the same way, unless it is cancelled first. Pending gives a
-	Future and the Done that ends it; its OnCancel runs if it is cancelled or times out before
-	Done
+	Status goes through Conclude. Wait gives true and the results of a Succeeded Future, and false
+	for any other: a Failed one, a cancelled one, or a Wait that timed out. Data gives the same for
+	an ended Future. Happened is true when the call succeeded. Cancelled is true for a cancelled or
+	failed Future, and gives the reason, always a string, if it failed. A Future whose callback
+	returns another Future ends when that one does, the same way, unless it is cancelled first.
+	Pending gives a Future and the Done that ends it; its OnCancel runs if it is cancelled before
+	Done. The public Future type holds only the methods, so a caller cannot reach Status or Values
 
 	A Future's status is set, its thread cleared and its OnCancel run before the threads waiting
 	on it are resumed, so a waiter sees an ended Future
@@ -21,13 +21,13 @@
 	metatable, as a value passed between VMs is, is still a Future: IsFuture is the one test for
 	it, and FromCopy gives such a copy its metatable back
 
-	Return type: New, Pending, IsFuture, FromCopy, and Completed, Cancelled and Errored for
-	Futures that have already ended
+	Return type: New, Pending, IsFuture, FromCopy, Completed, Cancelled and Errored for Futures
+	that have already ended, and TIMED_OUT, the reason a timed out Future failed with
 	Example usage:
 		local Done = Future.New(function()
 			return 1
 		end)
-		print(Done:Wait(5))
+		local Succeeded, Value = Done:Wait(5)
 --]=]
 
 local Runner = require("./Runner")
@@ -36,13 +36,13 @@ local Spawn = Runner.Spawn
 
 type Packed = { n: number, [number]: any }
 
-export type Status = "Pending" | "Succeeded" | "Failed" | "Cancelled"
+type Status = "Pending" | "Succeeded" | "Failed" | "Cancelled"
 
 type FutureData = {
 	__future: boolean,
 	Status: Status,
 	Values: Packed?,
-	Reason: any,
+	Reason: string?,
 
 	Waiting: { thread },
 	Timeouts: { thread },
@@ -51,18 +51,27 @@ type FutureData = {
 	OnCancel: (() -> ())?,
 }
 
-type FutureImpl<T...> = {
-	__index: FutureImpl<T...>,
+type FutureImpl = {
+	__index: FutureImpl,
 
-	Wait: (self: FutureData, Timeout: number?) -> T...,
+	Wait: (self: FutureData, Timeout: number?) -> (boolean, ...any),
 	Cancel: (self: FutureData) -> (),
 
-	Data: (self: FutureData) -> T...,
+	Data: (self: FutureData) -> (boolean, ...any),
 	Happened: (self: FutureData) -> boolean,
-	Cancelled: (self: FutureData) -> (boolean, any),
+	Cancelled: (self: FutureData) -> (boolean, string?),
 }
 
-export type Future<T...> = setmetatable<FutureData, FutureImpl<T...>>
+export type Future<T...> = {
+	read Wait: (self: Future<T...>, Timeout: number?) -> (boolean, T...),
+	read Cancel: (self: Future<T...>) -> (),
+
+	read Data: (self: Future<T...>) -> (boolean, T...),
+	read Happened: (self: Future<T...>) -> boolean,
+	read Cancelled: (self: Future<T...>) -> (boolean, string?),
+}
+
+export type Done = (Success: boolean, ...any) -> ()
 
 type FutureReference = setmetatable<{ read Inst: FutureData }, { __mode: "v" }>
 type TimeoutReference = setmetatable<{ read Inst: FutureData, read Caller: thread }, { __mode: "v" }>
@@ -72,9 +81,8 @@ local ALREADY_HAPPENED = "Future already happened or was cancelled"
 local TIMED_OUT = "Future timed out"
 
 local Pack = table.pack :: (...any) -> Packed
-local NO_VALUES = table.freeze({}) :: { any }
 
-local Future = {} :: FutureImpl<...any>
+local Future = {} :: FutureImpl
 Future.__index = Future
 
 local function TryRemove(List: { thread }, Value: thread): boolean
@@ -82,15 +90,15 @@ local function TryRemove(List: { thread }, Value: thread): boolean
 	return Position ~= nil and table.remove(List, Position) ~= nil
 end
 
-local function Unpack(self: FutureData): ...any
+local function Results(self: FutureData): (boolean, ...any)
 	local Values = self.Values
-	if Values == nil then
-		return table.unpack(NO_VALUES)
+	if self.Status ~= "Succeeded" or Values == nil then
+		return false
 	end
-	return table.unpack(Values, 1, Values.n)
+	return true, table.unpack(Values, 1, Values.n)
 end
 
-local function Conclude(self: FutureData, Status: Status, Values: Packed?, Reason: any)
+local function Conclude(self: FutureData, Status: Status, Values: Packed?, Reason: string?)
 	self.Status = Status
 	self.Values = Values
 	self.Reason = Reason
@@ -117,7 +125,7 @@ local function IsFuture(Value: unknown): boolean
 	return type(Value) == "table" and rawget(Value :: { [string]: unknown }, "__future") == true
 end
 
-local function FromCopy(Value: unknown): Future<...any>?
+local function FromCopy(Value: unknown): FutureData?
 	if not IsFuture(Value) then
 		return nil
 	end
@@ -127,16 +135,16 @@ local function FromCopy(Value: unknown): Future<...any>?
 		Copy.Timeouts = {}
 		setmetatable(Copy :: any, Future)
 	end
-	return Copy :: any
+	return Copy
 end
 
 local function Adopt(self: FutureData, Inner: FutureData)
 	Conclude(self, Inner.Status, Inner.Values, Inner.Reason)
-	Wake(self, Unpack(self))
+	Wake(self, Results(self))
 end
 
-local function Follow(self: FutureData, Inner: Future<...any>)
-	Inner:Wait()
+local function Follow(self: FutureData, Inner: FutureData)
+	Future.Wait(Inner)
 	if self.Status ~= "Pending" then
 		return
 	end
@@ -148,8 +156,8 @@ local function Settle(self: FutureData, Success: boolean, ...: any)
 		return
 	end
 	if not Success then
-		Conclude(self, "Failed", nil, (...))
-		Wake(self)
+		Conclude(self, "Failed", nil, tostring((...)))
+		Wake(self, false)
 		return
 	end
 
@@ -157,7 +165,7 @@ local function Settle(self: FutureData, Success: boolean, ...: any)
 	local Inner = FromCopy(Values[1])
 	if Inner == nil then
 		Conclude(self, "Succeeded", Values)
-		Wake(self, ...)
+		Wake(self, true, ...)
 	elseif Inner.Status == "Pending" then
 		self.Thread = Spawn(Follow, self, Inner)
 	else
@@ -208,10 +216,10 @@ local function TimeoutTask(Reference: TimeoutReference)
 		Future.Cancel(Inst)
 	end
 
-	task.spawn(Caller)
+	task.spawn(Caller, false)
 end
 
-local function Create<T...>(Status: Status, Values: Packed?, Reason: any): Future<T...>
+local function Create<T...>(Status: Status, Values: Packed?, Reason: string?): Future<T...>
 	local Body: FutureData = {
 		__future = true,
 		Status = Status,
@@ -225,36 +233,18 @@ end
 
 local function New<Args..., Ret...>(Callback: (Args...) -> Ret..., ...: Args...): Future<Ret...>
 	local NewFuture: Future<Ret...> = Create("Pending")
-	local WeakReference: FutureReference = setmetatable({ Inst = NewFuture }, { __mode = "v" })
+	local WeakReference: FutureReference = setmetatable({ Inst = NewFuture :: any }, { __mode = "v" })
 	Spawn(FutureTask, Callback, WeakReference, ...)
 	return NewFuture
 end
 
-local function Pending<T...>(Timeout: number?, OnCancel: (() -> ())?): (Future<T...>, (Success: boolean, ...any) -> ())
+local function Pending<T...>(OnCancel: (() -> ())?): (Future<T...>, Done)
 	local NewFuture: Future<T...> = Create("Pending")
-	local Body: FutureData = NewFuture
+	local Body: FutureData = NewFuture :: any
 	Body.OnCancel = OnCancel
-	local Timer: thread? = nil
 
 	local function Done(Success: boolean, ...: any)
-		if Timer and coroutine.status(Timer) == "suspended" then
-			task.cancel(Timer)
-		end
 		Settle(Body, Success, ...)
-	end
-
-	if Timeout then
-		Timer = task.delay(Timeout, function()
-			if Body.Status ~= "Pending" then
-				return
-			end
-			Conclude(Body, "Failed", nil, TIMED_OUT)
-			if OnCancel then
-				OnCancel()
-			end
-			Wake(Body)
-		end)
-		Body.Thread = Timer
 	end
 
 	return NewFuture, Done
@@ -272,9 +262,9 @@ local function Errored<T...>(ErrorMessage: string): Future<T...>
 	return Create("Failed", nil, ErrorMessage)
 end
 
-function Future.Wait(self: FutureData, Timeout: number?): ...any
+function Future.Wait(self: FutureData, Timeout: number?): (boolean, ...any)
 	if self.Status ~= "Pending" then
-		return Unpack(self)
+		return Results(self)
 	end
 
 	local Caller = coroutine.running()
@@ -301,24 +291,24 @@ function Future.Cancel(self: FutureData)
 	if OnCancel then
 		OnCancel()
 	end
-	Wake(self)
+	Wake(self, false)
 end
 
 function Future.Happened(self: FutureData): boolean
 	return self.Status == "Succeeded"
 end
 
-function Future.Cancelled(self: FutureData): (boolean, any)
+function Future.Cancelled(self: FutureData): (boolean, string?)
 	local Status = self.Status
 	if Status == "Failed" then
 		return true, self.Reason
 	end
-	return Status == "Cancelled"
+	return Status == "Cancelled", nil
 end
 
-function Future.Data(self: FutureData): ...any
+function Future.Data(self: FutureData): (boolean, ...any)
 	assert(self.Status ~= "Pending", HASNT_HAPPENED)
-	return Unpack(self)
+	return Results(self)
 end
 
 table.freeze(Future)
@@ -326,9 +316,11 @@ return table.freeze({
 	New = New,
 	Pending = Pending,
 	IsFuture = IsFuture,
-	FromCopy = FromCopy,
+	FromCopy = FromCopy :: (Value: unknown) -> Future<...any>?,
 
 	Completed = Completed,
 	Cancelled = Cancelled,
 	Errored = Errored,
+
+	TIMED_OUT = TIMED_OUT,
 })

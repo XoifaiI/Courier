@@ -9,7 +9,7 @@ local function AppendTo(Stream: Stream, From: Stream)
 	local Top = buffer.readu32(Stream, HEADER_TOP)
 	local Body = if Mark > 0 then bit32.band(Cursor + Lead + 7, 0xFFFFFFF8) else Cursor + Bits
 	if Body + Rest > (if Bytes > 0 then (Top - Bytes) * 8 - GAP else buffer.readu32(Stream, HEADER_LIMIT)) then
-		Full(Stream, Bits, Bytes)
+		Full(Stream, Lead, Rest, Mark > 0, Bytes)
 		Cursor = buffer.readu32(Stream, HEADER_CURSOR)
 		Top = buffer.readu32(Stream, HEADER_TOP)
 		Body = if Mark > 0 then bit32.band(Cursor + Lead + 7, 0xFFFFFFF8) else Cursor + Bits

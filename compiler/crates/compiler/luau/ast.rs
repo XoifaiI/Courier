@@ -502,8 +502,16 @@ impl<'a> Ast<'a> {
         self.binary(BinOp::Sub, left, right)
     }
 
+    /// `left * right`; a factor of 1 is left out, which Luau's compiler does not do for a variable.
     pub fn mul(&self, left: ExprId, right: ExprId) -> ExprId {
-        self.binary(BinOp::Mul, left, right)
+        let is_one = |id: ExprId| self.expr(id) == Expr::Number(1.0);
+        if is_one(right) {
+            left
+        } else if is_one(left) {
+            right
+        } else {
+            self.binary(BinOp::Mul, left, right)
+        }
     }
 
     pub fn floor_div(&self, left: ExprId, right: ExprId) -> ExprId {
@@ -603,6 +611,38 @@ impl<'a> Ast<'a> {
             let offset = self.number(offset);
             self.sub(base, offset)
         }
+    }
+
+    /// `body` with each of `declared` declared where `body` first assigns it, as a statement of
+    /// the block itself: `local V: number = value` in place of `V = value`. A name `body` assigns
+    /// only inside a nested block, or never, is declared first, with no value.
+    pub fn declare_where_assigned(&self, declared: Vec<Declaration<'a>>, body: Block<'a>) -> Block<'a> {
+        let mut waiting = declared;
+        let mut placed = Vec::with_capacity(body.len());
+        for statement in body {
+            let first = match &statement {
+                Stmt::Assign(targets, values) if targets.len() == 1 && values.len() == 1 => {
+                    match self.expr(targets[0]) {
+                        Expr::Name(name) => waiting.iter().position(|declaration| declaration.name == name),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            match (first, statement) {
+                (Some(at), Stmt::Assign(_, values)) => {
+                    let Declaration { name, ty } = waiting.remove(at);
+                    placed.push(Stmt::Local { name, ty, value: values[0] });
+                }
+                (_, statement) => placed.push(statement),
+            }
+        }
+        if waiting.is_empty() {
+            return placed;
+        }
+        let mut out = vec![Stmt::Declare(waiting)];
+        out.extend(placed);
+        out
     }
 
     /// The terms added left to right; 0 for none.

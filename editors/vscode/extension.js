@@ -9,7 +9,11 @@
 	file itself stays free for cargo to rebuild, and the extension watches it: once it changes and
 	has stayed the same for a second, the server restarts on a fresh copy. Older copies are removed
 	once nothing runs them. "Courier: Restart Server" restarts by hand, and changing courier.path
-	restarts too
+	restarts too. Restarts run one after another, never two at once
+
+	The server is told when a .courier file changes, appears or goes on disk, so a sibling edited
+	elsewhere (another editor, a checkout) does not leave stale errors or sizes. In a folder that
+	is not trusted, VS Code hides a courier.path the folder sets (package.json restricts it)
 */
 
 const fs = require("fs");
@@ -21,6 +25,7 @@ let client;
 let storage;
 let watched;
 let settle;
+let restarting = Promise.resolve();
 
 function configured() {
 	return vscode.workspace.getConfiguration("courier").get("path") || "courier";
@@ -60,7 +65,11 @@ async function start() {
 		"Courier",
 		{ command: run, args: ["lsp"] },
 		{
-			documentSelector: [{ scheme: "file", language: "courier" }],
+			documentSelector: [
+				{ scheme: "file", language: "courier" },
+				{ scheme: "untitled", language: "courier" },
+			],
+			synchronize: { fileEvents: vscode.workspace.createFileSystemWatcher("**/*.courier") },
 			initializationOptions: {
 				compileOnSave: vscode.workspace.getConfiguration("courier").get("compileOnSave", true),
 			},
@@ -76,14 +85,21 @@ async function start() {
 	}
 }
 
-async function restart() {
+async function stop() {
 	if (client) {
 		const running = client;
 		client = undefined;
 		await running.stop().catch(() => {});
 	}
-	await start();
-	watch();
+}
+
+function restart() {
+	restarting = restarting.then(async () => {
+		await stop();
+		await start();
+		watch();
+	});
+	return restarting;
 }
 
 function watch() {
@@ -124,9 +140,8 @@ async function deactivate() {
 		fs.unwatchFile(watched);
 	}
 	clearTimeout(settle);
-	if (client) {
-		await client.stop();
-	}
+	await restarting;
+	await stop();
 }
 
 module.exports = { activate, deactivate };

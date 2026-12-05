@@ -10,6 +10,6 @@ mod module;
 mod options;
 mod pieces;
 
-pub use module::{File, Generated, generate};
+pub use module::{File, Generated, MADE_BY, generate};
 pub use options::{Mode, Options, Runtime};
 pub use pieces::HEADER_WORDS;

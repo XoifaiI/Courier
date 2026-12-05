@@ -12,7 +12,7 @@ courier                  compile every folder of schemas here into itself
 courier watch            the same, again whenever a schema changes, appears or goes
 courier lsp              language server for the editor
 courier vscode           install the editor extension into VS Code, Cursor and the like
-courier [--codec] [--runtime <path>] <schema or folder> [<output>]";
+courier [--serializer] [--runtime <path>] <schema or folder> [<output>]";
 
 /// What `courier` was asked to do.
 pub(crate) enum Command {
@@ -48,7 +48,9 @@ pub(crate) fn parse_command(arguments: Vec<String>) -> Result<Command, Error> {
     match arguments.first().map(String::as_str) {
         Some("vscode") if arguments.len() == 1 => return Ok(Command::InstallExtension),
         Some("vscode") => return Err(Error::Usage),
-        Some("lsp") => return Ok(Command::Lsp),
+        // Many editors' clients name the transport; standard input and output is the one there is.
+        Some("lsp") if arguments[1..].iter().all(|argument| argument == "--stdio") => return Ok(Command::Lsp),
+        Some("lsp") => return Err(Error::Usage),
         _ => {}
     }
 
@@ -57,7 +59,7 @@ pub(crate) fn parse_command(arguments: Vec<String>) -> Result<Command, Error> {
     let mut arguments = arguments.into_iter();
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
-            "--codec" => options.mode = Mode::Codec,
+            "--serializer" => options.mode = Mode::Serializer,
             "--runtime" => {
                 let runtime = arguments.next().ok_or(Error::Usage)?;
                 options.runtime = Runtime::Expression(runtime_expression(&runtime));
@@ -66,8 +68,8 @@ pub(crate) fn parse_command(arguments: Vec<String>) -> Result<Command, Error> {
             _ => paths.push(PathBuf::from(argument)),
         }
     }
-    // A codec is one file, so it needs an output path.
-    if paths.len() > 2 || (options.mode == Mode::Codec && paths.len() < 2) {
+    // A serializer is one file, so it needs an output path.
+    if paths.len() > 2 || (options.mode == Mode::Serializer && paths.len() < 2) {
         return Err(Error::Usage);
     }
 
@@ -93,4 +95,37 @@ fn runtime_expression(runtime: &str) -> String {
         expression.push_str(&format!(":WaitForChild(\"{step}\")"));
     }
     expression
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(arguments: &[&str]) -> Result<Command, Error> {
+        parse_command(arguments.iter().map(|argument| argument.to_string()).collect())
+    }
+
+    #[test]
+    fn a_subcommand_takes_only_what_it_reads() {
+        assert!(matches!(parse(&["lsp"]), Ok(Command::Lsp)));
+        assert!(matches!(parse(&["lsp", "--stdio"]), Ok(Command::Lsp)), "the one transport, named");
+        assert!(matches!(parse(&["lsp", "extra"]), Err(Error::Usage)));
+        assert!(matches!(parse(&["vscode"]), Ok(Command::InstallExtension)));
+        assert!(matches!(parse(&["vscode", "extra"]), Err(Error::Usage)));
+    }
+
+    #[test]
+    fn a_serializer_needs_its_output_and_a_compile_takes_at_most_two_paths() {
+        assert!(matches!(parse(&[]), Ok(Command::Compile { target: Target::EveryFolder, .. })));
+        assert!(matches!(parse(&["watch"]), Ok(Command::Watch { .. })));
+        assert!(matches!(parse(&["--serializer", "A.courier"]), Err(Error::Usage)));
+        assert!(matches!(parse(&["A.courier", "B", "C"]), Err(Error::Usage)));
+        assert!(matches!(parse(&["--wat", "A.courier"]), Err(Error::Usage)));
+        let Ok(Command::Compile { options, target: Target::Path { output, .. } }) =
+            parse(&["--serializer", "--runtime", "Shared/Courier", "A.courier", "Out.luau"])
+        else {
+            panic!("a serializer compile");
+        };
+        assert!(options.mode == Mode::Serializer && output.is_some());
+    }
 }
