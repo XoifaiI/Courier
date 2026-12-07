@@ -1,14 +1,15 @@
 --!strict
 
 --[=[
-	Harness: what every run shares. The libraries and tests Config picks, a deep comparison of a
-	delivered payload with the one sent, Size, an estimate of the bytes a value costs to send (8 for
-	a number, 12 for a Vector3, 1 for a boolean, 4 for anything else, the length of a string or
-	buffer, a table as its keys and values), the memory each library's modules hold, Markdown
-	tables for the results, and the remotes the Throughput and Attack runs use to coordinate the
-	client that sends with the server that measures.
+	Harness: what every run shares. The libraries and events Config picks, Size, an estimate of the
+	bytes a value costs to send (8 for a number, 12 for a Vector3, 1 for a boolean, 4 for anything
+	else, the length of a string or buffer, a table as its keys and values), the memory each
+	library's modules hold, Markdown tables for the results, and the remotes the Benchmark and
+	Attack runs use to coordinate the client that sends with the server that measures.
 
-	Requiring it on the server makes the two coordination remotes; the client waits for them.
+	Requiring it on the server makes the two coordination remotes and PART_COUNT parts in a
+	persistent model in Workspace, which Tests' Instance fields name; the client waits for them,
+	and both sides hand Tests the parts in the same order.
 	Results are printed on the server, so Print from the client goes through Call. Drain waits
 	DRAIN_FRAMES Heartbeats on the client, then a round trip to the server, so what a library
 	buffered for that many frames has arrived before the next step; a library that buffers longer
@@ -19,10 +20,10 @@
 
 	Return type: the Harness module
 	Example usage:
-		for _, Test in Harness.Tests() do
-			local Pool = Tests.Pools[Test]
+		for _, Event in Harness.Events() do
+			local Pool = Tests.Pool(Event)
 		end
-		Harness.Print("Serialize results", Rows.Text())
+		Harness.Print("Benchmark results", Rows.Text())
 --]=]
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -39,6 +40,8 @@ export type Table = {
 }
 
 local DRAIN_FRAMES = 2
+local PART_COUNT = 64
+local PARTS_NAME = "BenchParts"
 local MOST_SIZE_DEPTH = 64
 
 local IS_SERVER = RunService:IsServer()
@@ -57,6 +60,43 @@ else
 	Calls = ROOT:WaitForChild("Calls") :: RemoteFunction
 	Notices = ROOT:WaitForChild("Notices") :: RemoteEvent
 end
+
+local function MakeParts(): Model
+	local Holder = Instance.new("Model")
+	Holder.Name = PARTS_NAME
+	Holder.ModelStreamingMode = Enum.ModelStreamingMode.Persistent
+	for Index = 1, PART_COUNT do
+		local Part = Instance.new("Part")
+		Part.Name = tostring(Index)
+		Part.Anchored = true
+		Part.CanCollide = false
+		Part.CanQuery = false
+		Part.Transparency = 1
+		Part.Size = Vector3.one
+		Part.Position = Vector3.new(Index * 2, -20, 0)
+		Part.Parent = Holder
+	end
+	Holder.Parent = workspace
+	return Holder
+end
+
+local function WaitForParts(): Instance
+	local Holder = workspace:WaitForChild(PARTS_NAME)
+	while #Holder:GetChildren() < PART_COUNT do
+		Holder.ChildAdded:Wait()
+	end
+	return Holder
+end
+
+local function PartsOf(Holder: Instance): { BasePart }
+	local Parts: { BasePart } = {}
+	for Index = 1, PART_COUNT do
+		Parts[Index] = Holder:FindFirstChild(tostring(Index)) :: BasePart
+	end
+	return Parts
+end
+
+Tests.UseParts(PartsOf(if IS_SERVER then MakeParts() else WaitForParts()))
 
 local Handlers: { [string]: (Player, ...any) -> ...any } = {}
 local Listeners: { [string]: (Player, ...any) -> () } = {}
@@ -83,37 +123,20 @@ function Harness.Libraries(): { string }
 	return table.clone(Config.Libraries or Libraries.Available())
 end
 
-function Harness.Tests(): { string }
-	return table.clone(Config.Tests or Tests.Names)
+function Harness.Events(): { Tests.Event }
+	local Names = Config.Events
+	if Names == nil then
+		return table.clone(Tests.Events)
+	end
+	local Out: { Tests.Event } = {}
+	for _, Name in Names do
+		table.insert(Out, assert(Tests.ByName[Name], `Bench: there is no event called {Name}`))
+	end
+	return Out
 end
 
 function Harness.Roots(): { Instance }
 	return { ReplicatedStorage, workspace }
-end
-
-local function SameNumber(Sent: number, Delivered: number): boolean
-	return Sent == Delivered or (Sent ~= Sent and Delivered ~= Delivered)
-end
-
-function Harness.Same(Sent: any, Delivered: any): boolean
-	if type(Sent) == "number" and type(Delivered) == "number" then
-		return SameNumber(Sent, Delivered)
-	elseif typeof(Sent) == "Vector3" and typeof(Delivered) == "Vector3" then
-		return SameNumber(Sent.X, Delivered.X) and SameNumber(Sent.Y, Delivered.Y) and SameNumber(Sent.Z, Delivered.Z)
-	elseif type(Sent) ~= "table" or type(Delivered) ~= "table" then
-		return Sent == Delivered
-	end
-	for Key, Value in Sent do
-		if not Harness.Same(Value, Delivered[Key]) then
-			return false
-		end
-	end
-	for Key in Delivered do
-		if Sent[Key] == nil then
-			return false
-		end
-	end
-	return true
 end
 
 function Harness.Shuffled<T>(List: { T }, Seed: number): { T }

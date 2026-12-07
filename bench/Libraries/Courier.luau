@@ -1,7 +1,8 @@
 --!strict
 
 --[=[
-	Courier: fires and listens for each test through Courier, for the Throughput and Attack runs.
+	Courier: fires and listens for each event through Courier, for the Benchmark and Attack runs.
+	An @soa list goes as columns, so its form has Columns set.
 	It raises Config.MaxFrameBytes to BENCH_MAX_FRAME_BYTES before the side's generated module is
 	required, so the Attack run meets Courier with a larger frame limit than its default.
 
@@ -21,4 +22,4 @@ local Config = (require(Runtime) :: any).Config
 Config.MaxFrameBytes = BENCH_MAX_FRAME_BYTES
 
 local Net = if RunService:IsServer() then require("../Vendor/net/Server") else require("../Vendor/net/Client")
-return Adapter.Generated(Net :: any, "On")
+return Adapter.Generated(Net :: any, { Columns = true })

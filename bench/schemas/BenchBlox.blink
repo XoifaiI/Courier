@@ -1,0 +1,180 @@
+option ClientOutput = "../vendor/blinkblox/Client.luau"
+option ServerOutput = "../vendor/blinkblox/Server.luau"
+option RemoteScope = "BLINKBLOX"
+
+option MaxPacketSize = 2097152
+option MaxEventsPerPacket = 2048
+option InboundBytesPerSecond = 1073741824
+option InboundBurst = 1073741824
+
+-- The 100 events of Bench.courier. A float with a range and a step is quantized, as Courier's is.
+-- A vector is f24 where its spacing at the largest value is within half a step, f16 (which
+-- truncates) for directions and small ranges, f32 elsewhere. A rotation is a quaternion; a
+-- rotation with no position has a u8 position, which is always 0.
+
+enum Team = { Red, Blue, Green, Yellow }
+enum Stance = { Standing, Crouching, Prone, Sliding, Airborne }
+enum ItemKind = { Weapon, Armor, Consumable, Material, Quest, Cosmetic }
+enum Rarity = { Common, Uncommon, Rare, Epic, Legendary }
+enum Damage = { Physical, Fire, Ice, Lightning, Poison, True }
+enum Channel = { All, Team, Party, Whisper, System }
+enum Emote = { Wave, Dance, Point, Cheer, Sit, Laugh }
+
+struct Vitals { Health: u16(0..1000), Shield: u16(0..500), Stamina: f32<0.1>(0..100) }
+struct Item { Id: u16, Kind: ItemKind, Rarity: Rarity, Count: u16(1..999), Durability: f32<0.01>(0..1)? }
+struct Slot { Index: u8, Item: Item? }
+struct Unit { Id: u16, At: vector, Facing: vector<f16>, Team: Team, Vitals: Vitals, Stance: Stance }
+struct Hit { Target: u16, Amount: u16(0..10000), Kind: Damage, Critical: boolean, At: vector }
+struct Modifier { Stat: u8, Amount: f32<0.01>(-100..100), Seconds: f32<0.1>(0..600)? }
+struct Projectile { Id: u32, Origin: vector, Velocity: vector<f24>, Kind: u8 }
+struct Score { Player: u32, Kills: u16, Deaths: u16, Assists: u16, Points: i32, Team: Team }
+struct Cell { X: i16, Z: i16, Height: f32<0.05>(-256..256), Material: u8 }
+struct Quest { Id: u16, Step: u8, Progress: u16[0..8], Done: boolean }
+struct Piece { Kind: u16, At: vector<f16>, Turn: CFrame<quat, u8>, Color: u8 }
+struct Marker { At: vector<f16>, Kind: u8, Team: Team? }
+struct Moment { Time: f64, Pose: CFrame<quat> }
+
+enum Ability = "Kind" {
+    Dash { Direction: vector<f16> },
+    Blink { To: vector },
+    Shield { Seconds: f32<0.1>(0..10) },
+    Heal { Target: u16, Amount: u16 },
+    Summon { Creature: u8, At: vector, Count: u8(1..8) },
+}
+enum Interaction = "Kind" {
+    Door { Id: u16, Open: boolean },
+    Lever { Id: u16, State: u8 },
+    Chest { Id: u16 },
+    Talk { Npc: u16, Line: u8 },
+}
+enum Change = "Kind" {
+    Added { Item: Item },
+    Removed { Slot: u8 },
+    Moved { From: u8, To: u8 },
+    Split { Slot: u8, Count: u16 },
+}
+
+map SellItems = {[u8]: u16(1..999)}
+map ArmorItems = {[u8]: Item}
+map TokenCounts = {[string(0..12)]: u32}
+map GuildMembers = {[u32]: u8}
+map KeyBinds = {[string(0..16)]: u16}
+map Levels = {[u8]: u16}
+map ScoreRows = {[u32]: Score}
+map AchievementProgress = {[u16]: f32<0.001>(0..1)}
+map AnalyticsValues = {[string(0..16)]: f64}
+map FormationSlots = {[u16]: vector<f16>}
+
+-- Input and movement.
+event Move { From: Client, Type: Unreliable, Call: SingleSync, Data: (vector<f16>, boolean, u16) }
+event Look { From: Client, Type: Unreliable, Call: SingleSync, Data: (f32<0.1>(0..360), f32<0.1>(-90..90)) }
+event Aim { From: Client, Type: Unreliable, Call: SingleSync, Data: (vector, vector<f16>, boolean) }
+event Jump { From: Client, Type: Reliable, Call: SingleSync, Data: u16 }
+event Crouch { From: Client, Type: Reliable, Call: SingleSync, Data: boolean }
+event SetStance { From: Client, Type: Reliable, Call: SingleSync, Data: Stance }
+event Footstep { From: Client, Type: Unreliable, Call: SingleSync, Data: (vector<f24>, u8, boolean) }
+event Interact { From: Client, Type: Reliable, Call: SingleSync, Data: Interaction }
+event PlayEmote { From: Client, Type: Reliable, Call: SingleSync, Data: Emote }
+event Ping { From: Client, Type: Unreliable, Call: SingleSync, Data: (f64, u32) }
+event Teleport { From: Client, Type: Reliable, Call: SingleSync, Data: CFrame<quat> }
+event Camera { From: Client, Type: Unreliable, Call: SingleSync, Data: (CFrame<quat>, f32) }
+
+-- Combat.
+event Fire { From: Client, Type: Reliable, Call: SingleSync, Data: (u16, vector, vector<f16>, u32) }
+event HitReport { From: Client, Type: Reliable, Call: SingleSync, Data: Hit[0..8] }
+event Melee { From: Client, Type: Reliable, Call: SingleSync, Data: (Instance(BasePart), u8(1..5), boolean) }
+event Reload { From: Client, Type: Reliable, Call: SingleSync, Data: (u16, u16(0..300)) }
+event SwitchWeapon { From: Client, Type: Reliable, Call: SingleSync, Data: u8(0..9) }
+event CastAbility { From: Client, Type: Reliable, Call: SingleSync, Data: (Ability, u16) }
+event CancelAbility { From: Client, Type: Reliable, Call: SingleSync, Data: u16 }
+event Block { From: Client, Type: Reliable, Call: SingleSync, Data: (boolean, vector<f16>?) }
+event Parry { From: Client, Type: Reliable, Call: SingleSync, Data: (Instance(BasePart), f32<0.001>(0..1)) }
+event Grenade { From: Client, Type: Reliable, Call: SingleSync, Data: (vector, vector<f24>, f32<0.01>(0..10), u8) }
+event Projectiles { From: Client, Type: Reliable, Call: SingleSync, Data: Projectile[0..32] }
+event Explosion { From: Client, Type: Reliable, Call: SingleSync, Data: (vector, f32<0.1>(0..100), Hit[0..16]) }
+event Knockback { From: Client, Type: Reliable, Call: SingleSync, Data: (Instance(BasePart), vector<f24>) }
+event Effects { From: Client, Type: Reliable, Call: SingleSync, Data: (u16, Modifier[0..8]) }
+event Revive { From: Client, Type: Reliable, Call: SingleSync, Data: Instance(BasePart) }
+event Downed { From: Client, Type: Reliable, Call: SingleSync, Data: (u16?, Damage) }
+event Spectate { From: Client, Type: Reliable, Call: SingleSync, Data: u16? }
+event Mark { From: Client, Type: Reliable, Call: SingleSync, Data: (vector, u8, string(0..24)?) }
+
+-- Inventory and economy.
+event Equip { From: Client, Type: Reliable, Call: SingleSync, Data: u8 }
+event Unequip { From: Client, Type: Reliable, Call: SingleSync, Data: u8 }
+event MoveItem { From: Client, Type: Reliable, Call: SingleSync, Data: Change }
+event UseItem { From: Client, Type: Reliable, Call: SingleSync, Data: (u8, u16?) }
+event DropItem { From: Client, Type: Reliable, Call: SingleSync, Data: (u8, u16(1..999), vector) }
+event PickUp { From: Client, Type: Reliable, Call: SingleSync, Data: u24(0..1000000)[0..16] }
+event Craft { From: Client, Type: Reliable, Call: SingleSync, Data: (u16, u8(1..99), Slot[0..8]) }
+event Buy { From: Client, Type: Reliable, Call: SingleSync, Data: (u16, u16, u8(1..99)) }
+event Sell { From: Client, Type: Reliable, Call: SingleSync, Data: SellItems }
+event Trade { From: Client, Type: Reliable, Call: SingleSync, Data: (u32, Item[0..16], u32, boolean) }
+event Inventory { From: Client, Type: Reliable, Call: SingleSync, Data: Slot[0..64] }
+event Loadout { From: Client, Type: Reliable, Call: SingleSync, Data: (Item?, Item?, Item[0..4], ArmorItems) }
+event Wallet { From: Client, Type: Reliable, Call: SingleSync, Data: (u32, u32, TokenCounts) }
+event Repair { From: Client, Type: Reliable, Call: SingleSync, Data: u8(0..63)[0..16] }
+event Salvage { From: Client, Type: Reliable, Call: SingleSync, Data: (u8, boolean[0..8]) }
+
+-- Social.
+event Chat { From: Client, Type: Reliable, Call: SingleSync, Data: (Channel, string(0..200), u32?) }
+event Typing { From: Client, Type: Reliable, Call: SingleSync, Data: boolean }
+event PartyInvite { From: Client, Type: Reliable, Call: SingleSync, Data: u32 }
+event PartyAnswer { From: Client, Type: Reliable, Call: SingleSync, Data: (u32, boolean) }
+event Party { From: Client, Type: Reliable, Call: SingleSync, Data: (u32[0..8], u32, string(0..32)?) }
+event Friend { From: Client, Type: Reliable, Call: SingleSync, Data: (u32, boolean) }
+event ReportPlayer { From: Client, Type: Reliable, Call: SingleSync, Data: (u32, u8, string(0..500)?) }
+event Voice { From: Client, Type: Unreliable, Call: SingleSync, Data: (buffer(0..512), u16) }
+event Gesture { From: Client, Type: Reliable, Call: SingleSync, Data: (Emote, u16?) }
+event Nameplate { From: Client, Type: Reliable, Call: SingleSync, Data: (string(0..24), u24) }
+event Guild { From: Client, Type: Reliable, Call: SingleSync, Data: (string(0..32), string(4), GuildMembers) }
+event Whisper { From: Client, Type: Reliable, Call: SingleSync, Data: (u32, string(0..200)) }
+event BlockPlayer { From: Client, Type: Reliable, Call: SingleSync, Data: (u32, boolean) }
+
+-- World and building.
+event Place { From: Client, Type: Reliable, Call: SingleSync, Data: (u16, CFrame<quat, f24>) }
+event RemovePieces { From: Client, Type: Reliable, Call: SingleSync, Data: u32[0..32] }
+event Paint { From: Client, Type: Reliable, Call: SingleSync, Data: (u32, u24, u8) }
+event Terrain { From: Client, Type: Reliable, Call: SingleSync, Data: Cell[0..64] }
+event Door { From: Client, Type: Reliable, Call: SingleSync, Data: (Instance(BasePart), boolean) }
+event Drive { From: Client, Type: Unreliable, Call: SingleSync, Data: (f32<0.01>(-1..1), f32<0.01>(-1..1), boolean, boolean) }
+event Seat { From: Client, Type: Reliable, Call: SingleSync, Data: (u16, u8(0..7)) }
+event VehicleState { From: Client, Type: Unreliable, Call: SingleSync, Data: (CFrame<quat>, vector<f24>, f32<0.01>(-1..1)[4]) }
+event Waypoints { From: Client, Type: Reliable, Call: SingleSync, Data: vector<f24>[0..16] }
+event Scan { From: Client, Type: Reliable, Call: SingleSync, Data: (vector, f32<0.5>(0..500), u16[0..32]) }
+event Harvest { From: Client, Type: Reliable, Call: SingleSync, Data: (u32, u16, u8(0..100)) }
+event Plant { From: Client, Type: Reliable, Call: SingleSync, Data: (u16, vector, CFrame<quat, u8>) }
+event WeatherVote { From: Client, Type: Reliable, Call: SingleSync, Data: u8(0..3) }
+event Blueprint { From: Client, Type: Reliable, Call: SingleSync, Data: (string(0..32), Piece[0..128]) }
+
+-- State and sync.
+event Snapshot { From: Client, Type: Reliable, Call: SingleSync, Data: (Unit[0..64], u32) }
+event State { From: Client, Type: Reliable, Call: SingleSync, Data: (vector, vector<f24>, Vitals, Stance, u16?, Modifier[0..8]) }
+event Scoreboard { From: Client, Type: Reliable, Call: SingleSync, Data: (Score[0..32], u16, f32<0.1>(0..3600)) }
+event Quests { From: Client, Type: Reliable, Call: SingleSync, Data: Quest[0..10] }
+event Settings { From: Client, Type: Reliable, Call: SingleSync, Data: (f32, f32, f32, u8(50..120), boolean, KeyBinds) }
+event Progress { From: Client, Type: Reliable, Call: SingleSync, Data: (Levels, u32, u8(0..200)[0..40]) }
+event MapChunk { From: Client, Type: Reliable, Call: SingleSync, Data: (i16, i16, f32<0.05>(-256..256)[256], u8[256]) }
+event Leaderboard { From: Client, Type: Reliable, Call: SingleSync, Data: ScoreRows }
+event Achievements { From: Client, Type: Reliable, Call: SingleSync, Data: (u16(0..4095)[0..64], AchievementProgress) }
+event Minimap { From: Client, Type: Reliable, Call: SingleSync, Data: Marker[0..32] }
+event Replay { From: Client, Type: Reliable, Call: SingleSync, Data: Moment[0..16] }
+event Telemetry { From: Client, Type: Reliable, Call: SingleSync, Data: (f32<0.1>(0..240), f32<0.1>(0..2000), f32, string(0..8), boolean[16]) }
+
+-- Session and tools.
+event Heartbeat { From: Client, Type: Reliable, Call: SingleSync, Data: (u32, f64) }
+event Ready { From: Client, Type: Reliable, Call: SingleSync, Data: (boolean, u16) }
+event Vote { From: Client, Type: Reliable, Call: SingleSync, Data: u8(0..7) }
+event KickPlayer { From: Client, Type: Reliable, Call: SingleSync, Data: (u32, string(0..100)?) }
+event Command { From: Client, Type: Reliable, Call: SingleSync, Data: (string(0..24), string(0..64)[0..8]) }
+event Purchase { From: Client, Type: Reliable, Call: SingleSync, Data: (u32, string(32)) }
+event Tutorial { From: Client, Type: Reliable, Call: SingleSync, Data: (u8, boolean) }
+event SavePreset { From: Client, Type: Reliable, Call: SingleSync, Data: (string(0..24), u16[0..12]) }
+event BugReport { From: Client, Type: Reliable, Call: SingleSync, Data: (string(0..1000), string(0..500)?, u8) }
+event Analytics { From: Client, Type: Reliable, Call: SingleSync, Data: (string(0..32), AnalyticsValues) }
+event Cursor { From: Client, Type: Unreliable, Call: SingleSync, Data: (f32<0.0001>(0..1), f32<0.0001>(0..1)) }
+event Select { From: Client, Type: Reliable, Call: SingleSync, Data: u16[0..64] }
+event Order { From: Client, Type: Reliable, Call: SingleSync, Data: (u16[0..64], vector, u8) }
+event Formation { From: Client, Type: Reliable, Call: SingleSync, Data: FormationSlots }
+event Signal { From: Client, Type: Reliable, Call: SingleSync, Data: (i32, i8) }
+event Clock { From: Client, Type: Reliable, Call: SingleSync, Data: (f64, f32, u32) }

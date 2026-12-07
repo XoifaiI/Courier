@@ -18,9 +18,8 @@ export type Run = {
 }
 
 local NAMES = {
-	Throughput = true,
+	Benchmark = true,
 	Attack = true,
-	Serialize = true,
 }
 
 export type Name = keyof<typeof(NAMES)>

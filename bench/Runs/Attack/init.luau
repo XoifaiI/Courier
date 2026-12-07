@@ -1,18 +1,24 @@
 --!strict
 
 --[=[
-	Attack run: what each library does with hostile traffic. The client first sends each test's
-	payload so the server can keep samples of what that library's remotes carry, then fires every
-	category of Payloads at those remotes (junk, damaged buffers, wrong tables and arguments), then
-	sends real payloads again to see the library still works. The server counts errors, warnings
-	and deliveries Validate rejects, the longest frame and the memory held, and prints a report.
+	Attack run: what each library does with hostile traffic. The client first primes: it sends
+	every event's first message in a frame of its own, the next DELTA_MESSAGES - 1 messages of each
+	delta event, and every event again EVENTS_PER_BATCH to a frame, and the server keeps what the
+	library's remotes carried as samples; then it sends every event's Tests.Largest message, kept
+	apart. A library that cannot send a valid message is reported. The client then fires every
+	category of Payloads at those remotes (junk, damaged buffers, wrong tables, arguments and
+	instances, the largest messages, replays), then sends real messages again to see the library
+	still works. The server counts errors, warnings and deliveries Tests.Valid rejects, the longest
+	frame and the memory held, by category too, and prints a report that names each event that
+	no longer arrives. The attacks and the real messages come from the same player, so state a
+	library keeps per player can block that player's later messages.
 	The memory columns are sampled once per category and phase, so the peak is the largest of those
 	samples, not the peak during the attack.
 
 	Some libraries run with their limits raised or declared, so their columns are not those of the
 	shipped defaults: Courier's MaxFrameBytes (Libraries/Courier.luau), QuickNet's rate limit and
-	its MaxCallsPerFrame and MaxPacketSize (Libraries/QuickNet.luau, fetch.sh), and the bounds Lync
-	is declared with (Libraries/Lync.luau). Set Config.Run to "Attack" and press Play.
+	its MaxCallsPerFrame and MaxPacketSize (Libraries/QuickNet.luau, fetch.sh). Set Config.Run to
+	"Attack" and press Play.
 --]=]
 
 local LogService = game:GetService("LogService")
@@ -22,19 +28,28 @@ local Harness = require("../Harness")
 local Libraries = require("../Libraries")
 local Tests = require("../Tests")
 local Payloads = require("@self/Payloads")
-local Validate = require("@self/Validate")
 
 type Payload = Payloads.Payload
 
-local SAMPLES_PER_REMOTE = 6
+local SAMPLES_PER_REMOTE = 512
+local DELTA_MESSAGES = 3
+local EVENTS_PER_BATCH = 10
 local FIRES_PER_FRAME = 25
 local FRAMES_AFTER_SEND = 3
+local FRAMES_BETWEEN_EVENTS = 1
 local SECONDS_AFTER_CATEGORY = 0.25
 local SECONDS_AFTER_LIVE = 0.3
 
-type Phase = "Prime" | "Attack" | "Live" | "Done"
+type Phase = "Prime" | "PrimeLargest" | "Attack" | "Live" | "Done"
 
-type Category = { Base: number, Peak: number, Sent: number, Errors: number, Invalid: number }
+type Category = {
+	Base: number,
+	Peak: number,
+	Sent: number,
+	Errors: number,
+	Invalid: number,
+	LongestFrame: number,
+}
 
 type Report = {
 	Categories: { [string]: Category },
@@ -43,9 +58,11 @@ type Report = {
 	FirstError: string?,
 	Delivered: number,
 	Invalid: number,
+	InvalidByEvent: { [string]: number },
 	FirstInvalid: string?,
-	Live: number,
-	Expected: number,
+	Unsendable: { string },
+	Live: { [string]: true },
+	Expected: { string },
 	LongestFrame: number,
 	HeldBefore: number,
 	HeldPeak: number,
@@ -98,9 +115,43 @@ local function Worst(Report: Report): string
 	return string.format("%s: +%.1f MB from %.1f KB sent (%.0fx)", Name, Growth / 1024, Sent / 1024, Ratio)
 end
 
+local function Names(Events: { Tests.Event }): { string }
+	local List: { string } = {}
+	for Index, Event in Events do
+		List[Index] = Event.Name
+	end
+	return List
+end
+
+local function MissingFrom(Report: Report): { string }
+	local Missing = {}
+	for _, Name in Report.Expected do
+		if not Report.Live[Name] then
+			table.insert(Missing, Name)
+		end
+	end
+	return Missing
+end
+
+local function ByEventText(Report: Report): string
+	local Names: { string } = {}
+	for Name in Report.InvalidByEvent do
+		table.insert(Names, Name)
+	end
+	table.sort(Names, function(A: string, B: string): boolean
+		return Report.InvalidByEvent[A] > Report.InvalidByEvent[B]
+	end)
+	local Parts: { string } = {}
+	for _, Name in Names do
+		table.insert(Parts, `{Name} {Report.InvalidByEvent[Name]}`)
+	end
+	return table.concat(Parts, ", ")
+end
+
 local function Server()
 	local Owned: { [string]: { Instance } } = {}
 	local Samples: { [Instance]: { Payload } } = {}
+	local LargestSamples: { [Instance]: { Payload } } = {}
 	local Reports: { [string]: Report } = {}
 	local Current: { Phase: Phase?, Tool: string, Category: Category? } = { Phase = nil, Tool = "", Category = nil }
 
@@ -108,27 +159,28 @@ local function Server()
 	for _, Tool in Harness.Libraries() do
 		local Before = Remotes()
 		local Library = Libraries.Load(Tool)
-		local Expected = 0
-		for _, Name in Library.Tests do
-			Expected += 1
-			Library.On(Name, function(_: Player, Value: any)
+		local Events = Harness.Events()
+		for _, Event in Events do
+			Library.On(Event.Name, function(_: Player, ...: any)
 				if Current.Tool ~= Tool then
 					return
 				end
 				local Report = Reports[Tool]
 				if Current.Phase == "Attack" then
 					Report.Delivered += 1
-					if not Validate(Name, Value) then
+					local Message = table.pack(...) :: any
+					if not Tests.Valid(Event, Message, Library.Form) then
 						Report.Invalid += 1
+						Report.InvalidByEvent[Event.Name] = (Report.InvalidByEvent[Event.Name] or 0) + 1
 						if Current.Category then
 							Current.Category.Invalid += 1
 						end
 						if Report.FirstInvalid == nil then
-							Report.FirstInvalid = `{Name}: {Describe(Value)}`
+							Report.FirstInvalid = `{Event.Name}: {Describe(Message)}`
 						end
 					end
 				elseif Current.Phase == "Live" then
-					Report.Live += 1
+					Report.Live[Event.Name] = true
 				end
 			end)
 		end
@@ -145,8 +197,10 @@ local function Server()
 			Warnings = 0,
 			Delivered = 0,
 			Invalid = 0,
-			Live = 0,
-			Expected = Expected,
+			InvalidByEvent = {},
+			Unsendable = {},
+			Live = {},
+			Expected = Names(Events),
 			LongestFrame = 0,
 			HeldBefore = 0,
 			HeldPeak = 0,
@@ -170,11 +224,20 @@ local function Server()
 				continue
 			end
 			local List: { Payload } = {}
+			local Large: { Payload } = {}
 			Samples[Item] = List
+			LargestSamples[Item] = Large
 			local Event = (Item :: any).OnServerEvent :: RBXScriptSignal
 			Event:Connect(function(_: Player, ...: any)
-				if Current.Phase == "Prime" and Current.Tool == Tool and #List < SAMPLES_PER_REMOTE then
-					table.insert(List, table.pack(...) :: any)
+				if Current.Tool ~= Tool then
+					return
+				end
+				local Into = if Current.Phase == "Prime"
+					then List
+					elseif Current.Phase == "PrimeLargest" then Large
+					else nil
+				if Into and #Into < SAMPLES_PER_REMOTE then
+					table.insert(Into, table.pack(...) :: any)
 				end
 			end)
 		end
@@ -207,6 +270,7 @@ local function Server()
 		local Category = Current.Category
 		if Category then
 			Category.Peak = math.max(Category.Peak, gcinfo())
+			Category.LongestFrame = math.max(Category.LongestFrame, DeltaTime)
 		end
 	end)
 
@@ -226,7 +290,7 @@ local function Server()
 
 	Harness.Handle("Category", function(_: Player, Name: string)
 		local Heap = gcinfo()
-		local Category = { Base = Heap, Peak = Heap, Sent = 0, Errors = 0, Invalid = 0 }
+		local Category = { Base = Heap, Peak = Heap, Sent = 0, Errors = 0, Invalid = 0, LongestFrame = 0 }
 		Reports[Current.Tool].Categories[Name] = Category
 		Current.Category = Category
 		return true
@@ -242,15 +306,26 @@ local function Server()
 		return true
 	end)
 
+	Harness.Handle("Unsendable", function(_: Player, Event: string, Problem: string)
+		table.insert(Reports[Current.Tool].Unsendable, `{Event} ({string.sub(Problem, 1, 80)})`)
+		return true
+	end)
+
+	local function Carried(Taken: { Payload }?): { any }
+		local Kept = {}
+		for _, Sample in Taken or {} do
+			table.insert(Kept, { Count = Sample.n, Args = table.move(Sample, 1, Sample.n, 1, {}) })
+		end
+		return Kept
+	end
+
 	Harness.Handle("Samples", function(_: Player, Tool: string)
 		local Targets = {}
 		for _, Item in Owned[Tool] do
-			local Kept = {}
-			local Taken: { Payload } = Samples[Item] or {}
-			for _, Sample in Taken do
-				table.insert(Kept, { Count = Sample.n, Args = table.move(Sample, 1, Sample.n, 1, {}) })
-			end
-			table.insert(Targets, { Remote = Item, Samples = Kept })
+			table.insert(
+				Targets,
+				{ Remote = Item, Samples = Carried(Samples[Item]), Largest = Carried(LargestSamples[Item]) }
+			)
 		end
 		return Targets
 	end)
@@ -273,13 +348,14 @@ local function Server()
 		local Examples: { string } = {}
 		for _, Tool in Harness.Libraries() do
 			local Report = Reports[Tool]
+			local Missing = MissingFrom(Report)
 			Results.Row(
 				Tool,
 				tostring(Report.Errors),
 				tostring(Report.Warnings),
 				tostring(Report.Invalid),
 				tostring(Report.Delivered),
-				if Report.Live >= Report.Expected then "yes" else `no ({Report.Live}/{Report.Expected})`,
+				if #Missing == 0 then "yes" else `no ({#Report.Expected - #Missing}/{#Report.Expected})`,
 				string.format("%.0f", Report.LongestFrame * 1000),
 				string.format("%.0f", Report.HeldBefore / 1024),
 				string.format("%.0f", Report.HeldPeak / 1024),
@@ -292,8 +368,18 @@ local function Server()
 			if Report.FirstInvalid then
 				table.insert(Examples, `- {Tool} handed the game: {Report.FirstInvalid}`)
 			end
+			local ByEvent = ByEventText(Report)
+			if ByEvent ~= "" then
+				table.insert(Examples, `- {Tool} bad values by event: {ByEvent}`)
+			end
+			if #Missing > 0 then
+				table.insert(Examples, `- {Tool} stopped delivering: {table.concat(Missing, ", ")}`)
+			end
+			if #Report.Unsendable > 0 then
+				table.insert(Examples, `- {Tool} could not send: {table.concat(Report.Unsendable, ", ")}`)
+			end
 		end
-		local Columns = { "Errors / bad values by attack" }
+		local Columns = { "Errors / bad values / longest frame ms, by attack" }
 		for _, Name in Payloads.CATEGORIES do
 			table.insert(Columns, Name)
 		end
@@ -302,8 +388,17 @@ local function Server()
 			local Cells = { Tool }
 			for _, Name in Payloads.CATEGORIES do
 				local Category = Reports[Tool].Categories[Name]
-				local Clean = Category == nil or (Category.Errors == 0 and Category.Invalid == 0)
-				table.insert(Cells, if Clean then "-" else `{Category.Errors} / {Category.Invalid}`)
+				table.insert(
+					Cells,
+					if Category
+						then string.format(
+							"%d / %d / %.0f",
+							Category.Errors,
+							Category.Invalid,
+							Category.LongestFrame * 1000
+						)
+						else "-"
+				)
 			end
 			ByAttack.Row(table.unpack(Cells))
 		end
@@ -360,35 +455,73 @@ local function Client()
 		end
 	end
 
+	local function Send(Library: Libraries.Library, Event: Tests.Event, Message: Tests.Message)
+		local Ok, Problem = pcall(Library.Fire[Event.Name], Tests.Shape(Event, Message, Library.Form))
+		if not Ok then
+			Harness.Call("Unsendable", Event.Name, tostring(Problem))
+		end
+	end
+
 	local function SendEach(Library: Libraries.Library)
-		for _, Name in Library.Tests do
-			Library.Fire[Name](Tests.Pools[Name][1])
-			Frames(FRAMES_AFTER_SEND)
+		for _, Event in Harness.Events() do
+			Send(Library, Event, Tests.Pool(Event)[1])
+			Frames(FRAMES_BETWEEN_EVENTS)
 		end
 		Frames(FRAMES_AFTER_SEND)
+	end
+
+	local function Prime(Library: Libraries.Library, Tool: string)
+		local Events = Harness.Events()
+		Harness.Call("Phase", "Prime", Tool)
+		SendEach(Library)
+		for _, Event in Events do
+			if Event.Delta then
+				for At = 2, DELTA_MESSAGES do
+					Send(Library, Event, Tests.Pool(Event)[At])
+					Frames(FRAMES_BETWEEN_EVENTS)
+				end
+			end
+		end
+		for First = 1, #Events, EVENTS_PER_BATCH do
+			for Index = First, math.min(First + EVENTS_PER_BATCH - 1, #Events) do
+				Send(Library, Events[Index], Tests.Pool(Events[Index])[1])
+			end
+			Frames(FRAMES_BETWEEN_EVENTS)
+		end
+		Frames(FRAMES_AFTER_SEND)
+		Harness.Call("Phase", "PrimeLargest", Tool)
+		for _, Event in Events do
+			Send(Library, Event, Tests.Largest(Event))
+			Frames(FRAMES_BETWEEN_EVENTS)
+		end
+		Frames(FRAMES_AFTER_SEND)
+	end
+
+	local function Rebuilt(Carried: { any }): { Payload }
+		local Out: { Payload } = {}
+		for _, Sample in Carried do
+			local Payload = Sample.Args :: Payload
+			Payload.n = Sample.Count
+			table.insert(Out, Payload)
+		end
+		return Out
 	end
 
 	for _, Tool in Harness.Libraries() do
 		print(`Bench: attacking {Tool}`)
 		local Library = Libraries.Load(Tool)
-		Harness.Call("Phase", "Prime", Tool)
-		SendEach(Library)
+		Prime(Library, Tool)
 		local Targets = Harness.Call("Samples", Tool) :: { any }
 		for _, Target in Targets do
-			local Rebuilt: { Payload } = {}
-			for _, Sample in Target.Samples do
-				local Payload = Sample.Args :: Payload
-				Payload.n = Sample.Count
-				table.insert(Rebuilt, Payload)
-			end
-			Target.Samples = Rebuilt
+			Target.Samples = Rebuilt(Target.Samples)
+			Target.Largest = Rebuilt(Target.Largest)
 		end
 		Harness.Call("Phase", "Attack", Tool)
 		for _, Category in Payloads.CATEGORIES do
 			Harness.Call("Category", Category)
 			local Sent = 0
 			for _, Target in Targets do
-				for Count, Payload in Payloads.Build(Category, Target.Samples) do
+				for Count, Payload in Payloads.Build(Category, Target) do
 					Fire(Target.Remote, Payload)
 					Sent += Harness.Size(Payload)
 					if Count % FIRES_PER_FRAME == 0 then

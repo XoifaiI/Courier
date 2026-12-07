@@ -1,108 +1,97 @@
 --!strict
 
 --[=[
-	Adapter: what every library's adapter shares. An adapter gives a run one Library: the tests the
-	library supports, a function that fires a test's payload from the client, and a way to listen
-	for it on the server. Wrap builds that from a table of the library's own targets, one per
-	test, so the tests an adapter supports are the keys of that table, in sorted order.
+	Adapter: what every library's adapter shares. An adapter gives a run one Library: Fire, a
+	function per event that sends one message from the client, On, which listens for an event on
+	the server and hands the handler the sender and the event's values in field order, and Form,
+	the shape the library's messages take (Tests.Shape makes a message that shape once, before
+	it is sent).
 
-	Remote makes or finds the RemoteEvent of a library that sends buffers through a remote of its
-	own, named for the library and the test; the server makes it and the client waits for it. The
-	Attack run finds those remotes by what appears under ReplicatedStorage when the adapter loads.
+	Fire takes a message, the event's values in field order with n set. Picker builds the
+	function that takes a table's values out in order, one written for each count of values, so
+	a send costs the same extra call in every library and no table is made on the way.
 
 	Return type: the Adapter module
 	Example usage:
-		return Adapter.RemoteEvents(Events)
+		return Adapter.Generated(Net, { Columns = true })
 --]=]
 
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 
 local Tests = require("../Tests")
 
 export type Library = {
-	Tests: { string },
-	Fire: { [string]: (Value: any) -> () },
-	On: (Test: string, Handler: (Player, any) -> ()) -> (),
+	Form: Tests.Form,
+	Fire: { [string]: (Message: Tests.Message) -> () },
+	On: (Event: string, Handler: (Player, ...any) -> ()) -> (),
 }
 
-export type Listen = "On" | "SetCallback"
-
-type Handler = (Player, any) -> ()
+type Picker = (Values: { [any]: any }) -> ...any
 
 local Adapter = {}
 
-function Adapter.Wrap<Target>(
-	Targets: { [string]: Target },
-	Send: (Test: string, Target: Target) -> (Value: any) -> (),
-	Listen: (Test: string, Target: Target, Handler: Handler) -> ()
-): Library
-	local Names: { string } = {}
-	local Fire: { [string]: (Value: any) -> () } = {}
-	for Test, Target in Targets do
-		table.insert(Names, Test)
-		Fire[Test] = Send(Test, Target)
+function Adapter.Picker(Keys: { any }): Picker
+	local A, B, C, D, E, F = Keys[1], Keys[2], Keys[3], Keys[4], Keys[5], Keys[6]
+	local Count = #Keys
+	if Count == 1 then
+		return function(Values)
+			return Values[A]
+		end
+	elseif Count == 2 then
+		return function(Values)
+			return Values[A], Values[B]
+		end
+	elseif Count == 3 then
+		return function(Values)
+			return Values[A], Values[B], Values[C]
+		end
+	elseif Count == 4 then
+		return function(Values)
+			return Values[A], Values[B], Values[C], Values[D]
+		end
+	elseif Count == 5 then
+		return function(Values)
+			return Values[A], Values[B], Values[C], Values[D], Values[E]
+		end
+	elseif Count == 6 then
+		return function(Values)
+			return Values[A], Values[B], Values[C], Values[D], Values[E], Values[F]
+		end
 	end
-	table.sort(Names)
+	error(`Adapter: no picker for {Count} values`)
+end
+
+function Adapter.Positions(Event: Tests.Event): Picker
+	local Keys = {}
+	for Position in Event.Fields do
+		Keys[Position] = Position
+	end
+	return Adapter.Picker(Keys)
+end
+
+function Adapter.Generated(Net: any, Form: Tests.Form): Library
+	local Fire: { [string]: (Message: Tests.Message) -> () } = {}
+	for _, Event in Tests.Events do
+		local Send = Net[Event.Name].Fire
+		local Values = Adapter.Positions(Event)
+		Fire[Event.Name] = function(Message: Tests.Message)
+			Send(Values(Message))
+		end
+	end
 	return {
-		Tests = Names,
+		Form = Form,
 		Fire = Fire,
-		On = function(Test: string, Handler: Handler)
-			Listen(Test, Targets[Test], Handler)
+		On = function(Event: string, Handler: (Player, ...any) -> ())
+			Net[Event].On(Handler)
 		end,
 	}
 end
 
-function Adapter.RemoteEvents(Targets: { [string]: any }): Library
-	return Adapter.Wrap(Targets, function(_: string, Target: any): (any) -> ()
-		return function(Value: any)
-			Target:FireServer(Value)
-		end
-	end, function(_: string, Target: any, Handler: Handler)
-		Target.OnServerEvent:Connect(Handler)
-	end)
-end
-
-function Adapter.Generated(Net: any, Listen: Listen): Library
-	local Targets: { [string]: any } = {}
-	for _, Test in Tests.Names do
-		Targets[Test] = Net[Test]
-	end
-	return Adapter.Wrap(Targets, function(_: string, Target: any): (any) -> ()
-		return Target.Fire
-	end, function(_: string, Target: any, Handler: Handler)
-		if Listen == "On" then
-			Target.On(Handler)
-		else
-			Target.SetCallback(Handler)
-		end
-	end)
-end
-
-function Adapter.GeneratedFolder(Folder: Instance, Listen: Listen): Library
+function Adapter.GeneratedFolder(Folder: Instance): Library
 	local Side = if RunService:IsServer() then "Server" else "Client"
 	local Module = Folder:FindFirstChild(Side)
 	assert(Module and Module:IsA("ModuleScript"), `Bench: {Folder.Name} has no {Side} module`)
-	return Adapter.Generated(require(Module) :: any, Listen)
-end
-
-function Adapter.Remote(Prefix: string, Test: string): RemoteEvent
-	local Name = `{Prefix}{Test}`
-	if RunService:IsServer() then
-		local Event = Instance.new("RemoteEvent")
-		Event.Name = Name
-		Event.Parent = ReplicatedStorage
-		return Event
-	end
-	return ReplicatedStorage:WaitForChild(Name) :: RemoteEvent
-end
-
-function Adapter.EntityFields(Byte: any): { [string]: any }
-	local Fields: { [string]: any } = {}
-	for _, Field in Tests.ENTITY_FIELDS do
-		Fields[Field] = Byte
-	end
-	return Fields
+	return Adapter.Generated(require(Module) :: any, {})
 end
 
 return Adapter

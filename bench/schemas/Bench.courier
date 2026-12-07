@@ -1,20 +1,147 @@
-struct Entity { id: u8, x: u8, y: u8, z: u8, orientation: u8, animation: u8 }
+-- 100 events a game's clients send, from input every frame to rare large syncs.
 
-event Booleans from Client { Data: bool[..1000] }
-event Entities from Client { Data: Entity[..1000] }
+enum Team { Red, Blue, Green, Yellow }
+enum Stance { Standing, Crouching, Prone, Sliding, Airborne }
+enum ItemKind { Weapon, Armor, Consumable, Material, Quest, Cosmetic }
+enum Rarity { Common, Uncommon, Rare, Epic, Legendary }
+enum Damage { Physical, Fire, Ice, Lightning, Poison, True }
+enum Channel { All, Team, Party, Whisper, System }
+enum Emote { Wave, Dance, Point, Cheer, Sit, Laugh }
 
-event Strings from Client { Data: string(..50)[..500] }
-event Numbers from Client { Data: u8[..2000] }
-event Dict from Client { Data: map(string(..50), u8, ..500) }
-event Vectors from Client { Data: vector[..500] }
+struct Vitals { Health: int(0..1000), Shield: int(0..500), Stamina: float(0..100, 0.1) }
+struct Item { Id: u16, Kind: ItemKind, Rarity: Rarity, Count: int(1..999), Durability: float(0..1, 0.01)? }
+struct Slot { Index: u8, Item: Item? }
+struct Unit { Id: u16, At: vector(-2048..2048, 0.01), Facing: unit(1), Team: Team, Vitals: Vitals, Stance: Stance }
+struct Hit { Target: u16, Amount: int(0..10000), Kind: Damage, Critical: bool, At: vector(-2048..2048, 0.01) }
+struct Modifier { Stat: u8, Amount: float(-100..100, 0.01), Seconds: float(0..600, 0.1)? }
+struct Projectile { Id: u32, Origin: vector(-2048..2048, 0.01), Velocity: vector(-500..500, 0.01), Kind: u8 }
+struct Score { Player: u32, Kills: u16, Deaths: u16, Assists: u16, Points: i32, Team: Team }
+struct Cell { X: i16, Z: i16, Height: float(-256..256, 0.05), Material: u8 }
+struct Quest { Id: u16, Step: u8, Progress: u16[..8], Done: bool }
+struct Piece { Kind: u16, At: vector(-256..256, 0.25), Turn: rotation(45), Color: u8 }
+struct Marker { At: vector(-2048..2048, 1), Kind: u8, Team: Team? }
+struct Moment { Time: f64, Pose: cframe(-2048..2048, 0.01, 1) }
 
-struct Unit { id: u16, position: vector, yaw: u16, health: u8 }
-struct HitData { attacker: u16, target: u16, damage: u8 }
-struct PickupData { item: u16, slot: u8 }
-struct InputData { move: vector, look: vector, jump: bool, fire: bool, crouch: bool }
+union Ability {
+	Dash { Direction: unit(1) },
+	Blink { To: vector(-2048..2048, 0.01) },
+	Shield { Seconds: float(0..10, 0.1) },
+	Heal { Target: u16, Amount: u16 },
+	Summon { Creature: u8, At: vector(-2048..2048, 0.01), Count: int(1..8) },
+}
+union Interaction { Door { Id: u16, Open: bool }, Lever { Id: u16, State: u8 }, Chest { Id: u16 }, Talk { Npc: u16, Line: u8 } }
+union Change { Added { Item: Item }, Removed { Slot: u8 }, Moved { From: u8, To: u8 }, Split { Slot: u8, Count: u16 } }
 
-event State from Server { Data: Unit[..64] }
-event Hit from Server { Data: HitData }
-event Pickup from Server { Data: PickupData }
-event Chat from Server { Data: string(..200) }
-event Input from Client { Data: InputData }
+-- Input and movement: small, every frame.
+event Move from Client unreliable @hot { Direction: vector(-1..1, 0.01), Sprint: bool, Seq: u16 }
+event Look from Client unreliable @hot { Yaw: float(0..360, 0.1), Pitch: float(-90..90, 0.1) }
+event Aim from Client unreliable @hot { Origin: vector(-2048..2048, 0.01), Direction: unit(0.5), Zoomed: bool }
+event Jump from Client { Seq: u16 }
+event Crouch from Client { Down: bool }
+event SetStance from Client { Stance: Stance }
+event Footstep from Client unreliable { At: vector(-2048..2048, 0.1), Material: u8, Loud: bool }
+event Interact from Client { What: Interaction }
+event PlayEmote from Client { Emote: Emote }
+event Ping from Client unreliable { Sent: f64, Seq: u32 }
+event Teleport from Client { To: cframe(-2048..2048, 0.01, 0.5) }
+event Camera from Client unreliable { View: cframe(-2048..2048, 0.01, 0.25), Fov: f32 }
+
+-- Combat.
+event Fire from Client @hot { Weapon: u16, Origin: vector(-2048..2048, 0.01), Direction: unit(0.25), Seq: u32 }
+event HitReport from Client { Hits: Hit[..8] }
+event Melee from Client { Target: Instance(BasePart), Combo: int(1..5), Heavy: bool }
+event Reload from Client { Weapon: u16, Ammo: int(0..300) }
+event SwitchWeapon from Client { Slot: int(0..9) }
+event CastAbility from Client { Ability: Ability, Seq: u16 }
+event CancelAbility from Client { Seq: u16 }
+event Block from Client { Holding: bool, Direction: unit(5)? }
+event Parry from Client { Target: Instance(BasePart), Timing: float(0..1, 0.001) }
+event Grenade from Client { Origin: vector(-2048..2048, 0.01), Velocity: vector(-500..500, 0.01), Fuse: float(0..10, 0.01), Kind: u8 }
+event Projectiles from Client { Shots: Projectile[..32] @soa }
+event Explosion from Client { At: vector(-2048..2048, 0.01), Radius: float(0..100, 0.1), Hits: Hit[..16] }
+event Knockback from Client { Target: Instance(BasePart), Force: vector(-500..500, 0.01) }
+event Effects from Client { Target: u16, Effects: Modifier[..8] }
+event Revive from Client { Target: Instance(BasePart) }
+event Downed from Client { By: u16?, Kind: Damage }
+event Spectate from Client { Target: u16? }
+event Mark from Client { At: vector(-2048..2048, 0.01), Kind: u8, Note: ascii(..24)? }
+
+-- Inventory and economy.
+event Equip from Client { Slot: u8 }
+event Unequip from Client { Slot: u8 }
+event MoveItem from Client { Change: Change }
+event UseItem from Client { Slot: u8, Target: u16? }
+event DropItem from Client { Slot: u8, Count: int(1..999), At: vector(-2048..2048, 0.01) }
+event PickUp from Client { Ids: int(0..1000000)[..16] @sorted @distinct }
+event Craft from Client { Recipe: u16, Times: int(1..99), Ingredients: Slot[..8] }
+event Buy from Client { Shop: u16, Item: u16, Count: int(1..99) }
+event Sell from Client { Items: map(u8, int(1..999), ..32) }
+event Trade from Client { With: u32, Offer: Item[..16], Gold: u32, Accepted: bool }
+event Inventory from Client { Slots: Slot[..64] }
+event Loadout from Client { Primary: Item?, Secondary: Item?, Gadgets: Item[..4], Armor: map(u8, Item, ..6) }
+event Wallet from Client { Gold: u32, Gems: u32, Tokens: map(ascii(..12), u32, ..8) }
+event Repair from Client { Slots: int(0..63)[..16] @sorted @distinct }
+event Salvage from Client { Slot: u8, Keep: bool[..8] }
+
+-- Social.
+event Chat from Client { Channel: Channel, Text: string(..200) @utf8, To: u32? }
+event Typing from Client { Typing: bool }
+event PartyInvite from Client { Player: u32 }
+event PartyAnswer from Client { Party: u32, Accept: bool }
+event Party from Client { Members: u32[..8], Leader: u32, Name: string(..32)? }
+event Friend from Client { Player: u32, Add: bool }
+event ReportPlayer from Client { Player: u32, Reason: u8, Details: string(..500)? }
+event Voice from Client unreliable { Data: buffer(..512), Seq: u16 }
+event Gesture from Client { Emote: Emote, Target: u16? }
+event Nameplate from Client { Title: ascii(..24), Color: int(0..16777215) }
+event Guild from Client { Name: string(..32) @utf8, Tag: ascii(4), Members: map(u32, u8, ..100) }
+event Whisper from Client { To: u32, Text: string(..200) @utf8 }
+event BlockPlayer from Client { Player: u32, Blocked: bool }
+
+-- World and building.
+event Place from Client { Piece: u16, At: cframe(-2048..2048, 0.5, 45) }
+event RemovePieces from Client { Pieces: u32[..32] }
+event Paint from Client { Piece: u32, Color: int(0..16777215), Material: u8 }
+event Terrain from Client { Cells: Cell[..64] @soa }
+event Door from Client { Door: Instance(BasePart), Open: bool }
+event Drive from Client unreliable { Throttle: float(-1..1, 0.01), Steer: float(-1..1, 0.01), Brake: bool, Boost: bool }
+event Seat from Client { Vehicle: u16, Seat: int(0..7) }
+event VehicleState from Client unreliable { Pose: cframe(-2048..2048, 0.01, 0.25), Velocity: vector(-500..500, 0.01), Wheels: float(-1..1, 0.01)[4] }
+event Waypoints from Client { Points: vector(-2048..2048, 0.1)[..16] }
+event Scan from Client { Origin: vector(-2048..2048, 0.01), Radius: float(0..500, 0.5), Found: u16[..32] }
+event Harvest from Client { Node: u32, Tool: u16, Yield: int(0..100) }
+event Plant from Client { Seed: u16, At: vector(-2048..2048, 0.01), Turn: rotation(5) }
+event WeatherVote from Client { Choice: int(0..3) }
+event Blueprint from Client { Name: string(..32), Pieces: Piece[..128] }
+
+-- State and sync: larger, less often.
+event Snapshot from Client { Units: Unit[..64] @soa, Tick: u32 }
+event State from Client @delta { At: vector(-2048..2048, 0.01), Velocity: vector(-200..200, 0.01), Vitals: Vitals, Stance: Stance, Equipped: u16?, Effects: Modifier[..8] }
+event Scoreboard from Client { Scores: Score[..32], Round: u16, Remaining: float(0..3600, 0.1) }
+event Quests from Client { Active: Quest[..10] }
+event Settings from Client { Volume: f32, Music: f32, Sensitivity: f32, Fov: float(50..120, 1), InvertY: bool, Keys: map(ascii(..16), u16, ..32) }
+event Progress from Client @delta { Levels: map(u8, u16, ..20), Xp: u32, Talents: int(0..200)[..40] @sorted @distinct }
+event MapChunk from Client { X: i16, Z: i16, Heights: float(-256..256, 0.05)[256], Materials: u8[256] }
+event Leaderboard from Client { Rows: map(u32, Score, ..100) }
+event Achievements from Client { Unlocked: int(0..4095)[..64] @sorted @distinct, Progress: map(u16, float(0..1, 0.001), ..32) }
+event Minimap from Client { Markers: Marker[..32] }
+event Replay from Client { Moments: Moment[..16] }
+event Telemetry from Client { Fps: float(0..240, 0.1), Latency: float(0..2000, 0.1), Memory: f32, Region: ascii(..8), Flags: bool[16] }
+
+-- Session and tools.
+event Heartbeat from Client { Seq: u32, Time: f64 }
+event Ready from Client { Loaded: bool, Version: u16 }
+event Vote from Client { Option: int(0..7) }
+event KickPlayer from Client { Player: u32, Reason: string(..100)? }
+event Command from Client { Name: ascii(..24), Args: string(..64)[..8] }
+event Purchase from Client { Product: u32, Receipt: ascii(32) }
+event Tutorial from Client { Step: u8, Skipped: bool }
+event SavePreset from Client { Name: string(..24), Items: u16[..12] }
+event BugReport from Client { Message: string(..1000), Stack: ascii(..500)?, Platform: u8 }
+event Analytics from Client { Name: ascii(..32), Values: map(ascii(..16), f64, ..16) }
+event Cursor from Client unreliable { X: float(0..1, 0.0001), Y: float(0..1, 0.0001) }
+event Select from Client { Units: u16[..64] @distinct }
+event Order from Client { Units: u16[..64], Target: vector(-2048..2048, 0.01), Mode: u8 }
+event Formation from Client { Slots: map(u16, vector(-50..50, 0.1), ..32) }
+event Signal from Client { Code: i32, Value: i8 }
+event Clock from Client { Time: f64, Drift: f32, Tick: u32 }

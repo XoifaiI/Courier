@@ -1,11 +1,20 @@
 --!strict
 
 --[=[
-	Payloads: the hostile argument lists the Attack run fires, by category, each built from the
-	samples a library's own remotes carried. Each category draws from its own random stream,
-	seeded by its place in CATEGORIES, so its payloads are the same whichever categories and
-	libraries ran before it. NaN and infinity appear as inputs a library must survive, not as data
-	it must refuse: Validate accepts them as values a game may send.
+	Payloads: the hostile argument lists the Attack run fires, by category, each built from what a
+	library's own remotes carried: Samples, every event's messages, and Largest, every event's
+	Tests.Largest message. Each category draws from its own random stream, seeded by its place in
+	CATEGORIES, so its payloads are the same whichever categories and libraries ran before it.
+	NaN and infinity appear as inputs a library must survive: Tests.Valid accepts them in a field
+	with no range, an f32 or f64, and refuses them in one with a range.
+
+	The categories that damage what a library sent use every sample, so every event's reader is
+	attacked. Those that test the shape of the arguments (SHAPE_ONLY) use the first SHAPE_SAMPLES,
+	as the shape is the same for every event. Instances puts other instances, forged
+	InstanceHandles and other values where an instance was, and makes each list that held one
+	longer, shorter and empty. Largest fires every event's largest message LARGEST_REPEATS times,
+	the most work a client can ask for with valid messages. Replay fires every sample twice, then
+	all of them in reverse order, so delta and sequence state meets old and repeated frames.
 
 	Return type: the Payloads module
 --]=]
@@ -24,7 +33,17 @@ local CATEGORIES = {
 	"NilArguments",
 	"ManyArguments",
 	"JSON",
+	"Instances",
+	"Largest",
+	"Replay",
 }
+
+local SHAPE_ONLY: { [string]: boolean } =
+	{ Sparse = true, Arguments = true, NilArguments = true, ManyArguments = true, JSON = true }
+local SHAPE_SAMPLES = 6
+local LARGEST_REPEATS = 10
+
+export type Target = { Samples: { Payload }, Largest: { Payload } }
 
 local Rng = Random.new(0)
 
@@ -147,7 +166,91 @@ local function EachValue(Samples: { Payload }, Values: { any }): { Payload }
 	return Out
 end
 
-local BUILD: { [string]: (Samples: { Payload }) -> { Payload } } = {
+local function IsInstanceLike(Value: any): boolean
+	local Kind = typeof(Value)
+	return Kind == "Instance" or Kind == "InstanceHandle"
+end
+
+local function HoldsInstance(Value: any): boolean
+	if type(Value) ~= "table" then
+		return false
+	end
+	for _, Entry in Value do
+		if IsInstanceLike(Entry) then
+			return true
+		end
+	end
+	return false
+end
+
+local function InstanceSwaps(): { any }
+	local Loose = Instance.new("Part")
+	return {
+		workspace,
+		workspace.Terrain,
+		game:GetService("ReplicatedStorage"),
+		game:GetService("Players").LocalPlayer,
+		Loose,
+		InstanceHandle.new(workspace),
+		InstanceHandle.new(Loose),
+		InstanceHandle.new(nil),
+		"Part",
+		0,
+		true,
+		{},
+		Vector3.zero,
+	}
+end
+
+local function ListChanges(List: { any }): { { any } }
+	local Longer = table.clone(List)
+	for _, Entry in List do
+		if IsInstanceLike(Entry) then
+			table.insert(Longer, Entry)
+			break
+		end
+	end
+	local Shorter = table.clone(List)
+	Shorter[#Shorter] = nil
+	return { Longer, Shorter, {} }
+end
+
+local function Instances(Samples: { Payload }): { Payload }
+	local Swaps = InstanceSwaps()
+	local Out: { Payload } = {}
+	for _, Sample in Samples do
+		for Index = 1, Sample.n do
+			local Arg = Sample[Index]
+			if IsInstanceLike(Arg) then
+				for _, Swap in Swaps do
+					local Copy = table.clone(Sample) :: Payload
+					Copy[Index] = Swap
+					table.insert(Out, Copy)
+				end
+			elseif HoldsInstance(Arg) then
+				for Key, Entry in Arg do
+					if IsInstanceLike(Entry) then
+						for _, Swap in Swaps do
+							local Inner = table.clone(Arg)
+							Inner[Key] = Swap
+							local Copy = table.clone(Sample) :: Payload
+							Copy[Index] = Inner
+							table.insert(Out, Copy)
+						end
+					end
+				end
+				for _, Changed in ListChanges(Arg) do
+					local Copy = table.clone(Sample) :: Payload
+					Copy[Index] = Changed
+					table.insert(Out, Copy)
+				end
+			end
+		end
+	end
+	return Out
+end
+
+local BUILD: { [string]: (Samples: { Payload }, Target: Target) -> { Payload } } = {
 	Junk = function()
 		local Out = { Pack() }
 		for _, Value in
@@ -435,13 +538,38 @@ local BUILD: { [string]: (Samples: { Payload }) -> { Payload } } = {
 			"[1,]",
 		})
 	end,
+	Instances = Instances,
+	Largest = function(_, Target)
+		local Out: { Payload } = {}
+		for _ = 1, LARGEST_REPEATS do
+			for _, Sample in Target.Largest do
+				table.insert(Out, Sample)
+			end
+		end
+		return Out
+	end,
+	Replay = function(Samples)
+		local Out: { Payload } = {}
+		for _, Sample in Samples do
+			table.insert(Out, Sample)
+			table.insert(Out, Sample)
+		end
+		for Index = #Samples, 1, -1 do
+			table.insert(Out, Samples[Index])
+		end
+		return Out
+	end,
 }
 
-local function Build(Category: string, Samples: { Payload }): { Payload }
+local function Build(Category: string, Target: Target): { Payload }
 	local Seed = table.find(CATEGORIES, Category)
 	assert(Seed, Category)
 	Rng = Random.new(Seed)
-	return BUILD[Category](Samples)
+	local Samples = Target.Samples
+	if SHAPE_ONLY[Category] then
+		Samples = table.move(Samples, 1, math.min(#Samples, SHAPE_SAMPLES), 1, {})
+	end
+	return BUILD[Category](Samples, Target)
 end
 
 return {
