@@ -206,6 +206,26 @@ pub enum Type<'s> {
 pub struct Field<'s> {
     pub name: Name<'s>,
     pub ty: TypeId,
+    pub checks: FieldChecks,
+}
+
+/// What a field's values must be, from `@utf8` and `@finite`, beyond what its type sends: each
+/// is about the field's value, or the values inside its optional and lists. The bytes sent are
+/// the same either way. A writer raises an error on a value that fails a check, and a reader
+/// that checks values refuses the frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FieldChecks {
+    /// Each string is UTF-8.
+    pub utf8: bool,
+    /// Each `f32`, `f64` and axis of a full-precision vector is neither NaN nor infinite.
+    pub finite: bool,
+}
+
+impl FieldChecks {
+    /// Whether the field has no check.
+    pub fn is_none(self) -> bool {
+        self == FieldChecks::default()
+    }
 }
 
 /// One end of the connection: the side that sends an event or calls a function.
@@ -430,6 +450,42 @@ impl<'s> Schema<'s> {
         &self.functions[id.index()]
     }
 
+    /// Whether a value of the field is checked: the field has a check of its own, or holds a
+    /// struct, union or map whose fields do.
+    pub fn is_checked(&self, field: &Field) -> bool {
+        !field.checks.is_none() || self.holds_checks(field.ty)
+    }
+
+    /// Whether a value of `ty` holds a field with a check: a field of a struct or a union's
+    /// variant, found through optionals, lists and map values. A map's key has no field.
+    pub fn holds_checks(&self, ty: TypeId) -> bool {
+        match self.ty(ty) {
+            Type::Optional(inner) => self.holds_checks(*inner),
+            Type::Array { element, .. } => self.holds_checks(*element),
+            Type::Map { value, .. } => self.holds_checks(*value),
+            Type::Struct(id) => self.structure(*id).fields.iter().any(|field| self.is_checked(field)),
+            Type::Union(id) => {
+                let variants = &self.union(*id).variants;
+                variants.iter().any(|variant| variant.fields.iter().any(|field| self.is_checked(field)))
+            }
+            Type::Bool
+            | Type::Int { .. }
+            | Type::Float { .. }
+            | Type::Vector { .. }
+            | Type::Real { .. }
+            | Type::RealVector
+            | Type::Rotation { .. }
+            | Type::Unit { .. }
+            | Type::CFrame { .. }
+            | Type::Enum(_)
+            | Type::String(_)
+            | Type::Ascii(_)
+            | Type::Buffer(_)
+            | Type::Instance { .. }
+            | Type::Handle => false,
+        }
+    }
+
     /// The id of `ty` in `types`, adding it if no equal type is there yet.
     pub fn intern(&mut self, ty: Type<'s>) -> TypeId {
         match self.types.iter().position(|existing| *existing == ty) {
@@ -549,7 +605,7 @@ impl<'s> Schema<'s> {
     fn desugar_function(&mut self, id: FunctionId, call_id: TypeId, reason: TypeId) {
         let function = self.function(id).clone();
 
-        let mut request = vec![Field { name: Cow::Borrowed(CALL_ID), ty: call_id }];
+        let mut request = vec![Field { name: Cow::Borrowed(CALL_ID), ty: call_id, checks: FieldChecks::default() }];
         request.extend(function.arguments);
         self.events.push(Event {
             name: function.name.clone(),
@@ -568,7 +624,11 @@ impl<'s> Schema<'s> {
                     Variant { name: Cow::Borrowed(RESULT_OK), fields: function.results },
                     Variant {
                         name: Cow::Borrowed(RESULT_ERROR),
-                        fields: vec![Field { name: Cow::Borrowed(ERROR_REASON), ty: reason }],
+                        fields: vec![Field {
+                            name: Cow::Borrowed(ERROR_REASON),
+                            ty: reason,
+                            checks: FieldChecks::default(),
+                        }],
                     },
                 ],
             },
@@ -581,8 +641,8 @@ impl<'s> Schema<'s> {
             delivery: Delivery::Reliable { delta: false },
             role: Role::Reply(id),
             fields: vec![
-                Field { name: Cow::Borrowed(CALL_ID), ty: call_id },
-                Field { name: Cow::Borrowed(CALL_RESULT), ty: result },
+                Field { name: Cow::Borrowed(CALL_ID), ty: call_id, checks: FieldChecks::default() },
+                Field { name: Cow::Borrowed(CALL_RESULT), ty: result, checks: FieldChecks::default() },
             ],
             weight: function.weight,
         });

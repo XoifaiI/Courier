@@ -105,6 +105,8 @@ pub(crate) enum Piece {
     NewStream,
     SetOnFull,
     IsEmpty,
+    /// Takes the stream's messages out as a frame. A spare buffer of exactly the frame's length is
+    /// filled in place of a new one: every byte of it is written.
     Finish,
     /// Whether `Bits` more bits and `Bytes` more string bytes fit after the cursor, by the stored
     /// limit's two forms (see `HEADER_LIMIT`).

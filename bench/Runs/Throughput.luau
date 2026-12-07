@@ -3,8 +3,10 @@
 --[=[
 	Throughput run: how many frames a second each library keeps while the client fires
 	Config.Throughput.FiresPerFrame payloads a frame at the server, with what each message costs in
-	bytes, bandwidth and client allocation, and how much the server's heap rises. A frame in which
-	the collector ran gives no allocation sample, and a column with no samples shows "-".
+	bytes, bandwidth and client allocation, and how much the server's heap rises. Allocation is
+	counted over a whole frame, from one frame's fires to the next frame's, so the frame buffer a
+	library builds when it sends is in it. A frame in which the collector ran gives no allocation
+	sample, and a column with no samples shows "-".
 	The bytes are Harness.Size of the delivered values, counted on every remote event under
 	ReplicatedStorage and Workspace, so they are exact only for libraries that send buffers.
 	Every library is loaded and connected before the first cell, so the background work of the
@@ -96,7 +98,13 @@ local function Measure(Fire: (any) -> (), Pool: { any }, Result: Result)
 	local Next = 0
 	local Tick = Windows(WINDOW)
 	local Frames = 0
+	local CycleStart: number? = nil
 	local Connection = RunService.PostSimulation:Connect(function(DeltaTime: number)
+		local Now = gcinfo()
+		if CycleStart and Now >= CycleStart then
+			table.insert(Result.Allocated, (Now - CycleStart) * 1024 / Fires)
+		end
+		CycleStart = Now
 		Frames += 1
 		local Ended, Kept, Window = Tick(DeltaTime)
 		if Ended then
@@ -107,14 +115,9 @@ local function Measure(Fire: (any) -> (), Pool: { any }, Result: Result)
 			end
 			Frames = 0
 		end
-		local Before = gcinfo()
 		for _ = 1, Fires do
 			Next = Next % Count + 1
 			Fire(Pool[Next])
-		end
-		local After = gcinfo()
-		if After >= Before then
-			table.insert(Result.Allocated, (After - Before) * 1024 / Fires)
 		end
 		Result.Sent += Fires
 	end)

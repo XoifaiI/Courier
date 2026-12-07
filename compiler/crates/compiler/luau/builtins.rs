@@ -30,6 +30,7 @@ pub const BUFFER_CREATE: &str = "buffer.create";
 pub const BUFFER_FILL: &str = "buffer.fill";
 pub const BUFFER_LEN: &str = "buffer.len";
 
+pub const ABS: &str = "math.abs";
 pub const FLOOR: &str = "math.floor";
 pub const MAX: &str = "math.max";
 pub const MIN: &str = "math.min";
@@ -43,6 +44,7 @@ pub const TABLE_CREATE: &str = "table.create";
 pub const STRING_LEN: &str = "string.len";
 pub const TABLE_CLONE: &str = "table.clone";
 pub const TABLE_MOVE: &str = "table.move";
+pub const UTF8_LEN: &str = "utf8.len";
 
 pub const TYPEOF: &str = "typeof";
 pub const ERROR: &str = "error";

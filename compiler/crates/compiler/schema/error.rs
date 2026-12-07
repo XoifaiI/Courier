@@ -96,6 +96,20 @@ pub enum SchemaError {
     ColumnElements,
     #[error("\"@{view}\" may only be written on an event's own fields", view = AttributeName::View)]
     ViewPlace,
+    #[error("\"@{utf8}\" needs a string, or a list or optional of strings", utf8 = AttributeName::Utf8)]
+    Utf8Values,
+    #[error(
+        "\"@{finite}\" needs an f32, f64 or vector with no range, or a list or optional of them; a number with a range is always finite",
+        finite = AttributeName::Finite
+    )]
+    FiniteValues,
+    #[error(
+        "a \"@{view}\" list's items cannot hold \"@{finite}\" or \"@{utf8}\": they are read only when asked for, after the message was accepted",
+        view = AttributeName::View,
+        finite = AttributeName::Finite,
+        utf8 = AttributeName::Utf8
+    )]
+    CheckedView,
     #[error(
         "\"@{view}\" cannot be written with \"@{sorted}\", \"@{distinct}\" or \"@{soa}\"",
         view = AttributeName::View,

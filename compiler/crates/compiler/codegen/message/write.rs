@@ -13,6 +13,7 @@ use std::ops::Range;
 use super::HeadCheck;
 use super::aligned::{align_cursor, aligned_run, continues_run, is_sized};
 use super::delta::{DeltaFields, ListDelta};
+use super::field_checks::check_fields;
 use crate::codegen::emitter::{Binding, Emitter};
 use crate::codegen::luau_types::{Perspective, parameters, typed_fields};
 use crate::codegen::options::{Mode, Storage};
@@ -23,7 +24,7 @@ use crate::luau::{
     BinOp, Block, Compile, ExprId, Function, Name, Stmt, TypedName, assign, increase, local, typed_local, when,
     when_else,
 };
-use crate::schema::{ERROR_REASON, RESULT_OK, Role, UnionId};
+use crate::schema::{ERROR_REASON, Field, RESULT_OK, Role, UnionId};
 
 /// What the writer of one event generates its code from, and the state it keeps while it does.
 pub(super) struct Writer<'e, 'f, 'a> {
@@ -339,6 +340,29 @@ impl<'a> Writer<'_, '_, 'a> {
 
     /// The writer's body: the values worked out before the stream is touched, the head with the
     /// event's id if its channel sends ids, the tails, then the header stored back.
+    /// The checks of the checked fields' values (`field_checks`), before anything is written, so
+    /// a value that fails one sends nothing. A reply in the API checks its results, as
+    /// parameters, when the call succeeded.
+    fn argument_checks(&self, event: &EventLayout, mode: Mode) -> Block<'a> {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let declared = &emitter.schema.events[event.event];
+        let (owner, fields): (&str, &'a [Field<'a>]) = match (mode, event.role) {
+            (Mode::Api, Role::Reply(function)) => {
+                let function = emitter.schema.function(function);
+                (&function.name, &function.results)
+            }
+            _ => (&declared.name, &declared.fields),
+        };
+        let mut values: Vec<ExprId> = fields.iter().map(|field| ast.name(Name::Field(&field.name))).collect();
+        let checks = check_fields(emitter, owner, fields, &mut values, &|failure, place| {
+            vec![self.fail(failure.message(place))]
+        });
+        match (mode, event.role) {
+            (Mode::Api, Role::Reply(_)) if !checks.is_empty() => vec![when(ast.fixed("Success"), checks)],
+            _ => checks,
+        }
+    }
+
     fn message_body(&self, event: &EventLayout) -> Block<'a> {
         let node = event.node;
         let locals = WriteLocals::new(self.emitter, node);
@@ -521,7 +545,8 @@ pub(crate) fn writer<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout, storage
         sized: is_sized(emitter.layout, event.node),
         delta: DeltaFields::of(emitter, event.node),
     };
-    let mut body = emitter.scope(base, || writer.message_body(event));
+    let mut body = writer.argument_checks(event, mode);
+    body.extend(emitter.scope(base, || writer.message_body(event)));
     emitter.hoist(&mut body);
     let function = Function::new(Compile::Native, signature, Some("()".into()), body);
     Stmt::Function { name: writer_name(emitter, event), function }

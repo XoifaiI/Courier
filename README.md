@@ -64,7 +64,7 @@ frame is yeeted and your handler never sees it.
 - **Bit packed** | a bool is 1 bit, `int(0..100)` is 7
 - **One call per frame** | everything a player gets in a frame goes out together
 - **Typed** | every Fire and On is typed from the schema
-- **Validated** | bad values never reach a handler
+- **Validated** | bad values never reach a handler; `@utf8` and `@finite` also refuse text that isn't UTF-8 and NaN or infinity
 - **Fast** | generated for `--!native`
 - **Functions** | `Invoke` returns a Future, whose `Wait` says whether the call succeeded before its results
 - **Instances** | wait on parts that haven't streamed in yet

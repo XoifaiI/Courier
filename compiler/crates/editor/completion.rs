@@ -99,12 +99,18 @@ enum Expected {
     Type,
     /// A built-in type's arguments, after its `(`.
     Arguments(BuiltInType),
-    /// What may follow a field's type: `?`, a list's brackets, or, after a list, an attribute.
+    /// What may follow a field's type: `?`, a list's brackets, after a list its attributes, and
+    /// the `check` that fits the field's values, if one does.
     AfterType {
         is_list: bool,
+        check: Option<AttributeName>,
     },
-    /// An attribute's name, after `@`: a field's inside braces, else an event's.
-    Attribute(AttributePlace),
+    /// An attribute's name, after `@`: a field's inside braces, with the `check` that fits its
+    /// values, else an event's.
+    Attribute {
+        place: AttributePlace,
+        check: Option<AttributeName>,
+    },
     Nothing,
 }
 
@@ -214,6 +220,21 @@ fn ends_a_field_type(tokens: &[SpannedToken]) -> bool {
     false
 }
 
+/// The check that fits the values of the field whose type the tokens end with, from the word
+/// after its `:`: `@utf8` for a string, and `@finite` for an `f32`, an `f64` or a `vector` with
+/// no range.
+fn fitting_check(tokens: &[SpannedToken]) -> Option<AttributeName> {
+    let colon = tokens.iter().rposition(|spanned| spanned.token == Token::Symbol(":"))?;
+    let base = BuiltInType::from_text(tokens.get(colon + 1)?.token.word()?)?;
+    let has_range = tokens.get(colon + 2).is_some_and(|next| next.token == Token::Symbol("("));
+    match base {
+        BuiltInType::String => Some(AttributeName::Utf8),
+        BuiltInType::F32 | BuiltInType::F64 => Some(AttributeName::Finite),
+        BuiltInType::Vector if !has_range => Some(AttributeName::Finite),
+        _ => None,
+    }
+}
+
 /// What can be typed at `cursor`, from the tokens before it.
 fn expected_at(tokens: &[SpannedToken], cursor: Span) -> Expected {
     let before = tokens_before(tokens, cursor);
@@ -233,14 +254,16 @@ fn expected_at(tokens: &[SpannedToken], cursor: Span) -> Expected {
             Expected::Unreliable
         }
         (_, Some(Token::Symbol(":"))) if depth > 0 => Expected::Type,
-        (_, Some(Token::Symbol("@"))) if depth > 0 => Expected::Attribute(AttributePlace::Field),
-        (_, Some(Token::Symbol("@"))) => Expected::Attribute(AttributePlace::Event),
+        (_, Some(Token::Symbol("@"))) if depth > 0 => {
+            Expected::Attribute { place: AttributePlace::Field, check: fitting_check(&before) }
+        }
+        (_, Some(Token::Symbol("@"))) => Expected::Attribute { place: AttributePlace::Event, check: None },
         (_, Some(Token::Symbol("(" | ","))) if is_inside_map(&before) => Expected::Type,
         (Some(name), Some(Token::Symbol("("))) if depth > 0 => {
             name.word().and_then(BuiltInType::from_text).map_or(Expected::Nothing, Expected::Arguments)
         }
         (_, Some(last)) if depth > 0 && ends_a_field_type(&before) => {
-            Expected::AfterType { is_list: last == Token::Symbol("]") }
+            Expected::AfterType { is_list: last == Token::Symbol("]"), check: fitting_check(&before) }
         }
         _ => Expected::Nothing,
     }
@@ -404,21 +427,24 @@ fn argument_items(built_in: BuiltInType) -> Vec<CompletionItem> {
     vec![documented(item, built_in_doc(built_in))]
 }
 
-/// What may follow a field's type: `?`, and the three ways to make it a list, or, after a list,
-/// its attributes.
-fn after_type_items(is_list: bool) -> Vec<CompletionItem> {
+/// What may follow a field's type: `?`, and the three ways to make it a list, after a list its
+/// attributes, and the check that fits its values.
+fn after_type_items(is_list: bool, check: Option<AttributeName>) -> Vec<CompletionItem> {
     let mut items = vec![
         snippet_item("?", CompletionItemKind::OPERATOR, "?", Some("optional: may be nil".to_string())),
         snippet_item("[..N]", CompletionItemKind::OPERATOR, "[..${1:8}]", Some("a list of at most N".to_string())),
         snippet_item("[N]", CompletionItemKind::OPERATOR, "[${1:4}]", Some("a list of exactly N".to_string())),
         snippet_item("[]", CompletionItemKind::OPERATOR, "[]", Some("a list of any length".to_string())),
     ];
-    if is_list {
-        for mut item in attribute_items(AttributePlace::Field) {
-            item.label = format!("@{}", item.label);
-            item.insert_text = item.insert_text.map(|text| format!("@{text}"));
-            items.push(item);
-        }
+    let attributes = match (is_list, check) {
+        (true, _) => attribute_items(AttributePlace::Field, check),
+        (false, Some(check)) => vec![attribute_item(check)],
+        (false, None) => Vec::new(),
+    };
+    for mut item in attributes {
+        item.label = format!("@{}", item.label);
+        item.insert_text = item.insert_text.map(|text| format!("@{text}"));
+        items.push(item);
     }
     items
 }
@@ -465,15 +491,18 @@ fn attribute_snippet(attribute: AttributeName) -> String {
     format!("{}({})", attribute.text(), placeholders.join(", "))
 }
 
-/// The attributes that may be written at `place`, each with what it says.
-fn attribute_items(place: AttributePlace) -> Vec<CompletionItem> {
-    let attributes = AttributeName::ALL.into_iter().filter(|attribute| attribute.place() == place);
-    attributes
-        .map(|attribute| {
-            let detail = Some(attribute.summary().to_string());
-            snippet_item(attribute.text(), CompletionItemKind::KEYWORD, &attribute_snippet(attribute), detail)
-        })
-        .collect()
+/// The attributes that may be written at `place`, each with what it says: of the checks, only
+/// `check`, the one that fits the field's values.
+fn attribute_items(place: AttributePlace, check: Option<AttributeName>) -> Vec<CompletionItem> {
+    let is_check = |attribute: AttributeName| matches!(attribute, AttributeName::Utf8 | AttributeName::Finite);
+    let fits =
+        |attribute: &AttributeName| attribute.place() == place && (!is_check(*attribute) || Some(*attribute) == check);
+    AttributeName::ALL.into_iter().filter(fits).map(attribute_item).collect()
+}
+
+fn attribute_item(attribute: AttributeName) -> CompletionItem {
+    let detail = Some(attribute.summary().to_string());
+    snippet_item(attribute.text(), CompletionItemKind::KEYWORD, &attribute_snippet(attribute), detail)
 }
 
 /// The word that ends at `cursor`, the one being typed.
@@ -507,8 +536,8 @@ pub fn completions_unit(files: &[SourceFile], current: usize, position: Position
         }
         Expected::Type => type_items(files, word_at(&tokens, span_at(text, position))),
         Expected::Arguments(built_in) => argument_items(built_in),
-        Expected::AfterType { is_list } => after_type_items(is_list),
-        Expected::Attribute(place) => attribute_items(place),
+        Expected::AfterType { is_list, check } => after_type_items(is_list, check),
+        Expected::Attribute { place, check } => attribute_items(place, check),
         Expected::Nothing => Vec::new(),
     }
 }
@@ -539,6 +568,10 @@ mod tests {
         assert!(labels(&complete("enum E { A, B } ", 16)).contains(&"struct"));
         assert_eq!(labels(&complete("event Hit from Server @", 23)), ["delta", "hot", "cold", "weight"]);
         assert_eq!(labels(&complete("event Hit from Server { A: u8[] @", 33)), ["sorted", "distinct", "soa", "view"]);
+        let strings = "event Hit from Server { A: string(..8)[] @";
+        assert_eq!(labels(&complete(strings, 42)), ["sorted", "distinct", "soa", "view", "utf8"]);
+        let floats = "event Hit from Server { A: u8, B: vector @";
+        assert_eq!(labels(&complete(floats, 42)), ["sorted", "distinct", "soa", "view", "finite"]);
     }
 
     #[test]
@@ -610,6 +643,9 @@ mod tests {
         assert_eq!(labels(&complete("event Hit from Server { A: int(0..9) ")), ["?", "[..N]", "[N]", "[]"]);
         let list = complete("event Hit from Server { A: u8[..4] ");
         assert_eq!(labels(&list)[4..], ["@sorted", "@distinct", "@soa", "@view"]);
+        assert_eq!(labels(&complete("event Hit from Server { A: f32 "))[4..], ["@finite"]);
+        assert_eq!(labels(&complete("event Hit from Server { A: vector(0..9, 1) ")).len(), 4, "a quantized vector");
+        assert_eq!(labels(&complete("event Hit from Server { A: string[..4]? "))[4..], ["@utf8"]);
         assert!(complete("event Hit from Server { A: u8, ").is_empty(), "a new field's name");
     }
 

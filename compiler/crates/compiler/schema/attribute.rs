@@ -19,6 +19,12 @@ pub enum AttributeName {
     /// `{ Count = 2, Read = function(Index) ... end }`, where `Read` returns that item's fields.
     /// Only on an event's own fields, and only for items of a fixed size.
     View,
+    /// A string that must be UTF-8: `Fire` raises an error on one that is not, and a reader
+    /// that checks values refuses the frame.
+    Utf8,
+    /// An `f32`, `f64` or full-precision vector that must be finite: `Fire` raises an error on
+    /// NaN or infinity, and a reader that checks values refuses the frame.
+    Finite,
     /// An event that sends only the fields that changed since its last message on the same
     /// stream; its receiver keeps the others. Reliable events only.
     Delta,
@@ -51,11 +57,13 @@ impl AttributePlace {
 }
 
 impl AttributeName {
-    pub const ALL: [AttributeName; 8] = [
+    pub const ALL: [AttributeName; 10] = [
         AttributeName::Sorted,
         AttributeName::Distinct,
         AttributeName::Soa,
         AttributeName::View,
+        AttributeName::Utf8,
+        AttributeName::Finite,
         AttributeName::Delta,
         AttributeName::Hot,
         AttributeName::Cold,
@@ -69,6 +77,8 @@ impl AttributeName {
             AttributeName::Distinct => "distinct",
             AttributeName::Soa => "soa",
             AttributeName::View => "view",
+            AttributeName::Utf8 => "utf8",
+            AttributeName::Finite => "finite",
             AttributeName::Delta => "delta",
             AttributeName::Hot => "hot",
             AttributeName::Cold => "cold",
@@ -83,6 +93,8 @@ impl AttributeName {
             AttributeName::Distinct => "no two items are equal",
             AttributeName::Soa => "held as a list per field, read with no table per item",
             AttributeName::View => "read an item at a time with Read(Index)",
+            AttributeName::Utf8 => "the string must be UTF-8, or the message is refused",
+            AttributeName::Finite => "the number must not be NaN or infinity, or the message is refused",
             AttributeName::Delta => "sends only the fields that changed, and of a list only its changed items",
             AttributeName::Hot => "sent often: a short id",
             AttributeName::Cold => "sent rarely: a long id",
@@ -93,9 +105,12 @@ impl AttributeName {
     /// Where the attribute may be written.
     pub fn place(self) -> AttributePlace {
         match self {
-            AttributeName::Sorted | AttributeName::Distinct | AttributeName::Soa | AttributeName::View => {
-                AttributePlace::Field
-            }
+            AttributeName::Sorted
+            | AttributeName::Distinct
+            | AttributeName::Soa
+            | AttributeName::View
+            | AttributeName::Utf8
+            | AttributeName::Finite => AttributePlace::Field,
             AttributeName::Delta | AttributeName::Hot | AttributeName::Cold | AttributeName::Weight => {
                 AttributePlace::Event
             }
@@ -109,6 +124,8 @@ impl AttributeName {
             | AttributeName::Distinct
             | AttributeName::Soa
             | AttributeName::View
+            | AttributeName::Utf8
+            | AttributeName::Finite
             | AttributeName::Delta
             | AttributeName::Hot
             | AttributeName::Cold => 0,

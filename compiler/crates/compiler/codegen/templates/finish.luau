@@ -1,10 +1,11 @@
-local function Finish(Stream: Stream): (buffer, { any }?)
+local function Finish(Stream: Stream, Spare: buffer?): (buffer, { any }?)
 	local Bits = buffer.readu32(Stream, HEADER_CURSOR) - HEADER_BITS
 	local Top = buffer.readu32(Stream, HEADER_TOP)
 	local End = buffer.readu32(Stream, HEADER_END)
 	local Tail = End - Top
 	local BitBytes = bit32.rshift(Bits + 7, 3)
-	local Frame = buffer.create(BitBytes + Tail)
+	local Size = BitBytes + Tail
+	local Frame = if Spare and buffer.len(Spare) == Size then Spare else buffer.create(Size)
 	buffer.copy(Frame, 0, Stream, HEADER, BitBytes)
 	local Last = bit32.rshift(Bits, 3)
 	if Last < BitBytes then

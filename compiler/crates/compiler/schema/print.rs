@@ -91,6 +91,12 @@ impl Schema<'_> {
             write!(out, "{}: ", field.name)?;
             self.write_type(out, field.ty)?;
             self.write_field_attributes(out, field.ty)?;
+            if field.checks.utf8 {
+                write!(out, " @{}", AttributeName::Utf8)?;
+            }
+            if field.checks.finite {
+                write!(out, " @{}", AttributeName::Finite)?;
+            }
         }
         out.push_str(" }");
         Ok(())
@@ -218,6 +224,7 @@ event Draw from Client unreliable { Main: Shape, Mood: Kind?, Spin: rotation(0.5
 event Picks from Client @hot { Ids: u16[..12] @sorted @distinct, Names: string[]? @distinct, Aim: unit(0.25), Moves: Vec[..9]? @soa, Seen: u8[..9] @view }
 event Rare from Server unreliable @weight(0.5) { Code: u8, Tag: ascii(..16) }
 event State from Server @hot @delta { Health: u8, At: vector, Name: string?, Items: u8[] }
+event Chat from Client { Text: string(..200) @utf8, Lines: string[..4]? @distinct @utf8, Aim: vector @finite, Powers: f64[..3] @finite }
 function Buy from Client { Item: int(-5..900), Part: Instance(BasePart) } -> { Granted: bool }
 function Sell from Client @cold { Item: u8 } -> { Sold: bool }
 ";

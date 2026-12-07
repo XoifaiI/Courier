@@ -25,7 +25,9 @@
 	the Deliver functions directly, and Unhandled for a message whose event has no handler, which
 	warns once per event. A player's streams are the reliable one at index 1 and the
 	unreliable one at index 2. Send, which a full stream calls, looks the owner up in StreamOwner.
-	Each remote is read with its own reader, which knows only that remote's events
+	Each remote is read with its own reader, which knows only that remote's events. A stream's
+	last frame stays in StreamSpare, and Finish fills it again when the next frame is the same
+	length: Roblox copies a buffer when it is fired, so a sent frame is free to reuse
 
 	ReliableCapacity and UnreliableCapacity are read when streams are made: a player's as they
 	join, a client's when the schema binds. The other Config fields are read each time they are
@@ -71,7 +73,7 @@ type CommonSchema = {
 	read NewStream: (Capacity: number) -> Stream,
 	read SetOnFull: ((Handler: (Stream: Stream) -> ()) -> ())?,
 	read IsEmpty: (Stream: Stream) -> boolean,
-	read Finish: (Stream: Stream) -> (buffer, { any }?),
+	read Finish: (Stream: Stream, Spare: buffer?) -> (buffer, { any }?),
 	read SchemaHash: number,
 }
 
@@ -110,7 +112,7 @@ local UnboundSchema: CommonSchema = {
 	IsEmpty = function(Stream: Stream): boolean
 		error(NOT_BOUND)
 	end,
-	Finish = function(Stream: Stream): (buffer, { any }?)
+	Finish = function(Stream: Stream, Spare: buffer?): (buffer, { any }?)
 		error(NOT_BOUND)
 	end,
 	SchemaHash = 0,
@@ -135,6 +137,7 @@ local StreamList: { { Stream } } = {}
 local ClientStreams: { Stream } = {}
 local StreamOwner: { [Stream]: Player } = {}
 local StreamReliable: { [Stream]: boolean } = {}
+local StreamSpare: { [Stream]: buffer } = {}
 
 local PendingByPlayer: { [Player]: { [number]: Done } } = {}
 local ClientPending: { [number]: Done } = {}
@@ -151,7 +154,7 @@ local function PendingFor(Peer: Player?): { [number]: Done }?
 end
 
 local function SendFrame(Stream: Stream, Remote: Remote, Player: Player?)
-	local Frame, Instances = Bound.Finish(Stream)
+	local Frame, Instances = Bound.Finish(Stream, StreamSpare[Stream])
 	if Player then
 		if Instances then
 			Remote:FireClient(Player, Frame, Instances)
@@ -163,6 +166,7 @@ local function SendFrame(Stream: Stream, Remote: Remote, Player: Player?)
 	else
 		Remote:FireServer(Frame)
 	end
+	StreamSpare[Stream] = Frame
 end
 
 local function Send(Stream: Stream)
@@ -256,6 +260,7 @@ local function RemovePlayer(Player: Player)
 		for _, Stream in Streams do
 			StreamOwner[Stream] = nil
 			StreamReliable[Stream] = nil
+			StreamSpare[Stream] = nil
 		end
 	end
 	PlayerStreams[Player] = nil

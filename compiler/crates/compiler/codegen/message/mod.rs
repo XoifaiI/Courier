@@ -28,6 +28,7 @@ mod columns;
 mod counts;
 mod delta;
 mod distinct;
+mod field_checks;
 mod frame;
 mod groups;
 mod head;

@@ -602,7 +602,9 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
                 let context = ReadContext::default();
                 let vectors = self.read_into(context, event.node, &locals, HeadCheck::Needed, &mut body);
                 let leaves = self.name_exprs(&locals.leaves);
-                let values = self.field_values(event.node, &leaves, &self.name_exprs(&locals.tails), &vectors);
+                let mut values = self.field_values(event.node, &leaves, &self.name_exprs(&locals.tails), &vectors);
+                let fields = &emitter.schema.events[event.event].fields;
+                body.extend(self.refuse_failed_checks(fields, &mut values, &|| vec![self.refuse()]));
                 body.extend(self.delta_end(event_name, &delta, &locals.tails));
                 body.extend(self.deliver(event, values, CallStyle::OneLine));
             }
@@ -663,6 +665,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
                 &self.name_exprs(&inner.tails),
                 &vectors,
             ));
+            body.extend(self.refuse_failed_checks(&declared_variant.fields, &mut values[2..], &|| vec![self.refuse()]));
             body.extend(self.deliver(event, values, CallStyle::OneLine));
             branches.push(Branch { condition: ast.eq(tag, ast.number(variant_tag(false, position))), body });
         }

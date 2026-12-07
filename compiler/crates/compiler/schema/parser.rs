@@ -41,9 +41,10 @@ use super::keyword::{DeclarationKind, Keyword};
 use super::lexer::{SpannedToken, Token, tokenize_file};
 use super::names::{is_luau_keyword, is_reserved_declaration};
 use super::types::{
-    Bounds, CALL_ID, COLD_WEIGHT, DEFAULT_WEIGHT, Declaration, Delivery, Enum, EnumId, Event, Field, Function,
-    FunctionId, HOT_WEIGHT, ListForm, MAX_BOUND, MAX_DEGREES, MAX_SORTED_SPAN, MAX_WEIGHT, MIN_DEGREES, Role, Schema,
-    Side, Struct, StructId, Type, TypeId, UNION_TAG, Union, UnionId, Variant, reply_event_name, result_union_name,
+    Bounds, CALL_ID, COLD_WEIGHT, DEFAULT_WEIGHT, Declaration, Delivery, Enum, EnumId, Event, Field, FieldChecks,
+    Function, FunctionId, HOT_WEIGHT, ListForm, MAX_BOUND, MAX_DEGREES, MAX_SORTED_SPAN, MAX_WEIGHT, MIN_DEGREES, Role,
+    Schema, Side, Struct, StructId, Type, TypeId, UNION_TAG, Union, UnionId, Variant, reply_event_name,
+    result_union_name,
 };
 use super::{SchemaError, SchemaFailure, Span};
 
@@ -468,9 +469,12 @@ impl<'s> Parser<'s> {
                     }
                     given
                 }
-                AttributeName::Sorted | AttributeName::Distinct | AttributeName::Soa | AttributeName::View => {
-                    unreachable!("only an event's attributes are read here")
-                }
+                AttributeName::Sorted
+                | AttributeName::Distinct
+                | AttributeName::Soa
+                | AttributeName::View
+                | AttributeName::Utf8
+                | AttributeName::Finite => unreachable!("only an event's attributes are read here"),
             };
             if weight.replace(written).is_some() {
                 return Err(SchemaError::WeightTwice.at(attribute.span));
@@ -505,8 +509,9 @@ impl<'s> Parser<'s> {
             parser.expect_symbol(":")?;
             let ty = parser.ty()?;
             let attributes = parser.attributes(AttributePlace::Field)?;
-            let ty = parser.field_attributes(ty, &attributes, views)?;
-            fields.push(Field { name: Cow::Borrowed(name), ty });
+            let checks = parser.field_checks(ty, &attributes)?;
+            let ty = parser.list_attributes(ty, &attributes, checks, views)?;
+            fields.push(Field { name: Cow::Borrowed(name), ty, checks });
             Ok(())
         })?;
         Ok(fields)
@@ -544,10 +549,56 @@ impl<'s> Parser<'s> {
         Ok(attributes)
     }
 
-    /// A field's type with its attributes applied. `@sorted`, `@distinct`, `@soa` and `@view`
-    /// are facts about the field's list, or the list inside its optional.
-    fn field_attributes(&mut self, ty: TypeId, attributes: &[Attribute], views: Views) -> Parsed<TypeId> {
-        let Some(first) = attributes.first() else { return Ok(ty) };
+    /// The checks `@utf8` and `@finite` put on a field's values: the field's own value, or the
+    /// values inside its optional and lists, which must be strings for `@utf8` and full-precision
+    /// floats or vectors for `@finite`. A quantized number is always finite, so it takes no
+    /// `@finite`.
+    fn field_checks(&self, ty: TypeId, attributes: &[Attribute]) -> Parsed<FieldChecks> {
+        let mut checked = ty;
+        while let Type::Optional(inner) | Type::Array { element: inner, .. } = *self.schema.ty(checked) {
+            checked = inner;
+        }
+        let mut checks = FieldChecks::default();
+        for attribute in attributes {
+            match attribute.name {
+                AttributeName::Utf8 => {
+                    if !matches!(self.schema.ty(checked), Type::String(_)) {
+                        return Err(SchemaError::Utf8Values.at(attribute.span));
+                    }
+                    checks.utf8 = true;
+                }
+                AttributeName::Finite => {
+                    if !matches!(self.schema.ty(checked), Type::Real { .. } | Type::RealVector) {
+                        return Err(SchemaError::FiniteValues.at(attribute.span));
+                    }
+                    checks.finite = true;
+                }
+                AttributeName::Sorted
+                | AttributeName::Distinct
+                | AttributeName::Soa
+                | AttributeName::View
+                | AttributeName::Delta
+                | AttributeName::Hot
+                | AttributeName::Cold
+                | AttributeName::Weight => {}
+            }
+        }
+        Ok(checks)
+    }
+
+    /// A field's type with its list's attributes applied. `@sorted`, `@distinct`, `@soa` and
+    /// `@view` are facts about the field's list, or the list inside its optional. A view's items
+    /// are read only when asked for, so nothing in them may be checked.
+    fn list_attributes(
+        &mut self,
+        ty: TypeId,
+        attributes: &[Attribute],
+        checks: FieldChecks,
+        views: Views,
+    ) -> Parsed<TypeId> {
+        let is_list_attribute =
+            |attribute: &&Attribute| !matches!(attribute.name, AttributeName::Utf8 | AttributeName::Finite);
+        let Some(first) = attributes.iter().find(is_list_attribute) else { return Ok(ty) };
         let view = attributes.iter().find(|attribute| attribute.name == AttributeName::View);
         if let Some(view) = view
             && views == Views::Refused
@@ -561,12 +612,13 @@ impl<'s> Parser<'s> {
         let Type::Array { element, bounds, mut form } = *self.schema.ty(list) else {
             return Err(SchemaError::ListAttribute(first.name.text()).at(first.span));
         };
-        for attribute in attributes {
+        for attribute in attributes.iter().filter(is_list_attribute) {
             debug_assert!(attribute.arguments.is_empty(), "a field's attributes take no numbers");
             match attribute.name {
                 AttributeName::Delta | AttributeName::Hot | AttributeName::Cold | AttributeName::Weight => {
                     unreachable!("only a field's attributes are read here")
                 }
+                AttributeName::Utf8 | AttributeName::Finite => unreachable!("the checks are not list attributes"),
                 AttributeName::Sorted => {
                     let fits =
                         matches!(*self.schema.ty(element), Type::Int { min, max, .. } if max - min <= MAX_SORTED_SPAN);
@@ -588,7 +640,13 @@ impl<'s> Parser<'s> {
                     self.checks.column_struct(id, attribute.span);
                     form.columns = true;
                 }
-                AttributeName::View => form.view = true,
+                AttributeName::View => {
+                    if !checks.is_none() {
+                        return Err(SchemaError::CheckedView.at(attribute.span));
+                    }
+                    self.checks.view_list(element, attribute.span);
+                    form.view = true;
+                }
             }
         }
         if let Some(view) = view
@@ -853,6 +911,43 @@ struct T { Z: u8? }",
         assert!(matches!(schema.ty(list), Type::Array { form: ListForm { columns: true, .. }, .. }));
         let schema = parse("event E from Server @cold @delta { A: bool? }").expect("an optional bool is kept");
         assert!(schema.events[0].is_delta() && schema.events[0].weight == COLD_WEIGHT);
+    }
+
+    #[test]
+    fn checks_go_on_the_strings_and_floats_a_field_holds() {
+        let schema = parse(
+            "event E from Client { A: string(..8) @utf8, B: f32 @finite, C: vector[..4]? @finite, D: f64[..2][..2] @finite, E: string[]? @distinct @utf8, F: S }
+struct S { X: f32 @finite, Y: u8 }",
+        )
+        .expect("checks on strings, floats and full-precision vectors, through optionals and lists");
+        let checks: Vec<FieldChecks> = schema.events[0].fields.iter().map(|field| field.checks).collect();
+        let utf8 = FieldChecks { utf8: true, finite: false };
+        let finite = FieldChecks { utf8: false, finite: true };
+        assert_eq!(checks, [utf8, finite, finite, finite, utf8, FieldChecks::default()]);
+        let Type::Optional(list) = *schema.ty(schema.events[0].fields[4].ty) else { panic!("an optional list") };
+        assert!(matches!(schema.ty(list), Type::Array { form: ListForm { distinct: true, .. }, .. }));
+        assert!(schema.is_checked(&schema.events[0].fields[5]), "a struct with a checked field is checked");
+        assert!(!schema.holds_checks(schema.events[0].fields[0].ty), "a string holds no field");
+
+        assert!(matches!(error("event E from Client { A: ascii(..8) @utf8 }"), SchemaError::Utf8Values));
+        assert!(matches!(error("event E from Client { A: buffer @utf8 }"), SchemaError::Utf8Values));
+        assert!(matches!(error("event E from Client { A: map(string, u8) @utf8 }"), SchemaError::Utf8Values));
+        assert!(matches!(error("event E from Client { A: float(0..1, 0.1) @finite }"), SchemaError::FiniteValues));
+        assert!(matches!(error("event E from Client { A: vector(0..1, 0.1) @finite }"), SchemaError::FiniteValues));
+        assert!(matches!(
+            error(
+                "event E from Client { A: S @finite }
+struct S { X: f32 }"
+            ),
+            SchemaError::FiniteValues
+        ));
+        assert!(matches!(error("event E from Client { A: f32 @finite @finite }"), SchemaError::Repeated { .. }));
+        assert!(matches!(error("event E from Client { A: f32 @utf8 }"), SchemaError::Utf8Values));
+        assert!(matches!(error("event E from Client { A: f32[..4] @view @finite }"), SchemaError::CheckedView));
+        let view_of_checked = "event E from Client { A: S[..4] @view }
+struct S { X: T }
+struct T { Y: f32 @finite }";
+        assert!(matches!(error(view_of_checked), SchemaError::CheckedView));
     }
 
     #[test]

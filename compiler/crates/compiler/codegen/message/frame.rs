@@ -235,7 +235,9 @@ impl<'a> Reader<'_, '_, 'a> {
             out.extend(reads.statements);
             tails = reads.values;
         }
-        let arguments = self.field_values(node, &values, &tails, &[]);
+        let mut arguments = self.field_values(node, &values, &tails, &[]);
+        let fields = &emitter.schema.events[event.event].fields;
+        out.extend(self.refuse_failed_checks(fields, &mut arguments, &|| self.refuse_in_loop()));
         out.extend(self.deliver(event, arguments, CallStyle::ArgumentPerLine));
         out.push(if aligned.is_empty() {
             increase(self.cursor(), ast.number(bits))

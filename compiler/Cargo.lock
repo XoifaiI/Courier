@@ -16,7 +16,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "courier"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "courier-compiler",
  "courier-editor",
@@ -28,7 +28,7 @@ dependencies = [
 
 [[package]]
 name = "courier-compiler"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "crc32fast",
  "serde_json",
@@ -37,7 +37,7 @@ dependencies = [
 
 [[package]]
 name = "courier-editor"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "courier-compiler",
  "lsp-types",

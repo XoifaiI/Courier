@@ -1,6 +1,7 @@
 //! The checks that need the whole unit parsed, since a field may name a type declared further
 //! on: no type holds itself, no unreliable event carries an Instance, a `@soa` list's struct has
-//! no field that may be nil, and a delta event has a field it can leave out.
+//! no field that may be nil, a `@view` list's items hold no checked field, and a delta event has
+//! a field it can leave out.
 //!
 //! The parser records what each check needs as it reads (`UnitChecks`), and runs them once
 //! the unit is read.
@@ -19,6 +20,8 @@ pub(super) struct UnitChecks {
     unreliable_events: Vec<(usize, Span)>,
     /// The struct of each `@soa` list, and where the attribute was written.
     column_structs: Vec<(StructId, Span)>,
+    /// The item type of each `@view` list, and where the attribute was written.
+    view_lists: Vec<(TypeId, Span)>,
     /// Each delta event's index in `schema.events`, and where `@delta` was written.
     delta_events: Vec<(usize, Span)>,
 }
@@ -36,6 +39,10 @@ impl UnitChecks {
         self.column_structs.push((id, span));
     }
 
+    pub(super) fn view_list(&mut self, element: TypeId, span: Span) {
+        self.view_lists.push((element, span));
+    }
+
     pub(super) fn delta_event(&mut self, index: usize, span: Span) {
         self.delta_events.push((index, span));
     }
@@ -50,6 +57,7 @@ impl UnitChecks {
         self.no_type_holds_itself(schema)?;
         self.unreliable_events_hold_no_instance(schema)?;
         self.column_structs_hold_no_nil(schema)?;
+        self.view_items_hold_no_check(schema)?;
         self.delta_events_can_leave_a_field_out(schema)
     }
 
@@ -87,6 +95,17 @@ impl UnitChecks {
             let fields = &schema.structure(id).fields;
             if fields.iter().any(|field| matches!(schema.ty(field.ty), Type::Optional(_) | Type::Instance { .. })) {
                 return Err(SchemaError::ColumnElements.at(span));
+            }
+        }
+        Ok(())
+    }
+
+    /// A view's item is read when the handler asks for it, after the frame was accepted, so a
+    /// check in it could no longer refuse the frame.
+    fn view_items_hold_no_check(&self, schema: &Schema) -> Result<(), SchemaFailure> {
+        for &(element, span) in &self.view_lists {
+            if schema.holds_checks(element) {
+                return Err(SchemaError::CheckedView.at(span));
             }
         }
         Ok(())

@@ -95,9 +95,13 @@ fn keyword_doc(keyword: Keyword) -> &'static str {
 }
 
 fn attribute_doc(attribute: AttributeName) -> String {
-    let place = match attribute.place() {
-        AttributePlace::Field => "Written after a list field's type.",
-        AttributePlace::Event => "Written after an event's or function's side.",
+    let place = match (attribute, attribute.place()) {
+        (AttributeName::Utf8, _) => "Written after a string field's type, or a list or optional of strings.",
+        (AttributeName::Finite, _) => {
+            "Written after an `f32`, `f64` or `vector` field's type, or a list or optional of them."
+        }
+        (_, AttributePlace::Field) => "Written after a list field's type.",
+        (_, AttributePlace::Event) => "Written after an event's or function's side.",
     };
     let detail = match attribute {
         AttributeName::Weight => format!(
@@ -110,6 +114,10 @@ fn attribute_doc(attribute: AttributeName) -> String {
         | AttributeName::Soa
         | AttributeName::View
         | AttributeName::Delta => String::new(),
+        AttributeName::Utf8 | AttributeName::Finite => {
+            " `Fire` raises an error on a value that fails it, and the server refuses a client's message with one."
+                .to_string()
+        }
     };
     format!("`@{attribute}`: {}. {place}{detail}", attribute.summary())
 }
