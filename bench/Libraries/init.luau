@@ -34,7 +34,7 @@ local ROOT = assert(script.Parent, "Bench: Libraries has no parent")
 local ENTRIES: { [string]: Entry } = {
 	Blink = { Vendor = "blink", Generated = true },
 	BlinkBlox = { Vendor = "blinkblox", Generated = true },
-	Courier = { Vendor = "net", Runtime = "Courier" },
+	Courier = { Vendor = "courier", Runtime = "Courier" },
 	NetRayCompile = { Vendor = "netraycompile", Generated = true },
 	QuickNet = { Vendor = "quicknet" },
 	Satset = { Vendor = "satset" },

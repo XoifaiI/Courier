@@ -1,9 +1,3 @@
-#!/usr/bin/env bash
-# Vendors every library the bench compares, at pinned versions, into vendor/ (git-ignored), with the
-# limits the bench needs raised, and compiles each code generator's schema from schemas/. Then it
-# writes Courier's serializer into vendor/serializer for the Benchmark run, with an Interpreted copy
-# that has its native marks removed. Needs git, gh and unzip, and Courier's release build. It
-# downloads the Windows builds of Blink, BlinkBlox and NetRay-Compile, so it runs on Windows only.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -52,8 +46,8 @@ rm -rf vendor/netraycompile
 rm vendor/netraycompile/Schema.idl vendor/netraycompile/CompileInfo.txt
 
 COURIER=../compiler/target/release/courier.exe
-rm -rf vendor/net vendor/serializer
-"$COURIER" --runtime 'game:GetService("ReplicatedStorage"):WaitForChild("Courier")' schemas/Bench.courier vendor/net
+rm -rf vendor/courier vendor/serializer
+"$COURIER" --runtime 'game:GetService("ReplicatedStorage"):WaitForChild("Courier")' schemas/Bench.courier vendor/courier
 mkdir -p vendor/serializer
 "$COURIER" --serializer schemas/Bench.courier vendor/serializer/Serializer.luau
 sed -e '/^--!native[[:space:]]*$/d' -e '/^[[:space:]]*@native[[:space:]]*$/d' -e 's/@native //g' \

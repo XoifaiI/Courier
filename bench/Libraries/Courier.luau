@@ -21,5 +21,5 @@ assert(Runtime:IsA("ModuleScript"), "Bench: the Courier runtime is not a module"
 local Config = (require(Runtime) :: any).Config
 Config.MaxFrameBytes = BENCH_MAX_FRAME_BYTES
 
-local Net = if RunService:IsServer() then require("../Vendor/net/Server") else require("../Vendor/net/Client")
+local Net = if RunService:IsServer() then require("../Vendor/courier/Server") else require("../Vendor/courier/Client")
 return Adapter.Generated(Net :: any, { Columns = true })
