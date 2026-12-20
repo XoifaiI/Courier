@@ -94,6 +94,7 @@ pub(crate) enum Piece {
     Sender,
     Empty,
     ReadScratch,
+    ReadScratchLen,
     /// The largest frame whose scratch buffer a reader keeps (see `KEPT_SCRATCH_FRAME`).
     KeptScratchFrame,
     StreamInstanceLists,
@@ -152,11 +153,12 @@ pub(crate) enum Piece {
     /// up to 7 bits of the byte the cursor is inside.
     WindowBits,
     AppendBits,
+    WriteCodedSlow,
     WriteCoded,
     Peek,
+    ReadCodedSlow,
     ReadCoded,
     HalfSqrt2,
-    Sqrt2,
     /// A CFrame's position and its rotation's three smallest quaternion parts. Its locals are
     /// untyped, because Roblox's native code already knows they are numbers.
     ///
@@ -171,13 +173,13 @@ pub(crate) enum Piece {
     /// The direction from `PackUnit`'s two parts, divided rather than scaled so that the middle
     /// step is 0 and the last 1 exactly.
     UnpackUnit,
-    /// Each eight characters' seven bits, the first lowest, in seven bytes; the last
-    /// characters, fewer than eight, in only the bytes their bits reach. `bit32.lshift` drops
-    /// the fifth character's top three bits and `writeu16` keeps the sixth to eighth's low
-    /// sixteen, so neither is masked. False if a byte is not ASCII, for the caller to refuse;
-    /// what was written then goes unused.
-    PackAscii,
     AsciiScratch,
+    AsciiScratchLen,
+    /// Each eight characters' seven bits, the first lowest, in seven bytes; the last
+    /// characters, fewer than eight, in only the bytes their bits reach. Copies into
+    /// `ASCII_SCRATCH` with zero-padding and packs 8 bytes at a time via 32-bit SWAR. False if
+    /// any byte has its high bit set, for the caller to refuse; what was written then goes unused.
+    PackAscii,
     /// Every seven bits back as a character below 128, so any bytes make ASCII. The last group
     /// is read whole too: its bytes past the text are the frame's or the `READ_PAD` zeros
     /// after it, and the characters they make are past the length. Its second word is read
@@ -190,16 +192,16 @@ pub(crate) enum Piece {
     BitsToFloat64,
     /// Empty tables that already have room for 2 ^ `Power` keys, made on first use and indexed by
     /// `Power`: a reader clones one for a map it knows the size of, which then takes its keys
-    /// without growing. A template is made by filling a table with that many keys and clearing
-    /// it, which keeps the room.
+    /// without growing. Plain array without a metatable avoids the C-metamethod check on every
+    /// native lookup; `MapTemplate` inlines the fast lookup and calls `NewMapTemplate` on miss.
     MapTemplates,
-    /// The bools of each byte, in a frozen list of eight, if copying a byte's list with
-    /// `table.move` unpacks bools faster than testing each bit; nil if the bits win. The module
-    /// times both when it loads, in functions marked native as the readers are.
-    ///
-    /// Measured: about 20% faster interpreted, as a Windows client runs, and 60% slower
-    /// natively, as a server runs.
-    BoolRows,
+    NewMapTemplate,
+    MapTemplate,
+    /// Scratch buffer and epoch counter for bounded-integer `@distinct` repeat checks. Allocated
+    /// lazily on first use so schemas that never send a distinct list hold 0 bytes.
+    SeenBytes,
+    SeenLen,
+    SeenEpoch,
 }
 
 /// How a piece is declared, once its settings are known.
@@ -300,7 +302,7 @@ const APPEND_TO_DELTA_NEEDS: &[Piece] = &[
 ];
 
 /// Every piece, in the order they are declared.
-static SPECS: [PieceSpec; 60] = [
+static SPECS: [PieceSpec; 67] = [
     row(Piece::Header, "HEADER", &[], Compile::Interpreted, Body::Number(|_| HEADER_BYTES)),
     row(
         Piece::HeaderBits,
@@ -329,6 +331,13 @@ static SPECS: [PieceSpec; 60] = [
         &[],
         Compile::Interpreted,
         Body::Luau("local READ_SCRATCH = buffer.create(1024)\n"),
+    ),
+    row(
+        Piece::ReadScratchLen,
+        "READ_SCRATCH_LEN",
+        &[],
+        Compile::Interpreted,
+        Body::Luau("local READ_SCRATCH_LEN = 1024\n"),
     ),
     row(Piece::KeptScratchFrame, "KEPT_SCRATCH_FRAME", &[], Compile::Interpreted, Body::Number(|_| KEPT_SCRATCH_FRAME)),
     row(
@@ -562,17 +571,31 @@ static SPECS: [PieceSpec; 60] = [
     row(Piece::WindowBits, "WINDOW_BITS", &[], Compile::Interpreted, Body::Number(|_| WINDOW_BITS)),
     row(Piece::AppendBits, "AppendBits", &[], Compile::Native, Body::Luau(include_str!("templates/append_bits.luau"))),
     row(
+        Piece::WriteCodedSlow,
+        "WriteCodedSlow",
+        &[Piece::WindowBits, Piece::AppendBits],
+        Compile::Native,
+        Body::Luau(include_str!("templates/write_coded_slow.luau")),
+    ),
+    row(
         Piece::WriteCoded,
         "WriteCoded",
-        &[Piece::WindowBits, Piece::AppendBits],
+        &[Piece::WindowBits, Piece::AppendBits, Piece::WriteCodedSlow],
         Compile::Native,
         Body::Luau(include_str!("templates/write_coded.luau")),
     ),
     row(Piece::Peek, "Peek", &[], Compile::Native, Body::Luau(include_str!("templates/peek.luau"))),
     row(
+        Piece::ReadCodedSlow,
+        "ReadCodedSlow",
+        &[Piece::WindowBits, Piece::Peek],
+        Compile::Native,
+        Body::Luau(include_str!("templates/read_coded_slow.luau")),
+    ),
+    row(
         Piece::ReadCoded,
         "ReadCoded",
-        &[Piece::WindowBits, Piece::Peek],
+        &[Piece::WindowBits, Piece::Peek, Piece::ReadCodedSlow],
         Compile::Native,
         Body::Luau(include_str!("templates/read_coded.luau")),
     ),
@@ -583,24 +606,22 @@ static SPECS: [PieceSpec; 60] = [
         Compile::Interpreted,
         Body::Luau("local HALF_SQRT2 = 0.7071067811865476\n"),
     ),
-    row(Piece::Sqrt2, "SQRT2", &[], Compile::Interpreted, Body::Luau("local SQRT2 = 1.4142135623730951\n")),
     row(
         Piece::PackCFrame,
         "PackCFrame",
-        &[Piece::Sqrt2],
+        &[Piece::HalfSqrt2],
         Compile::Native,
         Body::Luau(include_str!("templates/pack_cframe.luau")),
     ),
     row(
         Piece::UnpackRotation,
         "UnpackRotation",
-        &[Piece::HalfSqrt2, Piece::Sqrt2],
+        &[Piece::HalfSqrt2],
         Compile::Native,
         Body::Luau(include_str!("templates/unpack_rotation.luau")),
     ),
     row(Piece::PackUnit, "PackUnit", &[], Compile::Native, Body::Luau(include_str!("templates/pack_unit.luau"))),
     row(Piece::UnpackUnit, "UnpackUnit", &[], Compile::Native, Body::Luau(include_str!("templates/unpack_unit.luau"))),
-    row(Piece::PackAscii, "PackAscii", &[], Compile::Native, Body::Luau(include_str!("templates/pack_ascii.luau"))),
     row(
         Piece::AsciiScratch,
         "ASCII_SCRATCH",
@@ -609,13 +630,33 @@ static SPECS: [PieceSpec; 60] = [
         Body::Luau("local ASCII_SCRATCH = buffer.create(64)\n"),
     ),
     row(
+        Piece::AsciiScratchLen,
+        "ASCII_SCRATCH_LEN",
+        &[],
+        Compile::Interpreted,
+        Body::Luau("local ASCII_SCRATCH_LEN = 64\n"),
+    ),
+    row(
+        Piece::PackAscii,
+        "PackAscii",
+        &[Piece::AsciiScratch, Piece::AsciiScratchLen],
+        Compile::Native,
+        Body::Luau(include_str!("templates/pack_ascii.luau")),
+    ),
+    row(
         Piece::UnpackAscii,
         "UnpackAscii",
-        &[Piece::AsciiScratch],
+        &[Piece::AsciiScratch, Piece::AsciiScratchLen],
         Compile::Native,
         Body::Luau(include_str!("templates/unpack_ascii.luau")),
     ),
-    row(Piece::FloatBits, "FLOAT_BITS", &[], Compile::Interpreted, Body::Luau("local FLOAT_BITS = buffer.create(8)\n")),
+    row(
+        Piece::FloatBits,
+        "FLOAT_BITS",
+        &[],
+        Compile::Interpreted,
+        Body::Luau("local FLOAT_BITS = buffer.create(12)\n"),
+    ),
     row(
         Piece::FloatToBits32,
         "FloatToBits32",
@@ -649,13 +690,29 @@ static SPECS: [PieceSpec; 60] = [
         "MAP_TEMPLATES",
         &[],
         Compile::Interpreted,
-        Body::Luau(include_str!("templates/map_templates.luau")),
+        Body::Luau("local MAP_TEMPLATES: { { [any]: any } } = table.create(32)\n"),
     ),
-    row(Piece::BoolRows, "BOOL_ROWS", &[], Compile::Interpreted, Body::Luau(include_str!("templates/bool_rows.luau"))),
+    row(
+        Piece::NewMapTemplate,
+        "NewMapTemplate",
+        &[Piece::MapTemplates],
+        Compile::Interpreted,
+        Body::Luau(include_str!("templates/new_map_template.luau")),
+    ),
+    row(
+        Piece::MapTemplate,
+        "MapTemplate",
+        &[Piece::MapTemplates, Piece::NewMapTemplate],
+        Compile::Native,
+        Body::Luau(include_str!("templates/map_template.luau")),
+    ),
+    row(Piece::SeenBytes, "SEEN_BYTES", &[], Compile::Interpreted, Body::Luau("local SEEN_BYTES = buffer.create(0)\n")),
+    row(Piece::SeenLen, "SEEN_LEN", &[], Compile::Interpreted, Body::Luau("local SEEN_LEN = 0\n")),
+    row(Piece::SeenEpoch, "SEEN_EPOCH", &[], Compile::Interpreted, Body::Luau("local SEEN_EPOCH = 0\n")),
 ];
 
 // `Pieces` holds one bit for each piece.
-const _: () = assert!(SPECS.len() <= u64::BITS as usize);
+const _: () = assert!(SPECS.len() <= u128::BITS as usize);
 
 impl Piece {
     /// Every piece, in the order they are declared.
@@ -695,7 +752,7 @@ impl Piece {
 
 /// A set of pieces.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Pieces(u64);
+pub(crate) struct Pieces(u128);
 
 impl Pieces {
     /// These pieces and `piece`.

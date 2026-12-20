@@ -61,7 +61,7 @@ fn parameters(built_in: BuiltInType) -> &'static [Parameter] {
     const CLASS: Parameter = Parameter::new("Class", "the Roblox class an instance a client sends must be");
     match built_in {
         BuiltInType::Int => &[RANGE],
-        BuiltInType::Float | BuiltInType::Vector => &[RANGE, STEP],
+        BuiltInType::Float | BuiltInType::Vector | BuiltInType::Vec2 => &[RANGE, STEP],
         BuiltInType::Rotation | BuiltInType::Unit => &[DEGREES],
         BuiltInType::CFrame => &[RANGE, STEP, DEGREES],
         BuiltInType::String | BuiltInType::Ascii | BuiltInType::Buffer => &[BOUNDS],

@@ -21,14 +21,16 @@ use super::columns::Columns;
 use super::head::FirstWord;
 use super::packed::ItemPart;
 use super::read::{ReadContext, Reader, Start};
-use super::values::limit_exceeded;
+use super::values::{Limit, Stores, accumulate_bad, limit_exceeded};
 use super::whole::{Direct, DirectLeaf};
-use super::write::{Context, Writer};
-use super::{BITS_PAST_CURSOR, HeadCheck};
+use super::write::{Context, WriteLocals, Writer};
+use super::{BITS_PAST_CURSOR, CARRY, HeadCheck};
 use crate::codegen::emitter::Binding;
-use crate::layout::{BytesKind, Chunk, Count, Encoding, Layout, LeafKind, NodeId, PathId, Tail};
-use crate::luau::builtins::{RSHIFT, TABLE_CREATE};
-use crate::luau::{BinOp, Block, Entry, ExprId, Name, Stmt, TableStyle, assign, increase, local, when};
+use crate::layout::{BytesKind, Chunk, Count, Encoding, Layout, LeafKind, NodeId, PathId, Shape, Tail};
+use crate::luau::builtins::{
+    BAND, BOR, EXTRACT, FLOOR, LSHIFT, READU8, READU32, RSHIFT, TABLE_CREATE, WRITEU8, WRITEU32,
+};
+use crate::luau::{BinOp, Block, Declaration, Entry, ExprId, Name, Stmt, TableStyle, assign, increase, local, when};
 use crate::schema::{ListForm, Side};
 
 /// A client's list whose items take no bits and hold no instances could claim any count and
@@ -43,6 +45,13 @@ const MAX_UNROLLED: u32 = 8;
 
 /// The most leaves one reader function unrolls in all, to keep it short.
 const MAX_UNROLLED_PER_READER: u32 = 32;
+
+/// How many items a word-at-a-time leading loop handled.
+enum Leading {
+    None,
+    Some(ExprId),
+    All,
+}
 
 /// The list a reader is reading: the node of its items, how many there are, and the local it
 /// is read into.
@@ -190,12 +199,23 @@ impl<'a> Writer<'_, '_, 'a> {
             if let [DirectLeaf::Call(write @ (Direct::U8 | Direct::U16))] = writes[..] {
                 out.extend(self.write_by_word(element, write, &items, context));
             } else {
-                out.extend(self.write_whole(element, &writes, &items, context));
+                out.extend(self.write_whole(
+                    element,
+                    &writes,
+                    items.position,
+                    items.total,
+                    Some(items.fetch(self)),
+                    context,
+                ));
             }
             return out;
         }
+        if flat && let Some(unrolled) = self.write_unrolled_word(path, count, element, context) {
+            out.extend(unrolled);
+            return out;
+        }
         if flat && self.packs_items(element, context) {
-            out.extend(self.write_packed(element, &items, context));
+            out.extend(self.write_packed(element, count, &items, context));
             return out;
         }
         if !flat && self.packs_with_strings(&[element]) {
@@ -216,6 +236,62 @@ impl<'a> Writer<'_, '_, 'a> {
         body.extend(self.write_node(element, context, check));
         out.push(Stmt::For { variable: items.position, from: ast.number(1), to: total, body });
         out
+    }
+
+    /// Writes a small fixed single-leaf unaligned list (`<= 32` combined bits) in one shifted
+    /// 32-bit word write without a loop or `Accumulator` branch.
+    fn write_unrolled_word(&self, path: PathId, count: Count, element: NodeId, context: Context) -> Option<Block<'a>> {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let layout = emitter.layout;
+        let Count::Fixed(fixed) = count else { return None };
+        if context.aligned || !(2..=MAX_UNROLLED).contains(&fixed) || !layout.groups(element).is_empty() {
+            return None;
+        }
+        let [leaf] = layout.leaves(element) else { return None };
+        if !leaf.is_placed()
+            || leaf.is_flag()
+            || leaf.bits() == 0
+            || matches!(leaf.kind, LeafKind::Value(Encoding::F64 { .. }))
+        {
+            return None;
+        }
+        let total_bits = fixed * leaf.bits();
+        if total_bits > 32 {
+            return None;
+        }
+        let base = layout.node(element).base;
+        let mut block = Vec::new();
+        let mut terms = Vec::with_capacity(fixed as usize);
+        for index in 0..fixed {
+            let item = emitter.temp('X');
+            block.push(local(item, ast.index(emitter.read(path), ast.number(index + 1))));
+            let locals = WriteLocals::new(emitter, element);
+            let stored = locals.leaves[0];
+            block.extend(emitter.scope(base, || {
+                emitter.bind(base, Binding::Local(item));
+                let mut stmts = self.early_values(element, &locals, context);
+                stmts.extend(self.store_leaves(element, &locals, context, Stores::ALL));
+                stmts
+            }));
+            let offset = index * leaf.bits();
+            let val = ast.name(stored);
+            terms.push(if offset == 0 { val } else { ast.mul(val, ast.number((1u64 << offset) as f64)) });
+        }
+        let p = emitter.temp('P');
+        let byte = emitter.temp('B');
+        let scaled = emitter.temp('Q');
+        let shift = ast.invoke(BAND, [self.cursor(), ast.number(7)]);
+        block.push(local(p, ast.invoke(LSHIFT, [ast.number(1), shift])));
+        block.push(local(byte, ast.floor_div(self.cursor(), ast.number(8))));
+        block.push(local(scaled, ast.mul(ast.sum(terms), ast.name(p))));
+        let below = ast
+            .invoke(BAND, [ast.invoke(READU8, [self.stream(), ast.name(byte)]), ast.sub(ast.name(p), ast.number(1))]);
+        block.push(ast.run(ast.invoke(WRITEU32, [self.stream(), ast.name(byte), ast.add(ast.name(scaled), below)])));
+        if total_bits + 7 > 32 {
+            let carry = ast.invoke(FLOOR, [ast.mul(ast.name(scaled), ast.number(CARRY))]);
+            block.push(ast.run(ast.invoke(WRITEU8, [self.stream(), ast.plus(ast.name(byte), 4.0), carry])));
+        }
+        Some(vec![Stmt::Do(block), increase(self.cursor(), ast.number(total_bits))])
     }
 }
 
@@ -248,7 +324,8 @@ impl<'a> Reader<'_, '_, 'a> {
         Some(when(ast.binary(BinOp::Or, refused, overran), vec![self.refuse()]))
     }
 
-    /// Reads a small fixed list item by item, with no loop.
+    /// Reads a small fixed list item by item, with no loop. Single-leaf items whose combined bits
+    /// fit in one 32-bit word are loaded and range-checked together in one pass.
     fn read_unrolled(
         &self,
         context: ReadContext<'a>,
@@ -257,11 +334,100 @@ impl<'a> Reader<'_, '_, 'a> {
         list: Name<'a>,
         out: &mut Block<'a>,
     ) {
+        if self.read_unrolled_word(context, element, fixed, list, out) {
+            return;
+        }
         let ast = self.emitter.ast;
         let values: Vec<ExprId> =
             (0..fixed).map(|_| self.node_read(context, element, HeadCheck::Done, None, out)).collect();
         let entries = values.into_iter().map(|value| Entry { key: None, value });
         out.push(local(list, ast.cast(ast.table(entries, TableStyle::OneLine), "any")));
+    }
+
+    /// Reads `fixed` single-leaf items whose combined bits fit in one 32-bit word from a single
+    /// word load and one combined range check. Returns `false` if the element does not qualify.
+    fn read_unrolled_word(
+        &self,
+        context: ReadContext<'a>,
+        element: NodeId,
+        fixed: u32,
+        list: Name<'a>,
+        out: &mut Block<'a>,
+    ) -> bool {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let layout = emitter.layout;
+        if !matches!(context.start, Start::Bit | Start::Byte) || fixed <= 1 || !layout.groups(element).is_empty() {
+            return false;
+        }
+        let [leaf] = layout.leaves(element) else { return false };
+        let bits = leaf.bits();
+        let total_bits = fixed.saturating_mul(bits);
+        if !leaf.is_placed()
+            || bits == 0
+            || layout.node(element).bits != bits
+            || total_bits > 32
+            || !matches!(layout.shape(layout.node(element).shape), Shape::Leaf(_))
+            || leaf.is_flag()
+            || matches!(leaf.kind, LeafKind::Value(Encoding::F32 | Encoding::F64 { .. }))
+        {
+            return false;
+        }
+
+        let stored: Vec<Name<'a>> = (0..fixed).map(|_| emitter.temp('V')).collect();
+        let decls: Vec<Declaration<'a>> = stored.iter().map(|&name| Declaration::typed(name, "number")).collect();
+        out.push(Stmt::Declare(decls));
+
+        let mut body = vec![local(Name::Fixed("Byte"), self.cursor_byte())];
+        let word = Name::Fixed("W0");
+        match context.start {
+            Start::Byte => {
+                body.push(local(word, ast.invoke(READU32, [self.source(), ast.fixed("Byte")])));
+            }
+            Start::Bit => {
+                body.push(local(Name::Fixed("Shift"), ast.invoke(BAND, [self.cursor(), ast.number(7)])));
+                body.push(local(Name::Fixed("A0"), ast.invoke(READU32, [self.source(), ast.fixed("Byte")])));
+                let shifted_a0 = ast.invoke(RSHIFT, [ast.fixed("A0"), ast.fixed("Shift")]);
+                if total_bits <= BITS_PAST_CURSOR {
+                    body.push(local(word, shifted_a0));
+                } else {
+                    body.push(local(
+                        Name::Fixed("A1"),
+                        ast.invoke(READU8, [self.source(), ast.add(ast.fixed("Byte"), ast.number(4))]),
+                    ));
+                    let back = ast.sub(ast.number(31), ast.fixed("Shift"));
+                    let high = ast.invoke(LSHIFT, [ast.invoke(LSHIFT, [ast.fixed("A1"), back]), ast.number(1)]);
+                    body.push(local(word, ast.invoke(BOR, [shifted_a0, high])));
+                }
+            }
+            Start::ItemByte(_) => unreachable!(),
+        }
+
+        let mask = (1u64 << bits) - 1;
+        for (index, &name) in stored.iter().enumerate() {
+            let offset = index as u32 * bits;
+            let raw = if offset == 0 && bits == 32 {
+                ast.name(word)
+            } else if offset == 0 {
+                ast.invoke(BAND, [ast.name(word), ast.hex(mask)])
+            } else if offset + bits == 32 {
+                ast.invoke(RSHIFT, [ast.name(word), ast.number(offset)])
+            } else {
+                ast.invoke(EXTRACT, [ast.name(word), ast.number(offset), ast.number(bits)])
+            };
+            body.push(assign(ast.name(name), raw));
+        }
+        if !context.checked
+            && let Some(max) = leaf.check_max()
+        {
+            body.push(when(limit_exceeded(ast, &stored, max), vec![self.refuse()]));
+        }
+        out.push(Stmt::Do(body));
+        out.push(increase(self.cursor(), ast.number(total_bits)));
+
+        let entries =
+            stored.into_iter().map(|name| Entry { key: None, value: self.leaf_value(context, leaf, ast.name(name)) });
+        out.push(local(list, ast.cast(ast.table(entries, TableStyle::OneLine), "any")));
+        true
     }
 
     /// Prepares a padded list of tail-free items to be read by position instead of at the
@@ -484,7 +650,7 @@ impl<'a> Reader<'_, '_, 'a> {
             self.read_bool_bytes(context, element, total, list, out);
             return;
         }
-        let columns = if form.columns { Some(Columns::new(emitter, element)) } else { None };
+        let columns = if form.columns { Some(Columns::new(emitter, element, form.deep)) } else { None };
         if columns.is_none()
             && let Some(fixed) = self.try_unroll(count, element)
         {
@@ -493,13 +659,34 @@ impl<'a> Reader<'_, '_, 'a> {
         }
 
         let position = emitter.temp('I');
-        let reading = self.create_items(context, target, columns.as_ref(), position, out);
-        let body = self.read_item(&reading, element, columns.as_ref(), list, position, out);
-        let from = match self.read_leading_items(context, &reading, target, columns.is_some(), out) {
-            Some(done) => ast.add(done, ast.number(1)),
-            None => ast.number(1),
+        let mut reading = self.create_items(context, target, columns.as_ref(), position, out);
+        let hoisted_bad = if emitter.layout.tails(element).is_empty()
+            && self.checks_values()
+            && !reading.context.checked
+            && self.node_has_range_checks(element)
+        {
+            let bad = emitter.temp('B');
+            out.push(local(bad, ast.number(0)));
+            reading.context.bad = Some(bad);
+            Some(bad)
+        } else {
+            None
         };
-        out.push(Stmt::For { variable: position, from, to: total, body });
+        let leading = self.read_leading_items(context, &reading, count, target, columns.is_some(), out);
+        match leading {
+            Leading::All => {}
+            Leading::Some(done) => {
+                let body = self.read_item(&reading, element, columns.as_ref(), list, position, out);
+                out.push(Stmt::For { variable: position, from: ast.add(done, ast.number(1)), to: total, body });
+            }
+            Leading::None => {
+                let body = self.read_item(&reading, element, columns.as_ref(), list, position, out);
+                out.push(Stmt::For { variable: position, from: ast.number(1), to: total, body });
+            }
+        }
+        if let Some(bad) = hoisted_bad {
+            out.push(when(ast.gt(ast.name(bad), ast.number(0)), vec![self.refuse()]));
+        }
         out.extend(self.check_strings_end_at_heads(&reading));
         if reading.base.is_some() {
             out.push(increase(self.cursor(), ast.mul(total, ast.number(emitter.layout.node(element).bits))));
@@ -563,31 +750,141 @@ impl<'a> Reader<'_, '_, 'a> {
         body
     }
 
+    /// Whether `node` has any range checks on its leaves or groups.
+    fn node_has_range_checks(&self, node: NodeId) -> bool {
+        let layout = self.emitter.layout;
+        !layout.groups(node).is_empty() || layout.leaves(node).iter().any(|leaf| leaf.check_max().is_some())
+    }
+
+    /// Reads pairs of 9..=16-bit single-leaf unaligned items from one 32-bit shifted word per
+    /// iteration (e.g. 14-bit quantized heights in `MapChunk`). Returns `(loop_stmt, items_done)`
+    /// and whether a fixed count was completely covered.
+    fn read_pairs_by_word(
+        &self,
+        reading: &ItemReading<'a>,
+        count: Count,
+        target: ListRead<'a>,
+    ) -> Option<(Stmt<'a>, Leading)> {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let layout = emitter.layout;
+        let ListRead { element, total, list } = target;
+        if reading.base.is_some() || !layout.tails(element).is_empty() || !layout.groups(element).is_empty() {
+            return None;
+        }
+        let [leaf] = layout.leaves(element) else { return None };
+        let bits = leaf.bits();
+        if !leaf.is_placed()
+            || !(9..=16).contains(&bits)
+            || layout.node(element).bits != bits
+            || !matches!(layout.shape(layout.node(element).shape), Shape::Leaf(_))
+            || leaf.is_flag()
+            || matches!(leaf.kind, LeafKind::Value(Encoding::F32 | Encoding::F64 { .. }))
+        {
+            return None;
+        }
+        let pair_bits = bits * 2;
+        let pair = emitter.temp('P');
+        let end = emitter.temp('E');
+        let s0 = emitter.temp('S');
+        let s1 = emitter.temp('S');
+        let mut body = vec![
+            local(Name::Fixed("Byte"), self.cursor_byte()),
+            local(Name::Fixed("Shift"), ast.invoke(BAND, [self.cursor(), ast.number(7)])),
+            local(Name::Fixed("A0"), ast.invoke(READU32, [self.source(), ast.fixed("Byte")])),
+        ];
+        let shifted_a0 = ast.invoke(RSHIFT, [ast.fixed("A0"), ast.fixed("Shift")]);
+        if pair_bits <= BITS_PAST_CURSOR {
+            body.push(local(Name::Fixed("W0"), shifted_a0));
+        } else {
+            body.push(local(
+                Name::Fixed("A1"),
+                ast.invoke(READU8, [self.source(), ast.add(ast.fixed("Byte"), ast.number(4))]),
+            ));
+            let back = ast.sub(ast.number(31), ast.fixed("Shift"));
+            let high = ast.invoke(LSHIFT, [ast.invoke(LSHIFT, [ast.fixed("A1"), back]), ast.number(1)]);
+            body.push(local(Name::Fixed("W0"), ast.invoke(BOR, [shifted_a0, high])));
+        }
+        let mask = (1u64 << bits) - 1;
+        body.push(local(s0, ast.invoke(BAND, [ast.fixed("W0"), ast.hex(mask)])));
+        let raw1 = if pair_bits == 32 {
+            ast.invoke(RSHIFT, [ast.fixed("W0"), ast.number(bits)])
+        } else {
+            ast.invoke(EXTRACT, [ast.fixed("W0"), ast.number(bits), ast.number(bits)])
+        };
+        body.push(local(s1, raw1));
+        if self.checks_values()
+            && !reading.context.checked
+            && let Some(max) = leaf.check_max()
+        {
+            let limits = [Limit { stored: s0, max }, Limit { stored: s1, max }];
+            if let Some(bad) = reading.context.bad {
+                if let Some(stmt) = accumulate_bad(ast, bad, &limits) {
+                    body.push(stmt);
+                }
+            } else {
+                body.push(when(limit_exceeded(ast, &[s0, s1], max), vec![self.refuse()]));
+            }
+        }
+        body.push(local(end, ast.mul(ast.name(pair), ast.number(2))));
+        body.push(assign(
+            ast.index(ast.name(list), ast.sub(ast.name(end), ast.number(1))),
+            self.leaf_value(reading.context, leaf, ast.name(s0)),
+        ));
+        body.push(assign(
+            ast.index(ast.name(list), ast.name(end)),
+            self.leaf_value(reading.context, leaf, ast.name(s1)),
+        ));
+        body.push(increase(self.cursor(), ast.number(pair_bits)));
+        let (pairs, leading) = match count {
+            Count::Fixed(fixed) => {
+                let n_pairs = ast.number(fixed / 2);
+                let leading = if fixed % 2 == 0 { Leading::All } else { Leading::Some(ast.number((fixed / 2) * 2)) };
+                (n_pairs, leading)
+            }
+            _ => {
+                let n_pairs = ast.floor_div(total, ast.number(2));
+                (n_pairs, Leading::Some(ast.mul(n_pairs, ast.number(2))))
+            }
+        };
+        Some((Stmt::For { variable: pair, from: ast.number(1), to: pairs, body }, leading))
+    }
+
     /// Reads the first items of a list a word at a time, in a loop pushed to `out`, when its
-    /// items allow it. Returns how many items it read, which the loop over the rest skips.
+    /// items allow it. Returns whether all items were read, how many were read, or none.
     fn read_leading_items(
         &self,
         context: ReadContext<'a>,
         reading: &ItemReading<'a>,
+        count: Count,
         target: ListRead<'a>,
         has_columns: bool,
         out: &mut Block<'a>,
-    ) -> Option<ExprId> {
+    ) -> Leading {
         let ListRead { element, total, list } = target;
         if has_columns {
-            return None;
+            return Leading::None;
         }
         if let Some((words, read)) = self.read_bytes_by_word(reading.context, element, total, list) {
             out.push(words);
-            return Some(read);
+            return Leading::Some(read);
         }
-        let base = reading.base?;
-        let [leaf] = self.emitter.layout.leaves(element) else { return None };
-        if !matches!(self.direct(context, leaf), Some(Direct::U8 | Direct::U16)) {
-            return None;
+        if let Some((pairs, leading)) = self.read_pairs_by_word(reading, count, target) {
+            out.push(pairs);
+            return leading;
         }
+        let Some(base) = reading.base else { return Leading::None };
+        let [leaf] = self.emitter.layout.leaves(element) else { return Leading::None };
+        let Some(direct @ (Direct::U8 | Direct::U16)) = self.direct(context, leaf) else {
+            return Leading::None;
+        };
         let words = self.read_by_word(reading.context, element, total, base, list);
         out.push(words.body);
-        Some(words.done)
+        let per_word = if direct == Direct::U8 { 4 } else { 2 };
+        if let Count::Fixed(fixed) = count
+            && fixed.is_multiple_of(per_word)
+        {
+            return Leading::All;
+        }
+        Leading::Some(words.done)
     }
 }

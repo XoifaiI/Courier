@@ -15,10 +15,15 @@ pub enum AttributeName {
     /// for `{ { X = 1, Y = 3 }, { X = 2, Y = 4 } }`. Sent on the wire as the plain list is, but read with
     /// no table per item.
     Soa,
+    /// With `@soa`, turns nested structs into nested structs of lists too, allocating no table
+    /// per item at any struct depth.
+    Deep,
     /// A list the receiver reads lazily, one item at a time, straight from the received bytes:
     /// `{ Count = 2, Read = function(Index) ... end }`, where `Read` returns that item's fields.
     /// Only on an event's own fields, and only for items of a fixed size.
     View,
+    /// A list started on a byte boundary so whole-byte items write and read directly.
+    Aligned,
     /// A string that must be UTF-8: `Fire` raises an error on one that is not, and a reader
     /// that checks values refuses the frame.
     Utf8,
@@ -28,6 +33,11 @@ pub enum AttributeName {
     /// An event that sends only the fields that changed since its last message on the same
     /// stream; its receiver keeps the others. Reliable events only.
     Delta,
+    /// An event whose handler runs directly on the reader thread without spawning a coroutine.
+    Sync,
+    /// An event that also generates `FireBatch` / `WriteBatch` to send many messages from column
+    /// arrays in one tight loop with amortized stream header updates.
+    Batch,
     /// An event sent far more often than others, which takes a short id: a weight of `HOT_WEIGHT`.
     Hot,
     /// An event sent far less often than others, whose id may be long: a weight of `COLD_WEIGHT`.
@@ -57,14 +67,18 @@ impl AttributePlace {
 }
 
 impl AttributeName {
-    pub const ALL: [AttributeName; 10] = [
+    pub const ALL: [AttributeName; 14] = [
         AttributeName::Sorted,
         AttributeName::Distinct,
         AttributeName::Soa,
+        AttributeName::Deep,
         AttributeName::View,
+        AttributeName::Aligned,
         AttributeName::Utf8,
         AttributeName::Finite,
         AttributeName::Delta,
+        AttributeName::Sync,
+        AttributeName::Batch,
         AttributeName::Hot,
         AttributeName::Cold,
         AttributeName::Weight,
@@ -76,10 +90,14 @@ impl AttributeName {
             AttributeName::Sorted => "sorted",
             AttributeName::Distinct => "distinct",
             AttributeName::Soa => "soa",
+            AttributeName::Deep => "deep",
             AttributeName::View => "view",
+            AttributeName::Aligned => "aligned",
             AttributeName::Utf8 => "utf8",
             AttributeName::Finite => "finite",
             AttributeName::Delta => "delta",
+            AttributeName::Sync => "sync",
+            AttributeName::Batch => "batch",
             AttributeName::Hot => "hot",
             AttributeName::Cold => "cold",
             AttributeName::Weight => "weight",
@@ -92,10 +110,14 @@ impl AttributeName {
             AttributeName::Sorted => "items go up; sent as the gaps between them",
             AttributeName::Distinct => "no two items are equal",
             AttributeName::Soa => "held as a list per field, read with no table per item",
+            AttributeName::Deep => "with @soa, turns nested structs into columns too",
             AttributeName::View => "read an item at a time with Read(Index)",
+            AttributeName::Aligned => "starts on a byte so whole-byte items write and read directly",
             AttributeName::Utf8 => "the string must be UTF-8, or the message is refused",
             AttributeName::Finite => "the number must not be NaN or infinity, or the message is refused",
             AttributeName::Delta => "sends only the fields that changed, and of a list only its changed items",
+            AttributeName::Sync => "runs the handler directly on the reader thread without spawning a coroutine",
+            AttributeName::Batch => "generates FireBatch / WriteBatch to send many messages in one tight loop",
             AttributeName::Hot => "sent often: a short id",
             AttributeName::Cold => "sent rarely: a long id",
             AttributeName::Weight => "how often it is sent, compared with an event that has no weight",
@@ -108,12 +130,17 @@ impl AttributeName {
             AttributeName::Sorted
             | AttributeName::Distinct
             | AttributeName::Soa
+            | AttributeName::Deep
             | AttributeName::View
+            | AttributeName::Aligned
             | AttributeName::Utf8
             | AttributeName::Finite => AttributePlace::Field,
-            AttributeName::Delta | AttributeName::Hot | AttributeName::Cold | AttributeName::Weight => {
-                AttributePlace::Event
-            }
+            AttributeName::Delta
+            | AttributeName::Sync
+            | AttributeName::Batch
+            | AttributeName::Hot
+            | AttributeName::Cold
+            | AttributeName::Weight => AttributePlace::Event,
         }
     }
 
@@ -123,10 +150,14 @@ impl AttributeName {
             AttributeName::Sorted
             | AttributeName::Distinct
             | AttributeName::Soa
+            | AttributeName::Deep
             | AttributeName::View
+            | AttributeName::Aligned
             | AttributeName::Utf8
             | AttributeName::Finite
             | AttributeName::Delta
+            | AttributeName::Sync
+            | AttributeName::Batch
             | AttributeName::Hot
             | AttributeName::Cold => 0,
             AttributeName::Weight => 1,

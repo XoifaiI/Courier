@@ -438,6 +438,7 @@ impl Tail<'_> {
 pub enum Shape {
     Leaf(LeafSlot),
     Vector([LeafSlot; 3]),
+    Vec2([LeafSlot; 2]),
     /// A rotation, or a CFrame when it has a position.
     Rotation {
         parts: [LeafSlot; 4],
@@ -528,6 +529,32 @@ pub struct Channel {
     pub remote: Remote,
     pub ids: IdCodes,
     pub events: Vec<EventLayout>,
+}
+
+/// A full-precision vector of 2 (`vec2`) or 3 (`vector`) f32 axes sitting side by side from a
+/// byte, so it can be read or written with one `readvectorf32x2`/`f32x3` or `writevectorf32x2`/`f32x3`
+/// buffer call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ByteVector {
+    Vec2([LeafSlot; 2]),
+    Vec3([LeafSlot; 3]),
+}
+
+impl ByteVector {
+    pub fn axes(&self) -> &[LeafSlot] {
+        match self {
+            ByteVector::Vec2(axes) => axes,
+            ByteVector::Vec3(axes) => axes,
+        }
+    }
+
+    pub fn first(&self) -> LeafSlot {
+        self.axes()[0]
+    }
+
+    pub fn is_vec2(&self) -> bool {
+        matches!(self, ByteVector::Vec2(_))
+    }
 }
 
 /// Every node, leaf, tail, shape and path of a schema's events. Nodes hold ranges of the
@@ -631,15 +658,15 @@ impl<'a> Layout<'a> {
         self.channels.iter().flat_map(|channel| channel.events.iter().map(move |event| (channel, event)))
     }
 
-    /// The node's vectors of three f32 axes that sit side by side from a byte, so a vector
-    /// can be read or written with one buffer call.
-    pub fn byte_vectors(&self, node: NodeId) -> Vec<[LeafSlot; 3]> {
+    /// The node's vectors of two or three f32 axes that sit side by side from a byte, so each
+    /// vector can be read or written with one buffer call.
+    pub fn byte_vectors(&self, node: NodeId) -> Vec<ByteVector> {
         let mut out = Vec::new();
         self.collect_byte_vectors(node, self.node(node).shape, &mut out);
         out
     }
 
-    fn collect_byte_vectors(&self, node: NodeId, shape: ShapeId, out: &mut Vec<[LeafSlot; 3]>) {
+    fn collect_byte_vectors(&self, node: NodeId, shape: ShapeId, out: &mut Vec<ByteVector>) {
         match self.shape(shape) {
             Shape::Vector(axes) => {
                 let [x, y, z] = axes.map(|axis| self.leaf(node, axis));
@@ -651,7 +678,15 @@ impl<'a> Layout<'a> {
                     && y.position() == x.position() + 32
                     && z.position() == x.position() + 64
                 {
-                    out.push(*axes);
+                    out.push(ByteVector::Vec3(*axes));
+                }
+            }
+            Shape::Vec2(axes) => {
+                let [x, y] = axes.map(|axis| self.leaf(node, axis));
+                let real =
+                    [x, y].iter().all(|leaf| matches!(leaf.kind, LeafKind::Value(Encoding::F32)) && leaf.is_placed());
+                if real && x.position().is_multiple_of(8) && y.position() == x.position() + 32 {
+                    out.push(ByteVector::Vec2(*axes));
                 }
             }
             Shape::Struct(fields) => {

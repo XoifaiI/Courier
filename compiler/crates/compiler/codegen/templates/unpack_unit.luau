@@ -1,9 +1,9 @@
-local function UnpackUnit(A: number, B: number, Half: number): Vector3
-	local X, Y = (A - Half) / Half, (B - Half) / Half
-	local Z = 1 - math.abs(X) - math.abs(Y)
+local function UnpackUnit(A: number, B: number, InvHalf: number): Vector3
+	local X, Y = A * InvHalf - 1, B * InvHalf - 1
+	local AbsX, AbsY = math.abs(X), math.abs(Y)
+	local Z = 1 - AbsX - AbsY
 	if Z < 0 then
-		X, Y = (1 - math.abs(Y)) * (if X >= 0 then 1 else -1), (1 - math.abs(X)) * (if Y >= 0 then 1 else -1)
+		X, Y = if X >= 0 then 1 - AbsY else AbsY - 1, if Y >= 0 then 1 - AbsX else AbsX - 1
 	end
-	local Inverse = 1 / math.sqrt(X * X + Y * Y + Z * Z)
-	return Vector3.new(X * Inverse, Y * Inverse, Z * Inverse)
+	return vector.normalize(Vector3.new(X, Y, Z))
 end

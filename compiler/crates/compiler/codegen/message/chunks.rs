@@ -7,6 +7,7 @@
 
 use super::accumulator::{Accumulator, bits_below_cursor};
 use super::arrays::Items;
+use super::groups::magic_div;
 use super::read::{ReadContext, Reader};
 use super::values::Stores;
 use super::write::{Context, WriteLocals, Writer, local_number};
@@ -150,10 +151,10 @@ impl<'a> Writer<'_, '_, 'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let table = ast.name(chunk_table(ast, chunk));
         let byte = emitter.temp('B');
-        let low = || ast.invoke(BAND, [self.cursor(), ast.number(7)]);
-        let scale = || ast.invoke(LSHIFT, [ast.number(1), low()]);
-        let below = bits_below_cursor(self, byte, scale());
-        let scaled = ast.mul(ast.name(write.value), scale());
+        let scale = emitter.temp('P');
+        let low = ast.invoke(BAND, [self.cursor(), ast.number(7)]);
+        let below = bits_below_cursor(self, byte, ast.name(scale));
+        let scaled = ast.mul(ast.name(write.value), ast.name(scale));
         vec![
             local_number(width, ast.index(table, ast.add(items.total, ast.number(1)))),
             self.check_room(ast.name(width)),
@@ -162,6 +163,7 @@ impl<'a> Writer<'_, '_, 'a> {
                 local(write.place, ast.number(1)),
                 Stmt::For { variable: items.position, from: ast.number(1), to: items.total, body },
                 local(byte, ast.floor_div(self.cursor(), ast.number(8))),
+                local(scale, ast.invoke(LSHIFT, [ast.number(1), low])),
                 ast.run(ast.invoke(WRITEU32, [self.stream(), ast.name(byte), ast.add(scaled, below)])),
             ]),
             increase(self.cursor(), ast.name(width)),
@@ -250,12 +252,20 @@ impl<'a> Reader<'_, '_, 'a> {
         let value = self.shape_value(shape, &[self.leaf_value(context, leaf, digit)], &[], &[], None);
         let target =
             ast.index(ast.name(split.list), ast.add(ast.name(split.items_before), ast.name(split.digit_position)));
+        let max_dividend = if chunk.bits < 32 { (1u64 << chunk.bits) - 1 } else { u64::from(u32::MAX) };
+        let next_rest = match magic_div(chunk.base, max_dividend) {
+            Some((1, shift)) => ast.invoke(RSHIFT, [ast.name(split.value), ast.number(shift)]),
+            Some((magic, shift)) => {
+                ast.invoke(RSHIFT, [ast.mul(ast.name(split.value), ast.number(magic as f64)), ast.number(shift)])
+            }
+            None => ast.floor_div(ast.name(split.value), base),
+        };
         let mut out = vec![Stmt::For {
             variable: split.digit_position,
             from: ast.number(1),
             to: count,
             body: vec![
-                local(split.rest, ast.floor_div(ast.name(split.value), base)),
+                local(split.rest, next_rest),
                 assign(target, value),
                 assign(ast.name(split.value), ast.name(split.rest)),
             ],

@@ -23,6 +23,8 @@ pub const READF64: &str = "buffer.readf64";
 pub const WRITEF64: &str = "buffer.writef64";
 pub const READVEC: &str = "buffer.readvectorf32x3";
 pub const WRITEVEC: &str = "buffer.writevectorf32x3";
+pub const READVEC2: &str = "buffer.readvectorf32x2";
+pub const WRITEVEC2: &str = "buffer.writevectorf32x2";
 pub const READSTRING: &str = "buffer.readstring";
 pub const WRITESTRING: &str = "buffer.writestring";
 pub const BUFFER_COPY: &str = "buffer.copy";
@@ -34,7 +36,6 @@ pub const ABS: &str = "math.abs";
 pub const FLOOR: &str = "math.floor";
 pub const MAX: &str = "math.max";
 pub const MIN: &str = "math.min";
-pub const ROUND: &str = "math.round";
 
 pub const TABLE_CREATE: &str = "table.create";
 /// `string.len` is used rather than `#`.
@@ -43,11 +44,9 @@ pub const TABLE_CREATE: &str = "table.create";
 /// interpreted.
 pub const STRING_LEN: &str = "string.len";
 pub const TABLE_CLONE: &str = "table.clone";
-pub const TABLE_MOVE: &str = "table.move";
 pub const UTF8_LEN: &str = "utf8.len";
 
 pub const TYPEOF: &str = "typeof";
 pub const ERROR: &str = "error";
 pub const REQUIRE: &str = "require";
 pub const VECTOR3_NEW: &str = "Vector3.new";
-pub const CFRAME_NEW: &str = "CFrame.new";

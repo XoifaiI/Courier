@@ -18,15 +18,15 @@ use super::head::{FirstWord, GIVEN_FIRST_WORD};
 use super::maps::MapEntry;
 use super::segments::{HeadSize, reach, read_segments};
 use super::unions::variant_tag;
-use super::values::{LeafRead, LimitRun};
-use super::whole::{Direct, DirectLeaf, axis_of};
+use super::values::{LeafRead, Limit, accumulate_bad, limits_test};
+use super::whole::{Direct, DirectLeaf, axis_of, vector_at};
 use super::{BITS_PAST_CURSOR, HeadCheck};
 use crate::codegen::emitter::Emitter;
 use crate::codegen::luau_types::sender_type;
 use crate::codegen::options::{Mode, Storage};
 use crate::codegen::pieces::Piece;
-use crate::layout::{Encoding, EventLayout, LeafKind, LeafSlot, NodeId, Shape, ShapeId, Tail};
-use crate::luau::builtins::{CFRAME_NEW, ERROR, RSHIFT, VECTOR3_NEW};
+use crate::layout::{ByteVector, Encoding, EventLayout, LeafKind, NodeId, Shape, ShapeId, Tail};
+use crate::luau::builtins::{ERROR, RSHIFT, VECTOR3_NEW};
 use crate::luau::{
     Block, Branch, CallStyle, Compile, Declaration, Entry, ExprId, Function, Name, Stmt, TableStyle, TypedName, assign,
     increase, local, when, when_else,
@@ -84,6 +84,9 @@ pub(super) struct ReadContext<'a> {
     /// The head is the only one read in its block, an item's in a loop over a list of items with
     /// no tails, so its locals may stay in the block: the next head's would shadow them.
     pub(super) only_head_in_block: bool,
+    /// When set inside a tail-free list loop, range checks accumulate into this local via
+    /// `math.max` and are tested once after the loop instead of branching every iteration.
+    pub(super) bad: Option<Name<'a>>,
 }
 
 /// The Luau locals of a node being read: one per leaf and one per tail.
@@ -197,28 +200,29 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         shape: ShapeId,
         leaves: &[ExprId],
         tails: &[ExprId],
-        vectors: &[[LeafSlot; 3]],
+        vectors: &[ByteVector],
         tag: Option<&'a str>,
     ) -> ExprId {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         match emitter.layout.shape(shape) {
             Shape::Leaf(slot) => leaves[slot.index()],
-            Shape::Vector(axes) if vectors.contains(axes) => leaves[axes[0].index()],
+            Shape::Vector(axes) if vectors.contains(&ByteVector::Vec3(*axes)) => leaves[axes[0].index()],
             Shape::Vector([x, y, z]) => {
                 ast.invoke(VECTOR3_NEW, [leaves[x.index()], leaves[y.index()], leaves[z.index()]])
             }
+            Shape::Vec2(axes) if vectors.contains(&ByteVector::Vec2(*axes)) => leaves[axes[0].index()],
+            Shape::Vec2([x, y]) => ast.invoke(VECTOR3_NEW, [leaves[x.index()], leaves[y.index()], ast.number(0)]),
             Shape::Rotation { parts, position, steps } => {
                 let mut arguments: Vec<ExprId> = match position {
                     Some(axes) => axes.iter().map(|axis| leaves[axis.index()]).collect(),
                     None => vec![ast.number(0), ast.number(0), ast.number(0)],
                 };
-                let mut rotation: Vec<ExprId> = parts.iter().map(|part| leaves[part.index()]).collect();
-                rotation.push(ast.number(*steps));
-                arguments.push(self.emitter.call(Piece::UnpackRotation, rotation));
-                ast.invoke(CFRAME_NEW, arguments)
+                arguments.extend(parts.iter().map(|part| leaves[part.index()]));
+                arguments.push(ast.number(std::f64::consts::SQRT_2 / f64::from(*steps)));
+                self.emitter.call(Piece::UnpackRotation, arguments)
             }
             Shape::Unit { parts: [a, b], steps } => {
-                let parts = [leaves[a.index()], leaves[b.index()], ast.number(steps / 2)];
+                let parts = [leaves[a.index()], leaves[b.index()], ast.number(1.0 / f64::from(steps / 2))];
                 self.emitter.call(Piece::UnpackUnit, parts)
             }
             Shape::Tail(slot) => tails[slot.index()],
@@ -243,7 +247,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         node: NodeId,
         leaves: &[ExprId],
         tails: &[ExprId],
-        vectors: &[[LeafSlot; 3]],
+        vectors: &[ByteVector],
     ) -> Vec<ExprId> {
         let layout = self.emitter.layout;
         let Shape::Struct(fields) = layout.shape(layout.node(node).shape) else {
@@ -275,7 +279,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         locals: &ReadLocals<'a>,
         check: HeadCheck,
         out: &mut Block<'a>,
-    ) -> Vec<[LeafSlot; 3]> {
+    ) -> Vec<ByteVector> {
         let layout = self.emitter.layout;
         let first = aligned_run(layout, node, 0);
         if first.is_empty() {
@@ -316,7 +320,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         check: HeadCheck,
         advance: bool,
         out: &mut Block<'a>,
-    ) -> Vec<[LeafSlot; 3]> {
+    ) -> Vec<ByteVector> {
         let ast = self.emitter.ast;
         let bits = self.emitter.layout.node(node).bits;
         if check == HeadCheck::Needed && bits > 0 {
@@ -338,19 +342,36 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         context: ReadContext<'a>,
         node: NodeId,
         locals: &ReadLocals<'a>,
-        vectors: &[[LeafSlot; 3]],
+        vectors: &[ByteVector],
         out: &mut Block<'a>,
     ) {
+        let ast = self.emitter.ast;
         let declared = self.declared_leaves(context, node, locals, vectors);
         let segments = read_segments(self.emitter.layout, node);
         let size = if segments.len() > 1 { HeadSize::Segments } else { HeadSize::Whole };
-        let mut blocks: Vec<Block<'a>> =
-            segments.into_iter().map(|words| self.read_segment(context, node, locals, vectors, words, size)).collect();
+        let mut blocks = Vec::new();
+        let mut all_limits: Vec<Limit<'a>> = Vec::new();
+        for words in segments {
+            let (block, limits) = self.read_segment(context, node, locals, vectors, words, size);
+            blocks.push(block);
+            all_limits.extend(limits);
+        }
         let constants = self.read_constant_enums(node, &locals.leaves);
         if !constants.is_empty() {
             blocks.push(constants);
         }
-        blocks.extend(self.read_groups(context, node, &locals.leaves, size));
+        let (group_blocks, group_limits) = self.read_groups(context, node, &locals.leaves, size);
+        blocks.extend(group_blocks);
+        all_limits.extend(group_limits);
+        if size == HeadSize::Whole && !all_limits.is_empty() {
+            let check = match context.bad {
+                Some(bad) => accumulate_bad(ast, bad, &all_limits),
+                None => limits_test(ast, &all_limits).map(|test| when(test, vec![self.refuse()])),
+            };
+            if let Some(stmt) = check {
+                blocks.push(vec![stmt]);
+            }
+        }
         match size {
             HeadSize::Segments => {
                 if !declared.is_empty() {
@@ -359,7 +380,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
                 out.extend(blocks.into_iter().map(Stmt::Do));
             }
             HeadSize::Whole if context.only_head_in_block => {
-                out.extend(self.emitter.ast.declare_where_assigned(declared, blocks.into_iter().flatten().collect()));
+                out.extend(ast.declare_where_assigned(declared, blocks.into_iter().flatten().collect()));
             }
             HeadSize::Whole => {
                 if !declared.is_empty() {
@@ -381,7 +402,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         context: ReadContext<'a>,
         node: NodeId,
         locals: &ReadLocals<'a>,
-        vectors: &[[LeafSlot; 3]],
+        vectors: &[ByteVector],
     ) -> Vec<Declaration<'a>> {
         let leaves = self.emitter.layout.leaves(node);
         let declared = leaves.iter().zip(&locals.leaves).enumerate().filter_map(|(slot, (leaf, name))| {
@@ -403,10 +424,10 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         context: ReadContext<'a>,
         node: NodeId,
         locals: &ReadLocals<'a>,
-        vectors: &[[LeafSlot; 3]],
+        vectors: &[ByteVector],
         words: Range<u32>,
         size: HeadSize,
-    ) -> Block<'a> {
+    ) -> (Block<'a>, Vec<Limit<'a>>) {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let layout = emitter.layout;
         let add = |body: &mut Block<'a>, statements: Block<'a>| {
@@ -416,15 +437,7 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
                 body.extend(statements);
             }
         };
-        // Leaves in a row with the same largest value are read, then checked at once.
-        let mut run = LimitRun::default();
-        let mut run_reads = Vec::new();
-        let end_run = |body: &mut Block<'a>, run: &mut LimitRun<'a>, reads: &mut Block<'a>| {
-            if let Some(test) = run.take(ast) {
-                reads.push(when(test, vec![self.refuse()]));
-                add(body, std::mem::take(reads));
-            }
-        };
+        let mut limits = Vec::new();
         let leaves = layout.leaves(node);
         let mut body = self.load_words(context, node, FirstWord::Load, reach(layout, node, &words));
         for (slot, (leaf, name)) in leaves.iter().zip(&locals.leaves).enumerate() {
@@ -442,39 +455,43 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
                 (None, _) => None,
             };
             match read {
-                Some(LeafRead { statements, check: Some(limit) }) => {
-                    if !run.joins(limit) {
-                        end_run(&mut body, &mut run, &mut run_reads);
-                    }
-                    run.push(limit);
-                    run_reads.extend(statements);
-                }
-                Some(LeafRead { statements, check: None }) => {
-                    end_run(&mut body, &mut run, &mut run_reads);
-                    add(&mut body, statements);
-                }
-                None => {
-                    end_run(&mut body, &mut run, &mut run_reads);
-                    match axis {
-                        Some(0) => body.push(self.vector_assign(leaf, *name)),
-                        Some(_) => {}
-                        None if is_double_high => {
-                            // The low word is already in the previous leaf's local.
-                            let low = ast.name(locals.leaves[slot - 1]);
-                            let high = emitter.temp('S');
-                            body.push(local(high, self.extract(context, leaf)));
-                            body.push(assign(
-                                ast.name(*name),
-                                self.emitter.call(Piece::BitsToFloat64, [low, ast.name(high)]),
-                            ));
+                Some(LeafRead { statements, check }) => {
+                    if let Some(limit) = check {
+                        if size == HeadSize::Segments {
+                            let mut scoped = statements;
+                            if let Some(test) = limits_test(ast, &[limit]) {
+                                scoped.push(when(test, vec![self.refuse()]));
+                            }
+                            add(&mut body, scoped);
+                        } else {
+                            limits.push(limit);
+                            body.extend(statements);
                         }
-                        None => {}
+                    } else {
+                        add(&mut body, statements);
                     }
                 }
+                None => match axis {
+                    Some(0) => {
+                        let vec = vector_at(vectors, slot).expect("first axis belongs to a byte vector");
+                        body.push(self.vector_assign(leaf, vec, *name));
+                    }
+                    Some(_) => {}
+                    None if is_double_high => {
+                        // The low word is already in the previous leaf's local.
+                        let low = ast.name(locals.leaves[slot - 1]);
+                        let high = emitter.temp('S');
+                        body.push(local(high, self.extract(context, leaf)));
+                        body.push(assign(
+                            ast.name(*name),
+                            self.emitter.call(Piece::BitsToFloat64, [low, ast.name(high)]),
+                        ));
+                    }
+                    None => {}
+                },
             }
         }
-        end_run(&mut body, &mut run, &mut run_reads);
-        body
+        (body, limits)
     }
 
     /// Reads each tail from tail `from` on into its local.

@@ -10,7 +10,7 @@
 use super::api::{ApiTable, api, bindings, middleware_types, received, received_on};
 use super::declarations::{alias, declarations, handler_names, lookup_tables, schema_types};
 use super::emitter::Emitter;
-use super::message::{ChannelNames, Reader, chunk_tables, writer, writer_name};
+use super::message::{ChannelNames, Reader, batch_writer, batch_writer_name, chunk_tables, writer, writer_name};
 use super::options::{Mode, Options, Runtime, Storage, Target};
 use super::pieces::{Piece, PieceSettings, declare, read_pad};
 use crate::Error;
@@ -122,6 +122,7 @@ fn serializer_exports<'a>(emitter: &Emitter<'_, 'a>, storage: Storage) -> Stmt<'
             ast.table(entries, TableStyle::EntryPerLine)
         }
     };
+    let has_batch = emitter.schema.events.iter().any(|event| event.batch);
     let mut entries = runtime_exports(emitter, Target::Serializer);
     let [from_client, from_server] = [Side::Client, Side::Server].map(handler_names);
     entries.extend([
@@ -129,6 +130,26 @@ fn serializer_exports<'a>(emitter: &Emitter<'_, 'a>, storage: Storage) -> Stmt<'
         // it is, not wrapped in another function.
         Entry { key: Some("Append".into()), value: emitter.piece(Piece::AppendTo) },
         Entry { key: Some("Write".into()), value: writers },
+    ]);
+    if has_batch {
+        let batch_writers = match storage {
+            Storage::Tables => ast.fixed("BATCH_WRITERS"),
+            Storage::Locals => {
+                let batch_entries: Vec<Entry> = emitter
+                    .layout
+                    .events()
+                    .filter(|(_, event)| emitter.schema.events[event.event].batch)
+                    .map(|(_, event)| Entry {
+                        key: Some(emitter.schema.events[event.event].name.as_ref().into()),
+                        value: ast.name(batch_writer_name(emitter, event)),
+                    })
+                    .collect();
+                ast.table(batch_entries, TableStyle::EntryPerLine)
+            }
+        };
+        entries.push(Entry { key: Some("WriteBatch".into()), value: batch_writers });
+    }
+    entries.extend([
         Entry { key: Some(from_client.type_name.into()), value: ast.fixed(from_client.table) },
         Entry { key: Some(from_server.type_name.into()), value: ast.fixed(from_server.table) },
     ]);
@@ -212,6 +233,13 @@ fn function_tables<'a>(emitter: &Emitter<'_, 'a>, target: Target, storage: Stora
     let mut out = vec![typed_local(Name::Fixed("READERS"), "{ [string]: any }", ast.table([], TableStyle::OneLine))];
     if target == Target::Serializer {
         out.push(typed_local(Name::Fixed("WRITERS"), "{ [string]: any }", ast.table([], TableStyle::OneLine)));
+        if emitter.schema.events.iter().any(|event| event.batch) {
+            out.push(typed_local(
+                Name::Fixed("BATCH_WRITERS"),
+                "{ [string]: any }",
+                ast.table([], TableStyle::OneLine),
+            ));
+        }
     }
     out.push(Stmt::Blank);
     out
@@ -233,12 +261,21 @@ fn serializer_code<'a>(emitter: &Emitter<'_, 'a>, storage: Storage) -> Vec<Stmt<
     let mut out = function_tables(emitter, Target::Serializer, storage);
     for (_, event) in emitter.layout.events() {
         let written = writer(emitter, event, storage, Mode::Serializer);
-        let name: &'a str = &emitter.schema.events[event.event].name;
+        let declared = &emitter.schema.events[event.event];
+        let name: &'a str = &declared.name;
         out.push(match storage {
             Storage::Tables => into_field(ast, written, ast.field(ast.fixed("WRITERS"), name)),
             Storage::Locals => written,
         });
         out.push(Stmt::Blank);
+        if declared.batch {
+            let batched = batch_writer(emitter, event, storage, Mode::Serializer);
+            out.push(match storage {
+                Storage::Tables => into_field(ast, batched, ast.field(ast.fixed("BATCH_WRITERS"), name)),
+                Storage::Locals => batched,
+            });
+            out.push(Stmt::Blank);
+        }
     }
     out.extend(read_channels(emitter, Target::Serializer, storage));
     out.push(serializer_exports(emitter, storage));
@@ -580,7 +617,7 @@ mod tests {
             let length = text[start..].find("\nend\n").expect("the reader ends");
             text[start..start + length].to_string()
         };
-        let checks = ["> 200", "math.max("];
+        let checks = ["- 200", "math.max("];
         let server = reader("Server.luau", "ReadUp");
         let client = reader("Client.luau", "ReadDown");
         for check in checks {

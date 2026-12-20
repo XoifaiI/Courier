@@ -148,6 +148,10 @@ struct EventAttributes {
     weight: f64,
     /// Where `@delta` was written, if it was.
     delta: Option<Span>,
+    /// Where `@sync` was written, if it was.
+    sync: Option<Span>,
+    /// Where `@batch` was written, if it was.
+    batch: Option<Span>,
 }
 
 /// Finds each enum, struct and union declared in `tokens`, and the id it will get, without
@@ -397,11 +401,16 @@ impl<'s> Parser<'s> {
             self.next();
             self.checks.unreliable_event(index, span);
         }
-        let EventAttributes { weight, delta } = self.event_attributes()?;
+        let EventAttributes { weight, delta, sync, batch } = self.event_attributes()?;
         if let Some(delta) = delta
             && !reliable
         {
             return Err(SchemaError::DeltaUnreliable.at(delta));
+        }
+        if let Some(batch) = batch
+            && delta.is_some()
+        {
+            return Err(SchemaError::BatchDelta.at(batch));
         }
         let fields = self.fields(Views::Allowed)?;
         let delivery = if reliable { Delivery::Reliable { delta: delta.is_some() } } else { Delivery::Unreliable };
@@ -412,6 +421,8 @@ impl<'s> Parser<'s> {
             role: Role::Message,
             fields,
             weight,
+            sync: sync.is_some(),
+            batch: batch.is_some(),
         });
         if let Some(span) = delta {
             self.checks.delta_event(index, span);
@@ -427,9 +438,15 @@ impl<'s> Parser<'s> {
         self.declare(Cow::Owned(reply_event_name(name)), span)?;
         self.declare(Cow::Owned(result_union_name(name)), span)?;
         let from = self.sending_side()?;
-        let EventAttributes { weight, delta } = self.event_attributes()?;
+        let EventAttributes { weight, delta, sync, batch } = self.event_attributes()?;
         if let Some(delta) = delta {
             return Err(SchemaError::DeltaFunction.at(delta));
+        }
+        if let Some(sync) = sync {
+            return Err(SchemaError::SyncFunction.at(sync));
+        }
+        if let Some(batch) = batch {
+            return Err(SchemaError::BatchFunction.at(batch));
         }
         let arguments = self.fields(Views::Refused)?;
         self.expect_symbol("->")?;
@@ -450,14 +467,24 @@ impl<'s> Parser<'s> {
     }
 
     /// What an event's or function's attributes say: its weight, from at most one of `@hot`,
-    /// `@cold` and `@weight(N)`, and where `@delta` is written, if it is.
+    /// `@cold` and `@weight(N)`, and where `@delta`, `@sync` or `@batch` is written.
     fn event_attributes(&mut self) -> Parsed<EventAttributes> {
         let mut delta = None;
+        let mut sync = None;
+        let mut batch = None;
         let mut weight = None;
         for attribute in self.attributes(AttributePlace::Event)? {
             let written = match attribute.name {
                 AttributeName::Delta => {
                     delta = Some(attribute.span);
+                    continue;
+                }
+                AttributeName::Sync => {
+                    sync = Some(attribute.span);
+                    continue;
+                }
+                AttributeName::Batch => {
+                    batch = Some(attribute.span);
                     continue;
                 }
                 AttributeName::Hot => HOT_WEIGHT,
@@ -472,7 +499,9 @@ impl<'s> Parser<'s> {
                 AttributeName::Sorted
                 | AttributeName::Distinct
                 | AttributeName::Soa
+                | AttributeName::Deep
                 | AttributeName::View
+                | AttributeName::Aligned
                 | AttributeName::Utf8
                 | AttributeName::Finite => unreachable!("only an event's attributes are read here"),
             };
@@ -480,7 +509,7 @@ impl<'s> Parser<'s> {
                 return Err(SchemaError::WeightTwice.at(attribute.span));
             }
         }
-        Ok(EventAttributes { weight: weight.unwrap_or(DEFAULT_WEIGHT), delta })
+        Ok(EventAttributes { weight: weight.unwrap_or(DEFAULT_WEIGHT), delta, sync, batch })
     }
 
     /// `"from" Side`.
@@ -568,7 +597,7 @@ impl<'s> Parser<'s> {
                     checks.utf8 = true;
                 }
                 AttributeName::Finite => {
-                    if !matches!(self.schema.ty(checked), Type::Real { .. } | Type::RealVector) {
+                    if !matches!(self.schema.ty(checked), Type::Real { .. } | Type::RealVector | Type::RealVec2) {
                         return Err(SchemaError::FiniteValues.at(attribute.span));
                     }
                     checks.finite = true;
@@ -576,8 +605,12 @@ impl<'s> Parser<'s> {
                 AttributeName::Sorted
                 | AttributeName::Distinct
                 | AttributeName::Soa
+                | AttributeName::Deep
                 | AttributeName::View
+                | AttributeName::Aligned
                 | AttributeName::Delta
+                | AttributeName::Sync
+                | AttributeName::Batch
                 | AttributeName::Hot
                 | AttributeName::Cold
                 | AttributeName::Weight => {}
@@ -612,10 +645,17 @@ impl<'s> Parser<'s> {
         let Type::Array { element, bounds, mut form } = *self.schema.ty(list) else {
             return Err(SchemaError::ListAttribute(first.name.text()).at(first.span));
         };
+        let mut soa_span = None;
+        let mut deep_span = None;
         for attribute in attributes.iter().filter(is_list_attribute) {
             debug_assert!(attribute.arguments.is_empty(), "a field's attributes take no numbers");
             match attribute.name {
-                AttributeName::Delta | AttributeName::Hot | AttributeName::Cold | AttributeName::Weight => {
+                AttributeName::Delta
+                | AttributeName::Sync
+                | AttributeName::Batch
+                | AttributeName::Hot
+                | AttributeName::Cold
+                | AttributeName::Weight => {
                     unreachable!("only a field's attributes are read here")
                 }
                 AttributeName::Utf8 | AttributeName::Finite => unreachable!("the checks are not list attributes"),
@@ -634,11 +674,15 @@ impl<'s> Parser<'s> {
                     form.distinct = true;
                 }
                 AttributeName::Soa => {
-                    let Type::Struct(id) = *self.schema.ty(element) else {
+                    if !matches!(*self.schema.ty(element), Type::Struct(_)) {
                         return Err(SchemaError::ColumnElements.at(attribute.span));
-                    };
-                    self.checks.column_struct(id, attribute.span);
+                    }
+                    soa_span = Some(attribute.span);
                     form.columns = true;
+                }
+                AttributeName::Deep => {
+                    deep_span = Some(attribute.span);
+                    form.deep = true;
                 }
                 AttributeName::View => {
                     if !checks.is_none() {
@@ -647,12 +691,29 @@ impl<'s> Parser<'s> {
                     self.checks.view_list(element, attribute.span);
                     form.view = true;
                 }
+                AttributeName::Aligned => {
+                    form.aligned = true;
+                }
             }
         }
+        if let Some(span) = deep_span
+            && !form.columns
+        {
+            return Err(SchemaError::DeepWithoutSoa.at(span));
+        }
+        if let Some(span) = soa_span {
+            let Type::Struct(id) = *self.schema.ty(element) else { unreachable!("checked above") };
+            self.checks.column_struct(id, form.deep, span);
+        }
         if let Some(view) = view
-            && (form.sorted || form.distinct || form.columns)
+            && (form.sorted || form.distinct || form.columns || form.aligned)
         {
             return Err(SchemaError::ViewWith.at(view.span));
+        }
+        if let Some(aligned) = attributes.iter().find(|attribute| attribute.name == AttributeName::Aligned)
+            && (form.sorted || form.view)
+        {
+            return Err(SchemaError::AlignedWith.at(aligned.span));
         }
         let list = self.schema.intern(Type::Array { element, bounds, form });
         Ok(if optional { self.schema.intern(Type::Optional(list)) } else { list })
@@ -703,6 +764,11 @@ impl<'s> Parser<'s> {
                 Type::Vector { min, max, step }
             }
             BuiltInType::Vector => Type::RealVector,
+            BuiltInType::Vec2 if self.at("(") => {
+                let QuantizedRange { min, max, step } = self.parenthesized_quantized_range(BuiltInType::Vec2, span)?;
+                Type::Vec2 { min, max, step }
+            }
+            BuiltInType::Vec2 => Type::RealVec2,
             BuiltInType::Rotation => Type::Rotation { degrees: self.parenthesized_degrees(span)? },
             BuiltInType::Unit => Type::Unit { degrees: self.parenthesized_degrees(span)? },
             BuiltInType::CFrame => self.cframe_type(span)?,

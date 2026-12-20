@@ -47,7 +47,7 @@ mod write;
 pub(crate) use chunks::chunk_tables;
 pub(crate) use frame::{ChannelNames, deliver_function};
 pub(crate) use read::Reader;
-pub(crate) use write::{writer, writer_name};
+pub(crate) use write::{batch_parameters, batch_writer, batch_writer_name, writer, writer_name};
 
 /// One past the largest 32-bit word: a word's place in a 64-bit number.
 const WORD: f64 = 4_294_967_296.0;

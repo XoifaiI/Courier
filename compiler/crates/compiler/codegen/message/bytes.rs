@@ -10,7 +10,7 @@ use crate::luau::{Ast, Block, ExprId, Name, Stmt, assign, decrease, local, when}
 
 /// The Luau expression for `ascii_bytes(characters)`, for counts known only at run time.
 fn ascii_length(ast: &Ast, characters: ExprId) -> ExprId {
-    ast.floor_div(ast.add(ast.mul(characters, ast.number(7)), ast.number(7)), ast.number(8))
+    ast.invoke(RSHIFT, [ast.add(ast.mul(characters, ast.number(7)), ast.number(7)), ast.number(3)])
 }
 
 impl<'a> Writer<'_, '_, 'a> {

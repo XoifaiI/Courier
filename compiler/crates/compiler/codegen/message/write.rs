@@ -19,7 +19,7 @@ use crate::codegen::luau_types::{Perspective, parameters, typed_fields};
 use crate::codegen::options::{Mode, Storage};
 use crate::codegen::pieces::Piece;
 use crate::layout::{Count, EventLayout, Layout, LeafKind, NodeId, PathId, Tail};
-use crate::luau::builtins::{ERROR, READU32, WRITEU32};
+use crate::luau::builtins::{ERROR, MIN, READU32, WRITEU32};
 use crate::luau::{
     BinOp, Block, Compile, ExprId, Function, Name, Stmt, TypedName, assign, increase, local, typed_local, when,
     when_else,
@@ -281,7 +281,7 @@ impl<'a> Writer<'_, '_, 'a> {
                     let prefix = self.inner_prefix(context, path, "[].");
                     let inner = Context { prefix: &prefix, aligned: padded };
                     if form.columns {
-                        whole.extend(self.write_columns(path, element, total, context, inner));
+                        whole.extend(self.write_columns(path, element, total, form.deep, context, inner));
                     } else {
                         whole.extend(self.write_array(path, count, element, chunk, total, inner));
                     }
@@ -379,6 +379,125 @@ impl<'a> Writer<'_, '_, 'a> {
         body.extend(self.close_stream(event));
         body.extend(self.delta_end());
         body
+    }
+
+    /// The worst-case bits one message of a sized or tail-free event takes.
+    fn fixed_item_bits(&self, event: &EventLayout) -> u32 {
+        let layout = self.emitter.layout;
+        let mut bits = layout.node(event.node).bits;
+        if self.sized {
+            let floats = layout.tails(event.node).iter().filter_map(|tail| match *tail {
+                Tail::Aligned { node, .. } => Some(layout.node(node).bits),
+                _ => None,
+            });
+            bits += floats.sum::<u32>() + 7;
+        }
+        bits
+    }
+
+    /// Commits `Cursor` (and `Mark` if set) back to the stream header.
+    fn commit_batch_header(&self) -> Block<'a> {
+        let ast = self.emitter.ast;
+        let mut out = vec![self.write_header(Piece::HeaderCursor, self.cursor())];
+        if self.mark != Mark::Unpadded {
+            let marked = ast.gt(ast.fixed("Mark"), ast.number(0));
+            let unmarked = ast.eq(self.header(Piece::HeaderMark), ast.number(0));
+            out.push(when(
+                ast.binary(BinOp::And, marked, unmarked),
+                vec![self.write_header(Piece::HeaderMark, ast.fixed("Mark"))],
+            ));
+        }
+        out
+    }
+
+    /// Runs `@utf8` / `@finite` checks over every item of a batch before touching the stream.
+    fn batch_argument_checks(&self, event: &EventLayout, count: ExprId) -> Block<'a> {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let declared = &emitter.schema.events[event.event];
+        if !declared.fields.iter().any(|field| emitter.schema.is_checked(field)) {
+            return Vec::new();
+        }
+        let index = emitter.temp('I');
+        let mut values: Vec<ExprId> = declared
+            .fields
+            .iter()
+            .map(|field| ast.index(ast.name(Name::Field(&field.name)), ast.name(index)))
+            .collect();
+        let checks = check_fields(emitter, &declared.name, &declared.fields, &mut values, &|failure, place| {
+            vec![self.fail(failure.message(place))]
+        });
+        vec![Stmt::For { variable: index, from: ast.number(1), to: count, body: checks }]
+    }
+
+    /// Chunked register-resident loop for a sized or tail-free `@batch` event: reads `Cursor`
+    /// and `Limit` once, runs zero-check inner loops per stream chunk, and flushes via `Full`
+    /// automatically if a batch spans multiple frames.
+    fn batch_sized_body(&self, event: &EventLayout, count: ExprId) -> Block<'a> {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let node = event.node;
+        let item_bits = self.fixed_item_bits(event);
+        if item_bits == 0 {
+            return Vec::new();
+        }
+        let base = emitter.layout.node(node).base;
+        let batch_index = emitter.temp('I');
+        let done = emitter.temp('D');
+        let room = emitter.temp('R');
+        let stop = emitter.temp('E');
+
+        for field in &emitter.schema.events[event.event].fields {
+            let child = emitter.layout.child(base, &field.name);
+            emitter.bind(child, Binding::Column { column: Name::Field(&field.name), position: batch_index });
+        }
+
+        let item_body = emitter.scope(base, || {
+            let locals = WriteLocals::new(emitter, node);
+            let context = Context::TOP;
+            let mut body = self.early_values(node, &locals, context);
+            body.extend(self.head(node, &locals, context, emitter.layout.sent_id(event)));
+            body.extend(self.tails(node, &locals, context, emitter.layout.node(node).bits));
+            body
+        });
+
+        let mut flush_block = self.commit_batch_header();
+        if self.mark != Mark::Unpadded {
+            flush_block.push(assign(ast.fixed("Mark"), ast.number(0)));
+        }
+        let (rest, aligned, bytes) = (ast.number(0), ast.boolean(false), ast.number(0));
+        flush_block
+            .push(ast.run(emitter.call(Piece::Full, [self.stream(), ast.number(item_bits), rest, aligned, bytes])));
+        flush_block.push(assign(self.cursor(), self.header(Piece::HeaderCursor)));
+        flush_block.push(assign(ast.fixed("Limit"), self.header(Piece::HeaderLimit)));
+        flush_block.push(assign(
+            ast.name(room),
+            ast.floor_div(ast.sub(ast.fixed("Limit"), self.cursor()), ast.number(item_bits)),
+        ));
+
+        let mut out = vec![
+            local(Name::Fixed("Cursor"), self.header(Piece::HeaderCursor)),
+            local(Name::Fixed("Limit"), self.header(Piece::HeaderLimit)),
+        ];
+        if self.mark != Mark::Unpadded {
+            out.push(local(Name::Fixed("Mark"), ast.number(0)));
+        }
+        out.push(local(done, ast.number(0)));
+        out.push(Stmt::While {
+            condition: ast.lt(ast.name(done), count),
+            body: vec![
+                local(room, ast.floor_div(ast.sub(ast.fixed("Limit"), self.cursor()), ast.number(item_bits))),
+                when(ast.binary(BinOp::Le, ast.name(room), ast.number(0)), flush_block),
+                local(stop, ast.invoke(MIN, [count, ast.add(ast.name(done), ast.name(room))])),
+                Stmt::For {
+                    variable: batch_index,
+                    from: ast.add(ast.name(done), ast.number(1)),
+                    to: ast.name(stop),
+                    body: item_body,
+                },
+                assign(ast.name(done), ast.name(stop)),
+            ],
+        });
+        out.extend(self.commit_batch_header());
+        out
     }
 
     /// Loads the stream's cursor, and checks it has room for the message's head.
@@ -502,6 +621,87 @@ fn reply_parameters<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout) -> Optio
 /// The name of `event`'s writer: `WriteHit`.
 pub(crate) fn writer_name<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout) -> Name<'a> {
     emitter.ast.symbol("writer", format!("Write{}", emitter.schema.events[event.event].name))
+}
+
+/// The name of `event`'s batch writer: `WriteBatchHit`.
+pub(crate) fn batch_writer_name<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout) -> Name<'a> {
+    emitter.ast.symbol("batch writer", format!("WriteBatch{}", emitter.schema.events[event.event].name))
+}
+
+/// The column parameters for a `@batch` event: `Count: number`, followed by `{ T }` for each field.
+pub(crate) fn batch_parameters<'a>(
+    emitter: &Emitter<'_, 'a>,
+    event: &EventLayout,
+) -> Vec<crate::codegen::luau_types::Typed<'a>> {
+    use crate::codegen::luau_types::{Typed, luau_type};
+    let declared = &emitter.schema.events[event.event];
+    let mut all = Vec::with_capacity(declared.fields.len() + 1);
+    all.push(Typed::new("Count", "number"));
+    for field in &declared.fields {
+        let ty = format!("{{ {} }}", luau_type(emitter.schema, field.ty, Perspective::Sender));
+        all.push(Typed::field(&field.name, ty));
+    }
+    all
+}
+
+/// The batch writer function of a `@batch` event: writes `Count` messages from per-field column
+/// arrays into `Stream`. Sized/tail-free events run a single chunked register-resident loop with
+/// amortized header reads/writes and zero per-item limit checks; events with variable tails loop
+/// natively over the single-message writer.
+pub(crate) fn batch_writer<'a>(
+    emitter: &Emitter<'_, 'a>,
+    event: &EventLayout,
+    storage: Storage,
+    mode: Mode,
+) -> Stmt<'a> {
+    let ast = emitter.ast;
+    emitter.begin_function();
+    let declared = &emitter.schema.events[event.event];
+    let mut signature = vec![TypedName::new(Name::Fixed("Stream"), "Stream")];
+    signature.extend(parameters(&batch_parameters(emitter, event)));
+
+    let count = ast.fixed("Count");
+    let mut body = vec![when(ast.binary(BinOp::Le, count, ast.number(0)), vec![Stmt::Return(Vec::new())])];
+
+    let sized = is_sized(emitter.layout, event.node);
+    let tail_free = emitter.layout.tails(event.node).is_empty();
+    if sized || tail_free {
+        let raw_mark = Mark::of(emitter.layout, event.node);
+        let mark = if raw_mark == Mark::Unpadded { Mark::Unpadded } else { Mark::First };
+        let writer = Writer {
+            emitter,
+            overflow_arguments: Vec::new(),
+            overflow_call: OnceCell::new(),
+            event_name: &declared.name,
+            sender_level: mode.sender_level(),
+            reply: None,
+            mark,
+            sized,
+            delta: DeltaFields::of(emitter, event.node),
+        };
+        body.extend(writer.batch_argument_checks(event, count));
+        body.extend(writer.batch_sized_body(event, count));
+        emitter.hoist(&mut body);
+    } else {
+        let callee = match storage {
+            Storage::Tables => ast.field(ast.fixed("WRITERS"), &declared.name),
+            Storage::Locals => ast.name(writer_name(emitter, event)),
+        };
+        let index = emitter.temp('I');
+        let mut args = vec![ast.fixed("Stream")];
+        for field in &declared.fields {
+            args.push(ast.index(ast.name(Name::Field(&field.name)), ast.name(index)));
+        }
+        body.push(Stmt::For {
+            variable: index,
+            from: ast.number(1),
+            to: count,
+            body: vec![ast.run(ast.call(callee, args))],
+        });
+    }
+
+    let function = Function::new(Compile::Native, signature, Some("()".into()), body);
+    Stmt::Function { name: batch_writer_name(emitter, event), function }
 }
 
 /// The writer function of `event`.

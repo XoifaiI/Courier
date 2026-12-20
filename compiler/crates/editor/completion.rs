@@ -230,7 +230,7 @@ fn fitting_check(tokens: &[SpannedToken]) -> Option<AttributeName> {
     match base {
         BuiltInType::String => Some(AttributeName::Utf8),
         BuiltInType::F32 | BuiltInType::F64 => Some(AttributeName::Finite),
-        BuiltInType::Vector if !has_range => Some(AttributeName::Finite),
+        BuiltInType::Vector | BuiltInType::Vec2 if !has_range => Some(AttributeName::Finite),
         _ => None,
     }
 }
@@ -328,6 +328,7 @@ fn built_in_type_arguments(built_in: BuiltInType) -> Vec<Piece> {
         | BuiltInType::F32
         | BuiltInType::F64
         | BuiltInType::Vector
+        | BuiltInType::Vec2
         | BuiltInType::Instance
         | BuiltInType::Handle => Vec::new(),
         BuiltInType::Int => vec![value(0), Text(".."), value(100)],
@@ -402,6 +403,12 @@ fn built_in_type_items(typed: Option<&str>) -> Vec<CompletionItem> {
         "(min..max, step)",
         &ranged_vector,
         built_in_doc(BuiltInType::Vector),
+    ));
+    items.push(built_in_type_item(
+        BuiltInType::Vec2,
+        "(min..max, step)",
+        &ranged_vector,
+        built_in_doc(BuiltInType::Vec2),
     ));
     items
 }
@@ -566,12 +573,18 @@ mod tests {
         assert!(complete("event Hit from Server { A: map(u8, u8), ", 40).is_empty());
         assert!(complete("event Hit from Server { ", 24).is_empty());
         assert!(labels(&complete("enum E { A, B } ", 16)).contains(&"struct"));
-        assert_eq!(labels(&complete("event Hit from Server @", 23)), ["delta", "hot", "cold", "weight"]);
-        assert_eq!(labels(&complete("event Hit from Server { A: u8[] @", 33)), ["sorted", "distinct", "soa", "view"]);
+        assert_eq!(
+            labels(&complete("event Hit from Server @", 23)),
+            ["delta", "sync", "batch", "hot", "cold", "weight"]
+        );
+        assert_eq!(
+            labels(&complete("event Hit from Server { A: u8[] @", 33)),
+            ["sorted", "distinct", "soa", "deep", "view", "aligned"]
+        );
         let strings = "event Hit from Server { A: string(..8)[] @";
-        assert_eq!(labels(&complete(strings, 42)), ["sorted", "distinct", "soa", "view", "utf8"]);
+        assert_eq!(labels(&complete(strings, 42)), ["sorted", "distinct", "soa", "deep", "view", "aligned", "utf8"]);
         let floats = "event Hit from Server { A: u8, B: vector @";
-        assert_eq!(labels(&complete(floats, 42)), ["sorted", "distinct", "soa", "view", "finite"]);
+        assert_eq!(labels(&complete(floats, 42)), ["sorted", "distinct", "soa", "deep", "view", "aligned", "finite"]);
     }
 
     #[test]
@@ -587,7 +600,10 @@ mod tests {
             Position::new(0, 23),
         );
         let inserts: Vec<Option<&str>> = attributes.iter().map(|item| item.insert_text.as_deref()).collect();
-        assert_eq!(inserts, [Some("delta"), Some("hot"), Some("cold"), Some("weight($1)")]);
+        assert_eq!(
+            inserts,
+            [Some("delta"), Some("sync"), Some("batch"), Some("hot"), Some("cold"), Some("weight($1)")]
+        );
     }
 
     #[test]
@@ -642,7 +658,7 @@ mod tests {
         assert_eq!(labels(&complete("event Hit from Server { A: u8 ")), ["?", "[..N]", "[N]", "[]"]);
         assert_eq!(labels(&complete("event Hit from Server { A: int(0..9) ")), ["?", "[..N]", "[N]", "[]"]);
         let list = complete("event Hit from Server { A: u8[..4] ");
-        assert_eq!(labels(&list)[4..], ["@sorted", "@distinct", "@soa", "@view"]);
+        assert_eq!(labels(&list)[4..], ["@sorted", "@distinct", "@soa", "@deep", "@view", "@aligned"]);
         assert_eq!(labels(&complete("event Hit from Server { A: f32 "))[4..], ["@finite"]);
         assert_eq!(labels(&complete("event Hit from Server { A: vector(0..9, 1) ")).len(), 4, "a quantized vector");
         assert_eq!(labels(&complete("event Hit from Server { A: string[..4]? "))[4..], ["@utf8"]);

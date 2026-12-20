@@ -226,8 +226,10 @@ pub(crate) fn type_text(schema: &Schema, ty: TypeId) -> String {
         | Type::Int { .. }
         | Type::Float { .. }
         | Type::Vector { .. }
+        | Type::Vec2 { .. }
         | Type::Real { .. }
         | Type::RealVector
+        | Type::RealVec2
         | Type::Rotation { .. }
         | Type::Unit { .. }
         | Type::CFrame { .. }

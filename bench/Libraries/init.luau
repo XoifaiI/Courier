@@ -35,6 +35,8 @@ local ENTRIES: { [string]: Entry } = {
 	Blink = { Vendor = "blink", Generated = true },
 	BlinkBlox = { Vendor = "blinkblox", Generated = true },
 	Courier = { Vendor = "courier", Runtime = "Courier" },
+	Ion = { Vendor = "ion" },
+	IonAOT = { Vendor = "ionaot" },
 	NetRayCompile = { Vendor = "netraycompile", Generated = true },
 	QuickNet = { Vendor = "quicknet" },
 	Satset = { Vendor = "satset" },

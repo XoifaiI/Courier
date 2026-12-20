@@ -12,7 +12,7 @@ use super::read::Reader;
 use crate::codegen::emitter::Emitter;
 use crate::luau::builtins::{ABS, UTF8_LEN};
 use crate::luau::{Ast, BinOp, Block, Branch, Expr, ExprId, Stmt, local, when};
-use crate::schema::{Field, FieldChecks, Type, TypeId, UNION_TAG};
+use crate::schema::{Field, FieldChecks, StructId, Type, TypeId, UNION_TAG};
 
 /// The smallest magnitude an f32 rounds to infinity: halfway between the largest f32 and 2^128.
 const F32_LIMIT: f64 = 340_282_356_779_733_661_637_539_395_458_142_568_448.0;
@@ -82,12 +82,7 @@ impl<'a> Walk<'_, '_, 'a> {
             }
             Type::Array { element, form, .. } if form.columns => {
                 let Type::Struct(id) = *schema.ty(element) else { panic!("a @soa list holds structs") };
-                for field in &schema.structure(id).fields {
-                    if schema.is_checked(field) {
-                        let column = ast.field(value, &field.name);
-                        self.items(field.ty, field.checks, column, &format!("{place}[].{}", field.name), out);
-                    }
-                }
+                self.check_columns(id, form.deep, value, &format!("{place}[]"), out);
             }
             Type::Array { element, .. } => self.items(element, checks, value, &format!("{place}[]"), out),
             Type::Map { value: entry, .. } => {
@@ -127,12 +122,21 @@ impl<'a> Walk<'_, '_, 'a> {
                 let finite = ast.binary(BinOp::And, ast.binary(BinOp::And, x, y), z);
                 out.push(when(ast.not(finite), (self.on_failure)(Failure::NotFinite, place)));
             }
+            Type::RealVec2 if checks.finite => {
+                let limit = ast.number(F32_LIMIT);
+                let x = below(ast, ast.field(value, "X"), limit);
+                let y = below(ast, ast.field(value, "Y"), limit);
+                let finite = ast.binary(BinOp::And, x, y);
+                out.push(when(ast.not(finite), (self.on_failure)(Failure::NotFinite, place)));
+            }
             Type::Bool
             | Type::Int { .. }
             | Type::Float { .. }
             | Type::Vector { .. }
+            | Type::Vec2 { .. }
             | Type::Real { .. }
             | Type::RealVector
+            | Type::RealVec2
             | Type::Rotation { .. }
             | Type::Unit { .. }
             | Type::CFrame { .. }
@@ -158,6 +162,22 @@ impl<'a> Walk<'_, '_, 'a> {
         self.value(element, checks, ast.name(item), place, &mut tests);
         block.push(Stmt::For { variable: position, from: ast.number(1), to: ast.length(list), body: tests });
         out.push(if block.len() == 1 { block.remove(0) } else { Stmt::Do(block) });
+    }
+
+    /// Tests the checked fields of a `@soa` (and `@soa @deep`) struct's columns.
+    fn check_columns(&self, id: StructId, deep: bool, value: ExprId, place: &str, out: &mut Block<'a>) {
+        let (schema, ast) = (self.emitter.schema, self.emitter.ast);
+        for field in &schema.structure(id).fields {
+            if !schema.is_checked(field) {
+                continue;
+            }
+            let column = ast.field(value, &field.name);
+            let field_place = format!("{place}.{}", field.name);
+            match *schema.ty(field.ty) {
+                Type::Struct(nested) if deep => self.check_columns(nested, true, column, &field_place, out),
+                _ => self.items(field.ty, field.checks, column, &field_place, out),
+            }
+        }
     }
 
     /// Tests the checked ones of `fields`, the fields of the struct or variant `value`.

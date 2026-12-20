@@ -389,13 +389,14 @@ impl<'a> Builder<'a> {
         let schema = self.schema;
         match *schema.ty(ty) {
             Type::Real { wide: false } => 32,
-            Type::Real { wide: true } => 64,
+            Type::Real { wide: true } | Type::RealVec2 => 64,
             Type::RealVector => 96,
             Type::Struct(id) => schema.structure(id).fields.iter().map(|field| self.float_bits(field.ty)).sum(),
             Type::Bool
             | Type::Int { .. }
             | Type::Float { .. }
             | Type::Vector { .. }
+            | Type::Vec2 { .. }
             | Type::Rotation { .. }
             | Type::Unit { .. }
             | Type::CFrame { .. }
@@ -478,6 +479,24 @@ impl<'a> Builder<'a> {
         self.axes(Encoding::Float { min, step, steps }, steps, path)
     }
 
+    /// A 2D vector's two axes (`X`, `Y`), kept together on the wire.
+    fn axes2(&mut self, encoding: Encoding, max: u64, path: PathId) -> Result<[LeafSlot; 2], LayoutFailure> {
+        let first = self.current().leaves.len();
+        let mut axes = [LeafSlot(0); 2];
+        for (slot, axis) in axes.iter_mut().zip(["X", "Y"]) {
+            let axis_path = self.path(Some(path), Some(axis));
+            *slot = self.leaf(LeafKind::Value(encoding), max, axis_path)?;
+        }
+        self.current().vectors.push(first..first + 2);
+        Ok(axes)
+    }
+
+    /// The axes of a quantized 2D vector (`vec2`).
+    fn quantized_axes2(&mut self, min: f64, max: f64, step: f64, path: PathId) -> Result<[LeafSlot; 2], LayoutFailure> {
+        let steps = float_steps(min, max, step);
+        self.axes2(Encoding::Float { min, step, steps }, steps, path)
+    }
+
     /// A map's key or value, as a node of its own.
     fn entry(&mut self, ty: TypeId, label: &'a str) -> Result<NodeId, LayoutFailure> {
         self.trail.push(Some(label));
@@ -555,7 +574,11 @@ impl<'a> Builder<'a> {
                 let axes = self.quantized_axes(min, max, step, path)?;
                 Ok(self.shape(Shape::Vector(axes)))
             }
-            Type::Real { .. } | Type::RealVector if self.align_floats => self.aligned(ty, path),
+            &Type::Vec2 { min, max, step } => {
+                let axes = self.quantized_axes2(min, max, step, path)?;
+                Ok(self.shape(Shape::Vec2(axes)))
+            }
+            Type::Real { .. } | Type::RealVector | Type::RealVec2 if self.align_floats => self.aligned(ty, path),
             Type::Real { wide: false } => value_leaf(self, Encoding::F32, u64::from(u32::MAX)),
             // The low word, then the high word, whose leaf stands for the whole value.
             Type::Real { wide: true } => {
@@ -566,6 +589,10 @@ impl<'a> Builder<'a> {
             Type::RealVector => {
                 let axes = self.axes(Encoding::F32, u64::from(u32::MAX), path)?;
                 Ok(self.shape(Shape::Vector(axes)))
+            }
+            Type::RealVec2 => {
+                let axes = self.axes2(Encoding::F32, u64::from(u32::MAX), path)?;
+                Ok(self.shape(Shape::Vec2(axes)))
             }
             &Type::Map { key, value, bounds } => self.map(key, value, bounds, path),
             &Type::Rotation { degrees } => self.rotation(degrees, None, path),
@@ -606,8 +633,10 @@ impl<'a> Builder<'a> {
             | Type::Int { .. }
             | Type::Float { .. }
             | Type::Vector { .. }
+            | Type::Vec2 { .. }
             | Type::Real { .. }
             | Type::RealVector
+            | Type::RealVec2
             | Type::Rotation { .. }
             | Type::Unit { .. }
             | Type::CFrame { .. }
@@ -670,25 +699,38 @@ impl<'a> Builder<'a> {
             };
             self.add_min_bits(bits)?;
         }
-        let padded = chunk.is_none() && !form.sorted && !form.view && self.is_padded(count, node);
+        if form.aligned && !self.can_pad(count, node) {
+            return Err(self.fail(LayoutError::AlignedElement));
+        }
+        let padded = chunk.is_none() && !form.sorted && !form.view && (form.aligned || self.is_padded(count, node));
         Ok(self.tail(Tail::Array { path, count, element: node, chunk, padded, form }))
     }
 
-    /// Whether a list of `element`s is padded. The caller has ruled out a chunked, sorted or view
-    /// list. The list must be outside a map and hold items of whole bytes, or bools packed a byte
-    /// at a time. It must also either reach `MIN_PADDED_BITS` or hold floats.
-    fn is_padded(&self, count: Count, element: NodeId) -> bool {
+    /// Whether a list of `element`s satisfies the structural requirements for padding: outside a
+    /// map, holding fixed-size tail-free items of whole bytes (or bools packed 8 to a byte).
+    fn can_pad(&self, count: Count, element: NodeId) -> bool {
         let layout = &self.layout;
         let element_bits = u64::from(layout.node(element).min_bits);
         let whole_bytes = element_bits > 0
             && layout.tails(element).is_empty()
             && (element_bits.is_multiple_of(8) || layout.packs_bools(count, element));
+        self.may_pad && whole_bytes
+    }
+
+    /// Whether a list of `element`s is auto-padded. The caller has ruled out a chunked, sorted or
+    /// view list. It must satisfy `can_pad` and either reach `MIN_PADDED_BITS` or hold floats.
+    fn is_padded(&self, count: Count, element: NodeId) -> bool {
+        if !self.can_pad(count, element) {
+            return false;
+        }
+        let layout = &self.layout;
+        let element_bits = u64::from(layout.node(element).min_bits);
         let floats = layout
             .leaves(element)
             .iter()
             .any(|leaf| matches!(leaf.kind, LeafKind::Value(Encoding::F32 | Encoding::F64 { .. })));
         let long = count.max().is_none_or(|max| u64::from(max) * element_bits >= MIN_PADDED_BITS);
-        self.may_pad && whole_bytes && (long || floats)
+        long || floats
     }
 
     /// A map: its count, then a node per key and per value. Nothing inside a map is padded.

@@ -39,7 +39,7 @@
 			"patterns": [
 				{
 					"name": "support.type.primitive.courier",
-					"match": "\\b(bool|[ui][0-9]+|int|float|f32|f64|vector|rotation|cframe|unit|string|ascii|buffer|map)\\b"
+					"match": "\\b(bool|[ui][0-9]+|int|float|f32|f64|vector|vec2|rotation|cframe|unit|string|ascii|buffer|map)\\b"
 				},
 				{
 					"name": "support.class.courier",

@@ -1,8 +1,13 @@
 local function UnpackAscii(Source: buffer, At: number, Length: number): string
+	if Length == 0 then
+		return ""
+	end
 	local Scratch = ASCII_SCRATCH
-	if buffer.len(Scratch) < Length + 8 then
-		Scratch = buffer.create(math.max(Length + 8, buffer.len(Scratch) * 2))
+	if ASCII_SCRATCH_LEN < Length + 8 then
+		local Size = math.max(Length + 8, ASCII_SCRATCH_LEN * 2)
+		Scratch = buffer.create(Size)
 		ASCII_SCRATCH = Scratch
+		ASCII_SCRATCH_LEN = Size
 	end
 	local Out = 0
 	for _ = 1, bit32.rshift(Length + 7, 3) do

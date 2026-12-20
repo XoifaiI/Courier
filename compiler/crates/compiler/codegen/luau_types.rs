@@ -3,7 +3,7 @@
 
 use super::options::Mode;
 use crate::luau::{Name, TypedName};
-use crate::schema::{Event, Field, Role, Schema, Side, Type, TypeId, UNION_TAG, Union};
+use crate::schema::{Event, Field, Role, Schema, Side, StructId, Type, TypeId, UNION_TAG, Union};
 
 /// The fields of a view (`@view`) that its receiver gets, and the name of `Read`'s parameter. A
 /// view's type is built here (`luau_type`) and its value in `message/view.rs`.
@@ -60,12 +60,30 @@ pub(crate) fn union_body(schema: &Schema, declared: &Union, perspective: Perspec
     variants.join(" | ")
 }
 
+/// The Luau type of a `@soa` struct of lists (recursing into nested structs when `deep`).
+fn columns_type(schema: &Schema, id: StructId, deep: bool, perspective: Perspective) -> String {
+    let columns: Vec<String> = schema
+        .structure(id)
+        .fields
+        .iter()
+        .map(|field| match schema.ty(field.ty) {
+            Type::Struct(nested) if deep => {
+                format!("{}: {}", field.name, columns_type(schema, *nested, true, perspective))
+            }
+            _ => format!("{}: {{ {} }}", field.name, luau_type(schema, field.ty, perspective)),
+        })
+        .collect();
+    format!("{{ {} }}", columns.join(", "))
+}
+
 /// The Luau type of a schema type, as `perspective` sees it.
 pub(crate) fn luau_type(schema: &Schema, ty: TypeId, perspective: Perspective) -> String {
     match schema.ty(ty) {
         Type::Bool => "boolean".to_string(),
         Type::Int { .. } | Type::Float { .. } | Type::Real { .. } => "number".to_string(),
-        Type::Vector { .. } | Type::RealVector | Type::Unit { .. } => "Vector3".to_string(),
+        Type::Vector { .. } | Type::Vec2 { .. } | Type::RealVector | Type::RealVec2 | Type::Unit { .. } => {
+            "Vector3".to_string()
+        }
         Type::Rotation { .. } | Type::CFrame { .. } => "CFrame".to_string(),
         Type::Enum(id) => schema.enumeration(*id).name.to_string(),
         Type::Struct(id) => {
@@ -107,16 +125,10 @@ pub(crate) fn luau_type(schema: &Schema, ty: TypeId, perspective: Perspective) -
             };
             format!("{{ {VIEW_COUNT}: number, {VIEW_READ}: ({VIEW_INDEX}: number) -> {item} }}")
         }
-        // A struct of lists, each of a field's values. Its fields hold no nil.
+        // A struct of lists, each of a field's values (and nested structs of lists with `@deep`).
         Type::Array { element, form, .. } if form.columns => {
             let Type::Struct(id) = schema.ty(*element) else { panic!("a list held as columns holds structs") };
-            let columns: Vec<String> = schema
-                .structure(*id)
-                .fields
-                .iter()
-                .map(|field| format!("{}: {{ {} }}", field.name, luau_type(schema, field.ty, perspective)))
-                .collect();
-            format!("{{ {} }}", columns.join(", "))
+            columns_type(schema, *id, form.deep, perspective)
         }
         Type::Array { element, .. } => format!("{{ {} }}", non_nil_type(schema, *element, perspective)),
         Type::Map { key, value, .. } => {

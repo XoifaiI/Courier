@@ -1,14 +1,75 @@
 //! Packed lists: items of a few bits each, added to a word accumulator one after another
 //! instead of each written over the bytes at the cursor.
 
+use super::CARRY;
 use super::accumulator::Accumulator;
 use super::arrays::{Items, has_fixed_head};
 use super::values::Stores;
 use super::write::{Context, WriteLocals, Writer, local_number};
 use crate::codegen::emitter::Binding;
 use crate::codegen::pieces::Piece;
-use crate::layout::{BytesKind, Count, MAX_ADDED_BITS, NodeId, Tail};
-use crate::luau::{Block, ExprId, Name, Stmt, assign, decrease, increase, local, when};
+use crate::layout::{BytesKind, Count, Encoding, LeafKind, MAX_ADDED_BITS, NodeId, Tail};
+use crate::luau::builtins::{BAND, FLOOR, LSHIFT, READU8, RSHIFT, WRITEU8, WRITEU16, WRITEU32};
+use crate::luau::{Ast, Block, ExprId, Name, Stmt, assign, decrease, increase, local, when};
+
+/// Greatest common divisor of `a` and `b`.
+const fn gcd(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+/// Emits the statements that write a byte-aligned `total_bits` (8, 16, 24, 32, 40, 48, or 56)
+/// packed across `w0` (low 32 bits) and optional `w1` (upper bits) at byte `byte` with
+/// loop-invariant shift multiplier `p` and bit-carry `carry`, advancing `byte` by `total_bits / 8`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn write_byte_stride_step<'a>(
+    ast: &Ast<'a>,
+    stream: ExprId,
+    byte: Name<'a>,
+    p: Name<'a>,
+    carry: Name<'a>,
+    w0: ExprId,
+    w1: Option<ExprId>,
+    total_bits: u32,
+    m0: Name<'a>,
+    m1: Name<'a>,
+) -> Block<'a> {
+    debug_assert!(total_bits.is_multiple_of(8) && (8..=56).contains(&total_bits));
+    let bytes = total_bits / 8;
+    let mut out = Vec::new();
+    let scaled0 = ast.add(ast.mul(w0, ast.name(p)), ast.name(carry));
+    out.push(local(m0, scaled0));
+    if total_bits <= 32 {
+        let write = match bytes {
+            1 => WRITEU8,
+            2 => WRITEU16,
+            _ => WRITEU32,
+        };
+        out.push(ast.run(ast.invoke(write, [stream, ast.name(byte), ast.name(m0)])));
+        let shift_down = 1.0 / (1u64 << total_bits) as f64;
+        out.push(assign(ast.name(carry), ast.invoke(FLOOR, [ast.mul(ast.name(m0), ast.number(shift_down))])));
+    } else {
+        out.push(ast.run(ast.invoke(WRITEU32, [stream, ast.name(byte), ast.name(m0)])));
+        let rem_bits = total_bits - 32;
+        let low_carry = ast.invoke(FLOOR, [ast.mul(ast.name(m0), ast.number(CARRY))]);
+        let w1 = w1.expect("total_bits > 32 requires w1");
+        out.push(local(m1, ast.add(ast.mul(w1, ast.name(p)), low_carry)));
+        let write = match rem_bits {
+            8 => WRITEU8,
+            16 => WRITEU16,
+            _ => WRITEU32,
+        };
+        out.push(ast.run(ast.invoke(write, [stream, ast.add(ast.name(byte), ast.number(4)), ast.name(m1)])));
+        let shift_down = 1.0 / (1u64 << rem_bits) as f64;
+        out.push(assign(ast.name(carry), ast.invoke(FLOOR, [ast.mul(ast.name(m1), ast.number(shift_down))])));
+    }
+    out.push(increase(ast.name(byte), ast.number(bytes)));
+    out
+}
 
 /// One of the nodes side by side in a packed item, such as a map entry's key, and where it is
 /// written.
@@ -89,8 +150,12 @@ impl<'a> Writer<'_, '_, 'a> {
             && nodes.iter().all(|node| layout.groups(*node).is_empty() && has_fixed_head(layout, *node))
     }
 
-    /// A list of items with no tails, each added to the word accumulator in turn.
-    pub(super) fn write_packed(&self, element: NodeId, items: &Items<'a>, context: Context) -> Block<'a> {
+    /// A list of items with no tails, written via a branchless byte-stride unroll when
+    /// `k = 8 / gcd(bits, 8)` fits in `2..=4` items (`<= 56` bits), or else via `Accumulator`.
+    pub(super) fn write_packed(&self, element: NodeId, count: Count, items: &Items<'a>, context: Context) -> Block<'a> {
+        if let Some(block) = self.write_packed_by_bytes(element, count, items, context) {
+            return block;
+        }
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let bits = emitter.layout.node(element).bits;
         let word = Accumulator::new(self);
@@ -107,6 +172,127 @@ impl<'a> Writer<'_, '_, 'a> {
         block.push(Stmt::For { variable: items.position, from: ast.number(1), to: items.total, body });
         block.push(word.close(self));
         vec![Stmt::Do(block), increase(self.cursor(), ast.mul(items.total, ast.number(bits)))]
+    }
+
+    /// Branchless byte-stride unroll for single-leaf tail-free packed lists where
+    /// `k = 8 / gcd(bits, 8)` is in `2..=4` and `k * bits <= 56` (e.g. 14-bit heights: 4 items =
+    /// 7 exact bytes, eliminating the per-item `if 32 <= F` branch misprediction).
+    fn write_packed_by_bytes(
+        &self,
+        element: NodeId,
+        count: Count,
+        items: &Items<'a>,
+        context: Context,
+    ) -> Option<Block<'a>> {
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let layout = emitter.layout;
+        let bits = layout.node(element).bits;
+        let k = 8 / gcd(bits, 8);
+        let total_bits = k * bits;
+        if !(2..=4).contains(&k) || total_bits > 56 || !layout.groups(element).is_empty() {
+            return None;
+        }
+        let [leaf] = layout.leaves(element) else { return None };
+        if !leaf.is_placed()
+            || leaf.bits() != bits
+            || leaf.is_flag()
+            || matches!(leaf.kind, LeafKind::Value(Encoding::F32 | Encoding::F64 { .. } | Encoding::Enum { .. }))
+        {
+            return None;
+        }
+        let LeafKind::Value(encoding) = leaf.kind else { return None };
+        let (groups, has_tail) = match count {
+            Count::Fixed(fixed) if fixed >= k => (ast.number(fixed / k), !fixed.is_multiple_of(k)),
+            Count::Fixed(_) => return None,
+            _ => (ast.floor_div(items.total, ast.number(k)), true),
+        };
+        let byte = emitter.temp('B');
+        let p = emitter.temp('P');
+        let carry = emitter.temp('Q');
+        let group_idx = emitter.temp('G');
+        let m0 = emitter.temp('T');
+        let m1 = emitter.temp('T');
+        let list_expr = emitter.read(items.path);
+
+        let mut body = Vec::new();
+        let mut vals = Vec::with_capacity(k as usize);
+        let base_pos = ast.mul(ast.name(group_idx), ast.number(k));
+        for j in 0..k {
+            let back = k - 1 - j;
+            let idx = if back == 0 { base_pos } else { ast.sub(base_pos, ast.number(back)) };
+            let raw_item = ast.index(list_expr, idx);
+            let stored = match encoding {
+                Encoding::Int { min, span, wraps } => self.stored_int(min, span, wraps, raw_item),
+                Encoding::Float { min, step, steps } => self.stored_float(min, step, steps, raw_item),
+                _ => return None,
+            };
+            let v = emitter.temp('V');
+            body.push(local_number(v, stored));
+            vals.push(v);
+        }
+        let mut w0_terms = Vec::new();
+        let mut w1_terms = Vec::new();
+        for (j, &v) in vals.iter().enumerate() {
+            let off = j as u32 * bits;
+            if off + bits <= 32 {
+                let term = if off == 0 { ast.name(v) } else { ast.mul(ast.name(v), ast.number(power_of_two(off))) };
+                w0_terms.push(term);
+            } else if off < 32 {
+                w0_terms.push(ast.invoke(LSHIFT, [ast.name(v), ast.number(off)]));
+                w1_terms.push(ast.invoke(RSHIFT, [ast.name(v), ast.number(32 - off)]));
+            } else {
+                let hi_off = off - 32;
+                let term =
+                    if hi_off == 0 { ast.name(v) } else { ast.mul(ast.name(v), ast.number(power_of_two(hi_off))) };
+                w1_terms.push(term);
+            }
+        }
+        let w0 = ast.sum(w0_terms);
+        let w1 = if w1_terms.is_empty() { None } else { Some(ast.sum(w1_terms)) };
+        body.extend(write_byte_stride_step(ast, self.stream(), byte, p, carry, w0, w1, total_bits, m0, m1));
+
+        let shift = ast.invoke(BAND, [self.cursor(), ast.number(7)]);
+        let block = vec![
+            local(byte, ast.floor_div(self.cursor(), ast.number(8))),
+            local(p, ast.invoke(LSHIFT, [ast.number(1), shift])),
+            local(
+                carry,
+                ast.invoke(
+                    BAND,
+                    [ast.invoke(READU8, [self.stream(), ast.name(byte)]), ast.sub(ast.name(p), ast.number(1))],
+                ),
+            ),
+            Stmt::For { variable: group_idx, from: ast.number(1), to: groups, body },
+            ast.run(ast.invoke(WRITEU8, [self.stream(), ast.name(byte), ast.name(carry)])),
+        ];
+        let done_items = ast.mul(groups, ast.number(k));
+        let mut out = vec![Stmt::Do(block), increase(self.cursor(), ast.mul(done_items, ast.number(bits)))];
+        if has_tail {
+            let word = Accumulator::new(self);
+            let mut tail_body = vec![items.fetch(self)];
+            tail_body.extend(emitter.scope(layout.node(element).base, || {
+                let locals = WriteLocals::new(emitter, element);
+                let mut inner = self.early_values(element, &locals, context);
+                inner.extend(self.store_leaves(element, &locals, context, Stores::ALL));
+                let value = self.word_values(element, &locals, None).swap_remove(0);
+                inner.extend(word.add(self, value, ast.number(power_of_two(bits)), ast.number(bits)));
+                inner
+            }));
+            let mut tail_block = word.open(self);
+            tail_block.push(Stmt::For {
+                variable: items.position,
+                from: ast.add(done_items, ast.number(1)),
+                to: items.total,
+                body: tail_body,
+            });
+            tail_block.push(word.close(self));
+            let rem_items = ast.sub(items.total, done_items);
+            out.push(when(
+                ast.gt(rem_items, ast.number(0)),
+                vec![Stmt::Do(tail_block), increase(self.cursor(), ast.mul(rem_items, ast.number(bits)))],
+            ));
+        }
+        Some(out)
     }
 
     /// A node's strings and buffers in a packed item.

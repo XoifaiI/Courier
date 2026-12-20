@@ -18,8 +18,8 @@ pub(super) struct UnitChecks {
     declaration_spans: HashMap<Declaration, Span>,
     /// Each unreliable event's index in `schema.events`, and where it was declared.
     unreliable_events: Vec<(usize, Span)>,
-    /// The struct of each `@soa` list, and where the attribute was written.
-    column_structs: Vec<(StructId, Span)>,
+    /// The struct of each `@soa` list, whether `@deep` was written, and where the attribute was written.
+    column_structs: Vec<(StructId, bool, Span)>,
     /// The item type of each `@view` list, and where the attribute was written.
     view_lists: Vec<(TypeId, Span)>,
     /// Each delta event's index in `schema.events`, and where `@delta` was written.
@@ -35,8 +35,8 @@ impl UnitChecks {
         self.unreliable_events.push((index, span));
     }
 
-    pub(super) fn column_struct(&mut self, id: StructId, span: Span) {
-        self.column_structs.push((id, span));
+    pub(super) fn column_struct(&mut self, id: StructId, deep: bool, span: Span) {
+        self.column_structs.push((id, deep, span));
     }
 
     pub(super) fn view_list(&mut self, element: TypeId, span: Span) {
@@ -89,11 +89,11 @@ impl UnitChecks {
     }
 
     /// A list held as a struct of lists finds its length in its first field's list, and each
-    /// field's list must be as long, so none may hold a nil. A struct always has a field.
+    /// field's list must be as long, so none may hold a nil. With `@deep`, nested structs are
+    /// split into columns too, so their fields may not hold nil either. A struct always has a field.
     fn column_structs_hold_no_nil(&self, schema: &Schema) -> Result<(), SchemaFailure> {
-        for &(id, span) in &self.column_structs {
-            let fields = &schema.structure(id).fields;
-            if fields.iter().any(|field| matches!(schema.ty(field.ty), Type::Optional(_) | Type::Instance { .. })) {
+        for &(id, deep, span) in &self.column_structs {
+            if struct_has_nil_field(schema, id, deep) {
                 return Err(SchemaError::ColumnElements.at(span));
             }
         }
@@ -119,6 +119,15 @@ impl UnitChecks {
         }
         Ok(())
     }
+}
+
+/// Whether any field of struct `id` (and nested structs when `deep`) may hold nil.
+fn struct_has_nil_field(schema: &Schema, id: StructId, deep: bool) -> bool {
+    schema.structure(id).fields.iter().any(|field| match schema.ty(field.ty) {
+        Type::Optional(_) | Type::Instance { .. } => true,
+        Type::Struct(nested) if deep => struct_has_nil_field(schema, *nested, true),
+        _ => false,
+    })
 }
 
 /// The types of a declaration's fields, every variant's for a union.
@@ -147,8 +156,10 @@ fn type_holds(schema: &Schema, ty: TypeId, target: Declaration, seen: &mut Vec<D
         | Type::Int { .. }
         | Type::Float { .. }
         | Type::Vector { .. }
+        | Type::Vec2 { .. }
         | Type::Real { .. }
         | Type::RealVector
+        | Type::RealVec2
         | Type::Rotation { .. }
         | Type::Unit { .. }
         | Type::CFrame { .. }

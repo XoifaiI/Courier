@@ -33,6 +33,12 @@ impl Schema<'_> {
             if event.is_delta() {
                 write!(out, " @{}", AttributeName::Delta)?;
             }
+            if event.sync {
+                write!(out, " @{}", AttributeName::Sync)?;
+            }
+            if event.batch {
+                write!(out, " @{}", AttributeName::Batch)?;
+            }
             out.push(' ');
             self.write_fields(out, &event.fields)?;
             out.push('\n');
@@ -118,8 +124,14 @@ impl Schema<'_> {
             if form.columns {
                 write!(out, " @{}", AttributeName::Soa)?;
             }
+            if form.deep {
+                write!(out, " @{}", AttributeName::Deep)?;
+            }
             if form.view {
                 write!(out, " @{}", AttributeName::View)?;
+            }
+            if form.aligned {
+                write!(out, " @{}", AttributeName::Aligned)?;
             }
         }
         Ok(())
@@ -134,9 +146,11 @@ impl Schema<'_> {
             Type::Int { min, max, wraps: false } => write!(out, "{}({min}..{max})", BuiltInType::Int)?,
             Type::Float { min, max, step } => write!(out, "{}({min}..{max}, {step})", BuiltInType::Float)?,
             Type::Vector { min, max, step } => write!(out, "{}({min}..{max}, {step})", BuiltInType::Vector)?,
+            Type::Vec2 { min, max, step } => write!(out, "{}({min}..{max}, {step})", BuiltInType::Vec2)?,
             Type::Real { wide: true } => write!(out, "{}", BuiltInType::F64)?,
             Type::Real { wide: false } => write!(out, "{}", BuiltInType::F32)?,
             Type::RealVector => write!(out, "{}", BuiltInType::Vector)?,
+            Type::RealVec2 => write!(out, "{}", BuiltInType::Vec2)?,
             Type::Map { key, value, bounds } => {
                 write!(out, "{}(", BuiltInType::Map)?;
                 self.write_type(out, *key)?;
@@ -222,7 +236,7 @@ union Shape { Circle { Radius: float(0..100, 0.5) }, Nothing }
 event Inventory from Server { Owner: u32, Pos: Vec, Items: Vec[..4], Label: string(2..24), Data: buffer?, Tags: Kind[3] }
 event Draw from Client unreliable { Main: Shape, Mood: Kind?, Spin: rotation(0.5), At: cframe(-10..10, 0.5, 2) }
 event Picks from Client @hot { Ids: u16[..12] @sorted @distinct, Names: string[]? @distinct, Aim: unit(0.25), Moves: Vec[..9]? @soa, Seen: u8[..9] @view }
-event Rare from Server unreliable @weight(0.5) { Code: u8, Tag: ascii(..16) }
+event Rare from Server unreliable @weight(0.5) @sync @batch { Code: u8, Tag: ascii(..16), Ids: u32[..4] @aligned, Pos2: vec2, Grid2: vec2(-10..10, 0.5), Deep: Vec[..4] @soa @deep }
 event State from Server @hot @delta { Health: u8, At: vector, Name: string?, Items: u8[] }
 event Chat from Client { Text: string(..200) @utf8, Lines: string[..4]? @distinct @utf8, Aim: vector @finite, Powers: f64[..3] @finite }
 function Buy from Client { Item: int(-5..900), Part: Instance(BasePart) } -> { Granted: bool }

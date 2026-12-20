@@ -44,6 +44,8 @@ pub enum LayoutError {
         "a view's items must have a fixed size: no strings, ascii, buffers, lists, maps, optionals, unions or Instances"
     )]
     ViewElement,
+    #[error("an aligned list must sit outside a map and hold fixed-size items of whole bytes (or bools)")]
+    AlignedElement,
     #[error("takes more than {} MiB at the least: shorten its fixed lists", MAX_MIN_BITS / (8 << 20))]
     TooLarge,
 }

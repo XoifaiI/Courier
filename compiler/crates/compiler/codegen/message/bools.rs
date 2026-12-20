@@ -4,10 +4,9 @@ use super::HeadCheck;
 use super::accumulator::Accumulator;
 use super::read::{ReadContext, Reader, Start};
 use super::write::{Writer, local_number};
-use crate::codegen::pieces::Piece;
 use crate::layout::{BOOLS_PER_BYTE, NodeId};
-use crate::luau::builtins::{BAND, BTEST, READU8, READU32, RSHIFT, TABLE_CREATE, TABLE_MOVE, WRITEU8};
-use crate::luau::{Block, ExprId, Name, Stmt, assign, increase, local, when, when_else};
+use crate::luau::builtins::{BAND, BTEST, READU8, READU32, RSHIFT, TABLE_CREATE, WRITEU8};
+use crate::luau::{Block, ExprId, Name, Stmt, assign, increase, local, when};
 
 impl<'a> Writer<'_, '_, 'a> {
     /// The byte of bools `8 * step - 7` to `8 * step`, in the local `byte_value`.
@@ -82,8 +81,7 @@ impl<'a> Writer<'_, '_, 'a> {
 }
 
 impl<'a> Reader<'_, '_, 'a> {
-    /// Reads whole bytes of bools, by the `BOOL_ROWS` table when the module's timing at load
-    /// chose it (`Piece::BoolRows`) and else bit by bit, then the few left over one at a time.
+    /// Reads whole bytes of bools bit by bit, then the few left over one at a time.
     pub(super) fn read_bool_bytes(
         &self,
         context: ReadContext<'a>,
@@ -114,23 +112,11 @@ impl<'a> Reader<'_, '_, 'a> {
             let target = ast.index(ast.name(list), ast.minus(ast.name(end), f64::from(BOOLS_PER_BYTE - 1 - bit)));
             body.push(assign(target, ast.invoke(BTEST, [ast.name(bits), ast.hex(1 << bit)])));
         }
-        let rows = emitter.temp('R');
-        // A byte read at any bit has the bits above it too.
-        let row_byte = if context.start.is_aligned() { byte } else { ast.invoke(BAND, [byte, ast.hex(0xFF)]) };
-        let first = ast.minus(ast.mul(ast.name(position), ast.number(BOOLS_PER_BYTE)), f64::from(BOOLS_PER_BYTE - 1));
-        let copy = ast.invoke(
-            TABLE_MOVE,
-            [ast.index(ast.name(rows), row_byte), ast.number(1), ast.number(BOOLS_PER_BYTE), first, ast.name(list)],
-        );
-        let by_rows =
-            vec![Stmt::For { variable: position, from: ast.number(1), to: ast.name(bytes), body: vec![ast.run(copy)] }];
-        let by_bits = vec![Stmt::For { variable: position, from: ast.number(1), to: ast.name(bytes), body }];
         let mut walk = vec![local(base, ast.sub(self.cursor_byte(), ast.number(1)))];
         if !context.start.is_aligned() {
             walk.push(local(shift, ast.invoke(BAND, [self.cursor(), ast.number(7)])));
         }
-        walk.push(local(rows, emitter.piece(Piece::BoolRows)));
-        walk.push(when_else(ast.name(rows), by_rows, by_bits));
+        walk.push(Stmt::For { variable: position, from: ast.number(1), to: ast.name(bytes), body });
         out.push(Stmt::Do(walk));
         let whole = ast.mul(ast.name(bytes), ast.number(BOOLS_PER_BYTE));
         out.push(increase(self.cursor(), whole));

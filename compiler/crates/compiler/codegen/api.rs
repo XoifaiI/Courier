@@ -5,7 +5,7 @@ use super::emitter::Emitter;
 use super::luau_types::{
     Perspective, Typed, arguments, call_type, function_type, handler_type, luau_type, parameters, returns, typed_fields,
 };
-use super::message::{deliver_function, writer, writer_name};
+use super::message::{batch_parameters, batch_writer, batch_writer_name, deliver_function, writer, writer_name};
 use super::options::{Mode, Storage, Target};
 use super::pieces::{Piece, stream_position};
 use crate::layout::{EventLayout, Remote};
@@ -45,6 +45,14 @@ impl Audience {
             Audience::All => "FireAll",
             Audience::Except => "FireExcept",
             Audience::List => "FireList",
+        }
+    }
+
+    fn batch_method(self) -> &'static str {
+        match self {
+            Audience::All => "FireAllBatch",
+            Audience::Except => "FireExceptBatch",
+            Audience::List => "FireListBatch",
         }
     }
 }
@@ -161,6 +169,14 @@ impl<'a> Api<'_, '_, 'a> {
         let mut all = vec![stream];
         all.extend(arguments);
         ast.run(ast.call(ast.name(writer_name(self.emitter, event)), all))
+    }
+
+    fn write_batch_call(&self, event: &EventLayout, stream: ExprId) -> Stmt<'a> {
+        let ast = self.emitter.ast;
+        let fields = &self.emitter.schema.events[event.event].fields;
+        let mut all = vec![stream, ast.fixed("Count")];
+        all.extend(self.names(fields));
+        ast.run(ast.call(ast.name(batch_writer_name(self.emitter, event)), all))
     }
 
     /// The remote the event's messages go out on.
@@ -334,22 +350,58 @@ impl<'a> Api<'_, '_, 'a> {
         body
     }
 
-    /// `Fire` to one player, `FireAll`, `FireExcept` and `FireList`.
+    /// Writes a batch of the event to the local `Streams`, one player's streams.
+    fn write_batch_to_streams(&self, event: &EventLayout) -> Stmt<'a> {
+        let stream = self.player_stream(self.emitter.ast.fixed("Streams"), self.remote(event));
+        self.write_batch_call(event, stream)
+    }
+
+    /// The body of `FireBatch`: writes a batch of the event to one player's streams, if present.
+    fn fire_batch_one(&self, event: &EventLayout) -> Block<'a> {
+        let ast = self.emitter.ast;
+        vec![
+            local(Name::Fixed("Streams"), ast.index(ast.fixed("PLAYER_STREAMS"), ast.fixed("Recipient"))),
+            when(ast.eq(ast.fixed("Streams"), ast.nil()), vec![Stmt::Return(Vec::new())]),
+            self.write_batch_to_streams(event),
+        ]
+    }
+
+    /// `Fire` to one player, `FireAll`, `FireExcept` and `FireList` (plus batch variants for `@batch`).
     fn server_fires(&self, event: &EventLayout, typed: Vec<Typed<'a>>) -> Vec<Method<'a>> {
-        let with = |first: Typed<'a>| {
+        let with = |first: Typed<'a>, rest: &[Typed<'a>]| {
             let mut all = vec![first];
-            all.extend(typed.iter().cloned());
+            all.extend(rest.iter().cloned());
             all
         };
         let many = |audience: Audience, parameters| {
             Method::new(audience.method(), parameters, None, self.fire_many(event, audience)).native()
         };
-        vec![
-            Method::new("Fire", with(Typed::new("Recipient", "Player")), None, self.fire_one(event)),
+        let mut methods = vec![
+            Method::new("Fire", with(Typed::new("Recipient", "Player"), &typed), None, self.fire_one(event)),
             many(Audience::All, typed.clone()),
-            many(Audience::Except, with(Typed::new("Except", "Player"))),
-            many(Audience::List, with(Typed::new("Recipients", "{ Player }"))),
-        ]
+            many(Audience::Except, with(Typed::new("Except", "Player"), &typed)),
+            many(Audience::List, with(Typed::new("Recipients", "{ Player }"), &typed)),
+        ];
+        if self.emitter.schema.events[event.event].batch {
+            let batch_typed = batch_parameters(self.emitter, event);
+            let many_batch = |audience: Audience, parameters| {
+                let deliver = self.write_batch_to_streams(event);
+                Method::new(audience.batch_method(), parameters, None, vec![self.each_player(audience, deliver)])
+                    .native()
+            };
+            methods.extend([
+                Method::new(
+                    "FireBatch",
+                    with(Typed::new("Recipient", "Player"), &batch_typed),
+                    None,
+                    self.fire_batch_one(event),
+                ),
+                many_batch(Audience::All, batch_typed.clone()),
+                many_batch(Audience::Except, with(Typed::new("Except", "Player"), &batch_typed)),
+                many_batch(Audience::List, with(Typed::new("Recipients", "{ Player }"), &batch_typed)),
+            ]);
+        }
+        methods
     }
 
     /// The methods that send a message.
@@ -361,7 +413,12 @@ impl<'a> Api<'_, '_, 'a> {
             return self.server_fires(event, typed);
         }
         let body = vec![self.write_call(event, self.client_stream(self.remote(event)), self.names(&declared.fields))];
-        vec![Method::new("Fire", typed, None, body)]
+        let mut methods = vec![Method::new("Fire", typed, None, body)];
+        if declared.batch {
+            let batch_body = vec![self.write_batch_call(event, self.client_stream(self.remote(event)))];
+            methods.push(Method::new("FireBatch", batch_parameters(emitter, event), None, batch_body));
+        }
+        methods
     }
 
     /// The receiver's methods of an event or a function: `On` and `AddMiddleware`.
@@ -372,10 +429,14 @@ impl<'a> Api<'_, '_, 'a> {
     }
 
     fn event_object(&self, event: &EventLayout) -> Object {
-        if self.emitter.schema.events[event.event].from != self.side {
+        let declared = &self.emitter.schema.events[event.event];
+        if declared.from != self.side {
             return self.object(Vec::new(), self.receives(event));
         }
-        let prelude = vec![writer(self.emitter, event, Storage::Locals, Mode::Api)];
+        let mut prelude = vec![writer(self.emitter, event, Storage::Locals, Mode::Api)];
+        if declared.batch {
+            prelude.push(batch_writer(self.emitter, event, Storage::Locals, Mode::Api));
+        }
         self.object(prelude, self.fires(event))
     }
 
@@ -508,7 +569,8 @@ pub(crate) fn bindings<'a>(emitter: &Emitter<'_, 'a>, side: Side) -> Block<'a> {
         out.push(from_runtime("INVOKE", "Invoke"));
         out.push(from_runtime("COMPLETE", "Complete"));
     }
-    let messages = received_on(emitter, side).filter(|event| event.role == Role::Message);
+    let messages = received_on(emitter, side)
+        .filter(|event| event.role == Role::Message && !emitter.schema.events[event.event].sync);
     let mut delivers: Vec<(&'static str, &'static str)> =
         messages.map(|event| deliver_function(emitter.schema.events[event.event].fields.len())).collect();
     delivers.sort_unstable();

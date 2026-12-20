@@ -27,7 +27,13 @@ impl<'a> Writer<'_, '_, 'a> {
             let (path, count, unit, total) = match *tail {
                 Tail::Array { path, count, element, form, .. } => {
                     let list = emitter.read(path);
-                    let list = if form.columns { ast.field(list, Columns::first(emitter, element)) } else { list };
+                    let list = if form.columns {
+                        Columns::first_path(emitter, element, form.deep)
+                            .into_iter()
+                            .fold(list, |expr, field| ast.field(expr, field))
+                    } else {
+                        list
+                    };
                     (path, count, "items", ast.length(list))
                 }
                 Tail::Bytes { path, count, kind: BytesKind::String | BytesKind::Ascii } => {

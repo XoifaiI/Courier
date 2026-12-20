@@ -27,6 +27,9 @@ pub(crate) fn built_in_doc(built_in: BuiltInType) -> String {
         BuiltInType::Vector => "`vector`: a `Vector3`, each axis an `f32`.\n\n`vector(min..max, step)`: each axis sent like \
             `float(min..max, step)`."
             .to_string(),
+        BuiltInType::Vec2 => "`vec2`: a 2D vector (`Vector3` with `Z = 0`), `X` and `Y` each an `f32`.\n\n`vec2(min..max, step)`: `X` and `Y` sent like \
+            `float(min..max, step)`."
+            .to_string(),
         BuiltInType::Rotation => format!(
             "`rotation(degrees)`: the rotation of a `CFrame`, sent to within `degrees`, from {MIN_DEGREES} to {MAX_DEGREES}."
         ),
@@ -112,8 +115,12 @@ fn attribute_doc(attribute: AttributeName) -> String {
         AttributeName::Sorted
         | AttributeName::Distinct
         | AttributeName::Soa
+        | AttributeName::Deep
         | AttributeName::View
-        | AttributeName::Delta => String::new(),
+        | AttributeName::Aligned
+        | AttributeName::Delta
+        | AttributeName::Sync
+        | AttributeName::Batch => String::new(),
         AttributeName::Utf8 | AttributeName::Finite => {
             " `Fire` raises an error on a value that fails it, and the server refuses a client's message with one."
                 .to_string()

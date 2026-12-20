@@ -26,6 +26,7 @@ export type Config = {
 
 local Config: Config = {
 	Run = "Benchmark",
+	Libraries = { "Courier" },
 	Benchmark = {
 		Seconds = 3,
 		Rounds = 2,

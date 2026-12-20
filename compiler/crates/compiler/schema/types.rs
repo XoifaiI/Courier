@@ -66,14 +66,16 @@ impl Bounds {
     }
 }
 
-/// Which attributes a list carries: `@sorted`, `@distinct`, `@soa` (`columns`) and `@view`.
-/// What each means is in `AttributeName`.
+/// Which attributes a list carries: `@sorted`, `@distinct`, `@soa` (`columns`), `@deep`, `@view`
+/// and `@aligned`. What each means is in `AttributeName`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ListForm {
     pub sorted: bool,
     pub distinct: bool,
     pub columns: bool,
+    pub deep: bool,
     pub view: bool,
+    pub aligned: bool,
 }
 
 impl ListForm {
@@ -144,12 +146,22 @@ pub enum Type<'s> {
         max: f64,
         step: f64,
     },
+    /// `vec2(min..max, step)`: a 2D vector (`Vector3` with `Z = 0`) whose `X` and `Y` axes are
+    /// each sent like a `Float`.
+    Vec2 {
+        min: f64,
+        max: f64,
+        step: f64,
+    },
     /// `f32`, or `f64` when `wide`, sent at full precision.
     Real {
         wide: bool,
     },
     /// `vector` with no range: a `Vector3` whose axes are each an `f32`.
     RealVector,
+    /// `vec2` with no range: a 2D vector (`Vector3` with `Z = 0`) whose `X` and `Y` axes are each
+    /// an `f32`, using `buffer.readvectorf32x2` / `buffer.writevectorf32x2`.
+    RealVec2,
     /// `rotation(degrees)`: the rotation of a `CFrame`, sent to within `degrees`, from
     /// `MIN_DEGREES` to `MAX_DEGREES`.
     Rotation {
@@ -280,6 +292,10 @@ pub struct Event<'s> {
     /// How often it is sent against an event with no weight (`DEFAULT_WEIGHT`), which sets
     /// how short its id is.
     pub weight: f64,
+    /// Runs the handler directly on the reader thread instead of spawning a coroutine (`@sync`).
+    pub sync: bool,
+    /// Generates `FireBatch` / `WriteBatch` for amortized bulk sending (`@batch`).
+    pub batch: bool,
 }
 
 impl Event<'_> {
@@ -413,7 +429,9 @@ impl Type<'_> {
             | Type::String(_)
             | Type::Ascii(_) => true,
             Type::Vector { .. }
+            | Type::Vec2 { .. }
             | Type::RealVector
+            | Type::RealVec2
             | Type::Rotation { .. }
             | Type::Unit { .. }
             | Type::CFrame { .. }
@@ -472,8 +490,10 @@ impl<'s> Schema<'s> {
             | Type::Int { .. }
             | Type::Float { .. }
             | Type::Vector { .. }
+            | Type::Vec2 { .. }
             | Type::Real { .. }
             | Type::RealVector
+            | Type::RealVec2
             | Type::Rotation { .. }
             | Type::Unit { .. }
             | Type::CFrame { .. }
@@ -505,8 +525,10 @@ impl<'s> Schema<'s> {
             Type::Int { .. }
             | Type::Float { .. }
             | Type::Vector { .. }
+            | Type::Vec2 { .. }
             | Type::Real { .. }
             | Type::RealVector
+            | Type::RealVec2
             | Type::Rotation { .. }
             | Type::Unit { .. }
             | Type::CFrame { .. }
@@ -535,8 +557,10 @@ impl<'s> Schema<'s> {
             Type::Int { .. }
             | Type::Float { .. }
             | Type::Vector { .. }
+            | Type::Vec2 { .. }
             | Type::Real { .. }
             | Type::RealVector
+            | Type::RealVec2
             | Type::Rotation { .. }
             | Type::Unit { .. }
             | Type::CFrame { .. }
@@ -567,8 +591,10 @@ impl<'s> Schema<'s> {
             | Type::Int { .. }
             | Type::Float { .. }
             | Type::Vector { .. }
+            | Type::Vec2 { .. }
             | Type::Real { .. }
             | Type::RealVector
+            | Type::RealVec2
             | Type::Rotation { .. }
             | Type::Unit { .. }
             | Type::CFrame { .. }
@@ -614,6 +640,8 @@ impl<'s> Schema<'s> {
             role: Role::Request(id),
             fields: request,
             weight: function.weight,
+            sync: false,
+            batch: false,
         });
 
         let result_union = UnionId::push(
@@ -645,6 +673,8 @@ impl<'s> Schema<'s> {
                 Field { name: Cow::Borrowed(CALL_RESULT), ty: result, checks: FieldChecks::default() },
             ],
             weight: function.weight,
+            sync: false,
+            batch: false,
         });
     }
 }

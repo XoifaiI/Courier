@@ -5,10 +5,11 @@
 
 use super::read::{ReadContext, Reader};
 use super::segments::HeadSize;
+use super::values::{Limit, limits_test};
 use super::write::{Writer, local_number};
 use super::{CARRY, WORD};
 use crate::layout::{LeafSlot, NodeId};
-use crate::luau::builtins::FLOOR;
+use crate::luau::builtins::{FLOOR, RSHIFT};
 use crate::luau::{Block, ExprId, Name, assign, local, when};
 
 impl<'a> Writer<'_, '_, 'a> {
@@ -52,28 +53,99 @@ impl<'a> Writer<'_, '_, 'a> {
     }
 }
 
-/// Groups split back into their digits: the statements that split them, and for each leaf its
-/// digit's value, if it is a member.
+/// Groups split back into their digits: the statements that split them, for each leaf its
+/// digit's value if it is a member, and the range checks the groups still need.
 pub(super) struct GroupReads<'a> {
     pub(super) statements: Block<'a>,
     pub(super) digits: Vec<Option<ExprId>>,
+    pub(super) limits: Vec<Limit<'a>>,
+}
+
+/// If `floor(q / base) == (q * magic) >> shift` holds for every integer `0 <= q <= max_dividend`
+/// with `max_dividend * magic <= u32::MAX`, returns `Some((magic, shift))`.
+pub(super) fn magic_div(base: u64, max_dividend: u64) -> Option<(u64, u32)> {
+    if base < 2 || max_dividend == 0 {
+        return None;
+    }
+    if base.is_power_of_two() {
+        return Some((1, base.trailing_zeros()));
+    }
+    for shift in 1..=31u32 {
+        let power = 1u128 << shift;
+        let base128 = u128::from(base);
+        let magic = power.div_ceil(base128);
+        let err = magic * base128 - power;
+        if u128::from(max_dividend) * magic > u128::from(u32::MAX) {
+            break;
+        }
+        if u128::from(max_dividend) * err < power {
+            return Some((magic as u64, shift));
+        }
+    }
+    None
+}
+
+/// If `math.floor(q * inv) == q / base` holds for every integer `0 <= q <= max_dividend` in
+/// IEEE-754 f64 arithmetic, returns `Some(inv)`. Used for >32-bit group dividends where 32-bit
+/// `bit32.rshift(q * magic, shift)` does not apply (`vmulsd` + `vroundsd` beats `vdivsd`).
+pub(super) fn f64_reciprocal_div(base: u64, max_dividend: u64) -> Option<f64> {
+    if base < 2 || max_dividend == 0 {
+        return None;
+    }
+    let exact_ge = |candidate: f64| -> bool {
+        let bits = candidate.to_bits();
+        let exp = ((bits >> 52) & 0x7FF) as i32;
+        if exp == 0 || exp == 0x7FF {
+            return false;
+        }
+        let mantissa = u128::from((bits & 0x000F_FFFF_FFFF_FFFF) | (1u64 << 52));
+        let shift = (1023 + 52 - exp) as u32;
+        shift < 128 && mantissa.checked_mul(u128::from(base)).is_some_and(|p| p >= (1u128 << shift))
+    };
+    let mut inv = 1.0_f64 / (base as f64);
+    if !exact_ge(inv) {
+        inv = f64::from_bits(inv.to_bits() + 1);
+    }
+    if !exact_ge(inv) {
+        return None;
+    }
+    let q_max = max_dividend / base;
+    let margin = u128::from(q_max + 2).checked_mul(u128::from(base))?.checked_mul(3)?;
+    if margin >= (1u128 << 53) {
+        return None;
+    }
+    let check_hi = (q_max * base + (base - 1)).min(max_dividend);
+    if ((check_hi as f64) * inv).floor() as u64 != check_hi / base {
+        return None;
+    }
+    if q_max > 0 {
+        let prev_rem = (q_max - 1) * base + (base - 1);
+        if ((prev_rem as f64) * inv).floor() as u64 != q_max - 1 {
+            return None;
+        }
+        if (((q_max * base) as f64) * inv).floor() as u64 != q_max {
+            return None;
+        }
+    }
+    Some(inv)
 }
 
 impl<'a> Reader<'_, '_, 'a> {
-    /// Splits each group back into its digits, refusing a packed number above the group's
-    /// largest where the reader checks values.
+    /// Splits each group back into its digits, returning any range checks for the caller to
+    /// combine with the node's leaf checks.
     ///
     /// `part` reads a low or high leaf; `only` picks one group, for a wide head.
     pub(super) fn group_reads(
         &self,
         node: NodeId,
         part: impl Fn(LeafSlot) -> ExprId,
-        refuse: impl Fn() -> Block<'a>,
+        checked: bool,
         only: Option<usize>,
     ) -> GroupReads<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let mut out = Vec::new();
         let mut digits = vec![None; emitter.layout.leaves(node).len()];
+        let mut limits = Vec::new();
         for (group_index, group) in emitter.layout.groups(node).iter().enumerate() {
             if only.is_some_and(|only| only != group_index) {
                 continue;
@@ -84,9 +156,19 @@ impl<'a> Reader<'_, '_, 'a> {
             };
             let mut quotient = emitter.temp('R');
             out.push(local_number(quotient, packed));
-            if self.checks_values() {
-                out.push(when(ast.gt(ast.name(quotient), ast.number((group.product - 1) as f64)), refuse()));
+            if self.checks_values() && !checked {
+                limits.push(Limit { stored: quotient, max: group.product - 1 });
             }
+            let mut max_dividend = match group.high {
+                None => {
+                    let low_bits = emitter.layout.leaf(node, group.low).bits();
+                    if low_bits < 32 { (1u64 << low_bits) - 1 } else { u64::from(u32::MAX) }
+                }
+                Some(high) => {
+                    let total_bits = 32 + emitter.layout.leaf(node, high).bits();
+                    if total_bits < 64 { (1u64 << total_bits) - 1 } else { u64::MAX }
+                }
+            };
             for (member_index, member) in group.members.iter().enumerate() {
                 let digit = emitter.layout.leaf(node, *member).digit().expect("a group's member is a digit");
                 if member_index + 1 == group.members.len() {
@@ -94,15 +176,24 @@ impl<'a> Reader<'_, '_, 'a> {
                     break;
                 }
                 let next = emitter.temp('Q');
-                // Floor division by the base. Measured: a multiplication by a rounded-up
-                // reciprocal split three digits in 18.5 ns against 19.6, not worth the extra code.
-                out.push(local(next, ast.floor_div(ast.name(quotient), ast.number(digit.base as f64))));
+                let div = match magic_div(digit.base, max_dividend) {
+                    Some((1, shift)) => ast.invoke(RSHIFT, [ast.name(quotient), ast.number(shift)]),
+                    Some((magic, shift)) => {
+                        ast.invoke(RSHIFT, [ast.mul(ast.name(quotient), ast.number(magic as f64)), ast.number(shift)])
+                    }
+                    None => match f64_reciprocal_div(digit.base, max_dividend) {
+                        Some(inv) => ast.invoke(FLOOR, [ast.mul(ast.name(quotient), ast.number(inv))]),
+                        None => ast.floor_div(ast.name(quotient), ast.number(digit.base as f64)),
+                    },
+                };
+                out.push(local(next, div));
                 let rest = ast.sub(ast.name(quotient), ast.mul(ast.name(next), ast.number(digit.base as f64)));
                 digits[member.index()] = Some(rest);
                 quotient = next;
+                max_dividend /= digit.base;
             }
         }
-        GroupReads { statements: out, digits }
+        GroupReads { statements: out, digits, limits }
     }
 
     /// Sets the local of each enum of a node that has one value, which takes no bits: its value is
@@ -121,14 +212,15 @@ impl<'a> Reader<'_, '_, 'a> {
     }
 
     /// Reads a node's groups into their members' locals, once its low and high leaves are read.
-    /// Returns one block for the whole head, or one per group when the head is read in segments.
+    /// For `HeadSize::Whole`, returns the limits so `read_head` combines them with leaf limits;
+    /// for `HeadSize::Segments`, checks each group in its own block.
     pub(super) fn read_groups(
         &self,
         context: ReadContext<'a>,
         node: NodeId,
         locals: &[Name<'a>],
         size: HeadSize,
-    ) -> Vec<Block<'a>> {
+    ) -> (Vec<Block<'a>>, Vec<Limit<'a>>) {
         let ast = self.emitter.ast;
         let leaves = self.emitter.layout.leaves(node);
         let groups = self.emitter.layout.groups(node).len();
@@ -138,17 +230,53 @@ impl<'a> Reader<'_, '_, 'a> {
             HeadSize::Segments => (0..groups).map(Some).collect(),
         };
         let mut out = Vec::new();
+        let mut deferred = Vec::new();
         for pass in passes {
             let part = |slot: LeafSlot| ast.name(locals[slot.index()]);
-            let GroupReads { statements: mut split, digits } =
-                self.group_reads(node, part, || vec![self.refuse()], pass);
+            let GroupReads { statements: mut split, digits, limits } =
+                self.group_reads(node, part, context.checked, pass);
             for ((leaf, name), digit) in leaves.iter().zip(locals).zip(digits) {
                 if let Some(digit) = digit {
                     split.push(assign(ast.name(*name), self.leaf_value(context, leaf, digit)));
                 }
             }
+            if size == HeadSize::Segments {
+                if let Some(test) = limits_test(ast, &limits) {
+                    split.push(when(test, vec![self.refuse()]));
+                }
+            } else {
+                deferred.extend(limits);
+            }
             out.push(split);
         }
-        out
+        (out, deferred)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{f64_reciprocal_div, magic_div};
+
+    #[test]
+    fn f64_reciprocal_div_is_exact_at_boundaries() {
+        let inv = f64_reciprocal_div(2049, 129_037_854_734).expect("Blueprint 37-bit group uses f64 reciprocal");
+        for q in [0u64, 1, 2048, 2049, 2050, 4097, 4098, 62_976_014 * 2049, 62_976_014 * 2049 + 2048, 129_037_854_734] {
+            assert_eq!(((q as f64) * inv).floor() as u64, q / 2049, "q={q}");
+        }
+        assert_eq!(f64_reciprocal_div(2049, u64::MAX), None, "past 53-bit exactness falls back to //");
+    }
+
+    #[test]
+    fn magic_div_is_exact_for_every_dividend_up_to_max() {
+        for (base, max) in
+            [(3, 4095), (5, 4095), (6, 31), (7, 1023), (21, 1023), (33, 8191), (65, 4095), (71, 4095), (99, 1023)]
+        {
+            let (magic, shift) = magic_div(base, max).expect("small base/max has a 32-bit magic multiplier");
+            assert!(max * magic <= u64::from(u32::MAX));
+            for q in 0..=max {
+                assert_eq!((q * magic) >> shift, q / base, "mismatch for q={q}, base={base}");
+            }
+        }
+        assert_eq!(magic_div(8, 4095), Some((1, 3)));
     }
 }

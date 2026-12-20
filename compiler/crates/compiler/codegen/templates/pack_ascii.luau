@@ -1,29 +1,79 @@
 local function PackAscii(Stream: buffer, At: number, Text: string, Length: number): boolean
+	if Length == 0 then
+		return true
+	end
+	local Scratch = ASCII_SCRATCH
+	if ASCII_SCRATCH_LEN < Length + 8 then
+		local Size = math.max(Length + 8, ASCII_SCRATCH_LEN * 2)
+		Scratch = buffer.create(Size)
+		ASCII_SCRATCH = Scratch
+		ASCII_SCRATCH_LEN = Size
+	end
+	buffer.writestring(Scratch, 0, Text, Length)
+	buffer.writef64(Scratch, Length, 0)
 	local Seen = 0
-	local Index = 1
-	while Index + 7 <= Length do
-		local Byte1, Byte2, Byte3, Byte4, Byte5, Byte6, Byte7, Byte8 = string.byte(Text, Index, Index + 7)
-		Seen = bit32.bor(Seen, Byte1, Byte2, Byte3, Byte4) -- two calls: past five arguments bit32.bor leaves the fastcall
-		Seen = bit32.bor(Seen, Byte5, Byte6, Byte7, Byte8)
-		buffer.writeu32(Stream, At, Byte1 + Byte2 * 128 + Byte3 * 16384 + Byte4 * 2097152 + bit32.lshift(Byte5, 28))
-		local High = bit32.rshift(Byte5, 4) + Byte6 * 8 + Byte7 * 1024 + Byte8 * 131072
+	local Index = 0
+	while Index + 8 <= Length do
+		local W0 = buffer.readu32(Scratch, Index)
+		local W1 = buffer.readu32(Scratch, Index + 4)
+		Seen = bit32.bor(Seen, W0, W1)
+		local Low = bit32.bor(
+			bit32.band(W0, 0x7F),
+			bit32.rshift(bit32.band(W0, 0x7F00), 1),
+			bit32.rshift(bit32.band(W0, 0x7F0000), 2),
+			bit32.rshift(bit32.band(W0, 0x7F000000), 3),
+			bit32.lshift(W1, 28)
+		)
+		local High = bit32.bor(
+			bit32.rshift(bit32.band(W1, 0x70), 4),
+			bit32.rshift(bit32.band(W1, 0x7F00), 5),
+			bit32.rshift(bit32.band(W1, 0x7F0000), 6),
+			bit32.rshift(bit32.band(W1, 0x7F000000), 7)
+		)
+		buffer.writeu32(Stream, At, Low)
 		buffer.writeu16(Stream, At + 4, High)
 		buffer.writeu8(Stream, At + 6, bit32.rshift(High, 16))
 		Index += 8
 		At += 7
 	end
-	if Index <= Length then
-		local Byte1, Byte2, Byte3, Byte4, Byte5, Byte6, Byte7 = string.byte(Text, Index, Length)
-		Byte2, Byte3, Byte4, Byte5, Byte6, Byte7 =
-			Byte2 or 0, Byte3 or 0, Byte4 or 0, Byte5 or 0, Byte6 or 0, Byte7 or 0
-		Seen = bit32.bor(Seen, Byte1, Byte2, Byte3, Byte4)
-		Seen = bit32.bor(Seen, Byte5, Byte6, Byte7)
-		local Low = Byte1 + Byte2 * 128 + Byte3 * 16384 + Byte4 * 2097152 + bit32.lshift(Byte5, 28)
-		local High = bit32.rshift(Byte5, 4) + Byte6 * 8 + Byte7 * 1024
-		for Byte = 0, bit32.rshift(7 * (Length - Index + 1) + 7, 3) - 1 do
-			local Value = if Byte < 4 then bit32.extract(Low, Byte * 8, 8) else bit32.extract(High, Byte * 8 - 32, 8)
-			buffer.writeu8(Stream, At + Byte, Value)
+	if Index < Length then
+		local W0 = buffer.readu32(Scratch, Index)
+		local W1 = buffer.readu32(Scratch, Index + 4)
+		Seen = bit32.bor(Seen, W0, W1)
+		local Low = bit32.bor(
+			bit32.band(W0, 0x7F),
+			bit32.rshift(bit32.band(W0, 0x7F00), 1),
+			bit32.rshift(bit32.band(W0, 0x7F0000), 2),
+			bit32.rshift(bit32.band(W0, 0x7F000000), 3),
+			bit32.lshift(W1, 28)
+		)
+		local Rem = bit32.rshift(7 * (Length - Index) + 7, 3)
+		if Rem >= 4 then
+			buffer.writeu32(Stream, At, Low)
+			if Rem > 4 then
+				local High = bit32.bor(
+					bit32.rshift(bit32.band(W1, 0x70), 4),
+					bit32.rshift(bit32.band(W1, 0x7F00), 5),
+					bit32.rshift(bit32.band(W1, 0x7F0000), 6),
+					bit32.rshift(bit32.band(W1, 0x7F000000), 7)
+				)
+				if Rem >= 6 then
+					buffer.writeu16(Stream, At + 4, High)
+					if Rem == 7 then
+						buffer.writeu8(Stream, At + 6, bit32.rshift(High, 16))
+					end
+				else
+					buffer.writeu8(Stream, At + 4, High)
+				end
+			end
+		elseif Rem >= 2 then
+			buffer.writeu16(Stream, At, Low)
+			if Rem == 3 then
+				buffer.writeu8(Stream, At + 2, bit32.rshift(Low, 16))
+			end
+		else
+			buffer.writeu8(Stream, At, Low)
 		end
 	end
-	return Seen < 128
+	return bit32.band(Seen, 0x80808080) == 0
 end

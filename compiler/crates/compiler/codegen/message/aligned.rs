@@ -1,6 +1,7 @@
 //! Aligned floats: the floats, doubles and full-precision vectors of an event that holds
 //! enough of them, sent after its head on bytes (`Tail::Aligned`). A run of them in a row
-//! takes one padding and one room check, and each axis one buffer call.
+//! takes one padding and one room check, each float/double one buffer call and each vector one
+//! `buffer.writevectorf32x3` / `buffer.readvectorf32x3` call.
 //!
 //! `behind` is the number of head bits the cursor has not yet moved past. Padding is computed
 //! from there in one step.
@@ -8,9 +9,11 @@
 use super::head::byte_plus;
 use super::read::Reader;
 use super::write::{Writer, local_number};
-use crate::layout::{Encoding, Layout, LeafKind, NodeId, PathId, Tail};
-use crate::luau::builtins::{BAND, READF32, READF64, RSHIFT, WRITEF32, WRITEF64};
-use crate::luau::{Ast, Block, ExprId, Name, Stmt, assign, increase, local};
+use crate::layout::{ByteVector, Encoding, Layout, LeafKind, NodeId, PathId, Tail};
+use crate::luau::builtins::{
+    BAND, READF32, READF64, READVEC, READVEC2, RSHIFT, WRITEF32, WRITEF64, WRITEVEC, WRITEVEC2,
+};
+use crate::luau::{Ast, Block, ExprId, Name, Stmt, assign, increase, local, typed_local};
 
 /// The cursor `behind` bits on, padded up to the next byte.
 pub(super) fn aligned_cursor(ast: &Ast<'_>, behind: u32) -> ExprId {
@@ -71,9 +74,15 @@ fn float_of(kind: LeafKind) -> Option<Float> {
     }
 }
 
+/// If an aligned tail node is a full-precision 2D or 3D vector, returns its `ByteVector` kind.
+fn aligned_vector(layout: &Layout, node: NodeId) -> Option<ByteVector> {
+    layout.byte_vectors(node).into_iter().next()
+}
+
 impl<'a> Writer<'_, '_, 'a> {
     /// Writes the run of aligned floats `nodes`, the first at `path`, `behind` bits past the
-    /// cursor: pads to a byte, then writes each axis with a buffer call.
+    /// cursor: pads to a byte, then writes each vector with `WRITEVEC` and each scalar float with
+    /// `WRITEF32`/`WRITEF64`.
     pub(super) fn write_aligned(&self, path: PathId, nodes: &[NodeId], behind: u32) -> Block<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let layout = emitter.layout;
@@ -88,21 +97,32 @@ impl<'a> Writer<'_, '_, 'a> {
         let mut writes = Vec::new();
         let mut offset = 0;
         for &node in nodes {
-            block.extend(emitter.scope(layout.node(node).base, || {
-                let mut loads = Vec::new();
-                for leaf in layout.leaves(node) {
-                    let Some(float) = float_of(leaf.kind) else { continue };
+            let base = layout.node(node).base;
+            if let Some(vec) = aligned_vector(layout, node) {
+                block.extend(emitter.scope(base, || {
                     let value = emitter.temp('X');
-                    loads.push(local_number(value, emitter.read(leaf.path)));
-                    let write = match float {
-                        Float::Single => WRITEF32,
-                        Float::Double => WRITEF64,
-                    };
-                    let at = byte_plus(ast, byte, offset + leaf.position() / 8);
+                    let at = byte_plus(ast, byte, offset);
+                    let write = if vec.is_vec2() { WRITEVEC2 } else { WRITEVEC };
                     writes.push(ast.run(ast.invoke(write, [self.stream(), at, ast.name(value)])));
-                }
-                loads
-            }));
+                    vec![typed_local(value, "Vector3", emitter.read(base))]
+                }));
+            } else {
+                block.extend(emitter.scope(base, || {
+                    let mut loads = Vec::new();
+                    for leaf in layout.leaves(node) {
+                        let Some(float) = float_of(leaf.kind) else { continue };
+                        let value = emitter.temp('X');
+                        loads.push(local_number(value, emitter.read(leaf.path)));
+                        let write = match float {
+                            Float::Single => WRITEF32,
+                            Float::Double => WRITEF64,
+                        };
+                        let at = byte_plus(ast, byte, offset + leaf.position() / 8);
+                        writes.push(ast.run(ast.invoke(write, [self.stream(), at, ast.name(value)])));
+                    }
+                    loads
+                }));
+            }
             offset += layout.node(node).bits / 8;
         }
         block.extend(writes);
@@ -112,10 +132,7 @@ impl<'a> Writer<'_, '_, 'a> {
     }
 }
 
-/// The statements that read a run of aligned floats, and one value per node. A vector is built
-/// from its axes' locals where it is used, not into a local first.
-///
-/// Measured: a local before the handler's table read Bench's Input 10% slower natively.
+/// The statements that read a run of aligned floats, and one value per node.
 pub(super) struct AlignedReads<'a> {
     pub(super) statements: Block<'a>,
     pub(super) values: Vec<ExprId>,
@@ -125,40 +142,51 @@ impl<'a> Reader<'_, '_, 'a> {
     /// Reads the run of aligned floats `nodes` from bit `start`; the caller has
     /// padded to a byte and checked the room. The caller moves the cursor past them with `past_aligned`.
     pub(super) fn read_aligned(&self, nodes: &[NodeId], start: Name<'a>) -> AlignedReads<'a> {
+        self.read_aligned_with(nodes, start, None)
+    }
+
+    fn read_aligned_with(&self, nodes: &[NodeId], start: Name<'a>, targets: Option<&[Name<'a>]>) -> AlignedReads<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let layout = emitter.layout;
         let byte = emitter.temp('B');
         let mut out = vec![local(byte, ast.invoke(RSHIFT, [ast.name(start), ast.number(3)]))];
         let mut values = Vec::new();
         let mut offset = 0;
-        for &node in nodes {
-            let leaves = layout.leaves(node);
-            let mut read = vec![ast.nil(); leaves.len()];
-            for (slot, leaf) in leaves.iter().enumerate() {
-                let Some(float) = float_of(leaf.kind) else { continue };
-                let name = emitter.temp('V');
-                let call = match float {
-                    Float::Single => READF32,
-                    Float::Double => READF64,
-                };
-                let at = byte_plus(ast, byte, offset + leaf.position() / 8);
-                out.push(local_number(name, ast.invoke(call, [self.source(), at])));
-                // A double's value stands at its high word, which follows its low word.
-                let slot = if matches!(float, Float::Double) { slot + 1 } else { slot };
-                read[slot] = ast.name(name);
+        for (node_index, &node) in nodes.iter().enumerate() {
+            if let Some(vec) = aligned_vector(layout, node) {
+                let name = targets.map_or_else(|| emitter.temp('V'), |names| names[node_index]);
+                let at = byte_plus(ast, byte, offset);
+                let read = if vec.is_vec2() { READVEC2 } else { READVEC };
+                out.push(typed_local(name, "Vector3", ast.invoke(read, [self.source(), at])));
+                values.push(ast.name(name));
+            } else {
+                let leaves = layout.leaves(node);
+                let mut read = vec![ast.nil(); leaves.len()];
+                for (slot, leaf) in leaves.iter().enumerate() {
+                    let Some(float) = float_of(leaf.kind) else { continue };
+                    let name = targets.map_or_else(|| emitter.temp('V'), |names| names[node_index]);
+                    let call = match float {
+                        Float::Single => READF32,
+                        Float::Double => READF64,
+                    };
+                    let at = byte_plus(ast, byte, offset + leaf.position() / 8);
+                    out.push(local_number(name, ast.invoke(call, [self.source(), at])));
+                    // A double's value stands at its high word, which follows its low word.
+                    let slot = if matches!(float, Float::Double) { slot + 1 } else { slot };
+                    read[slot] = ast.name(name);
+                }
+                let shape = layout.node(node).shape;
+                values.push(self.shape_value(shape, &read, &[], &[], None));
             }
-            let shape = layout.node(node).shape;
-            values.push(self.shape_value(shape, &read, &[], &[], None));
             offset += layout.node(node).bits / 8;
         }
         AlignedReads { statements: out, values }
     }
 
-    /// Reads a run of aligned floats as `read_aligned` does, into the locals `names`.
+    /// Reads a run of aligned floats as `read_aligned` does, directly into the locals `names`.
     pub(super) fn read_aligned_into(&self, nodes: &[NodeId], start: Name<'a>, names: &[Name<'a>], out: &mut Block<'a>) {
-        let AlignedReads { statements, values } = self.read_aligned(nodes, start);
+        let AlignedReads { statements, .. } = self.read_aligned_with(nodes, start, Some(names));
         out.extend(statements);
-        out.extend(names.iter().zip(values).map(|(name, value)| local(*name, value)));
         out.push(past_aligned(self.emitter.ast, start, run_bits(self.emitter.layout, nodes)));
     }
 }

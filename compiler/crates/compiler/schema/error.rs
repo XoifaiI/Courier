@@ -94,6 +94,8 @@ pub enum SchemaError {
     DistinctElements,
     #[error("\"@{soa}\" needs a list of structs with no field optional or an Instance", soa = AttributeName::Soa)]
     ColumnElements,
+    #[error("\"@{deep}\" can only be written with \"@{soa}\"", deep = AttributeName::Deep, soa = AttributeName::Soa)]
+    DeepWithoutSoa,
     #[error("\"@{view}\" may only be written on an event's own fields", view = AttributeName::View)]
     ViewPlace,
     #[error("\"@{utf8}\" needs a string, or a list or optional of strings", utf8 = AttributeName::Utf8)]
@@ -111,13 +113,21 @@ pub enum SchemaError {
     )]
     CheckedView,
     #[error(
-        "\"@{view}\" cannot be written with \"@{sorted}\", \"@{distinct}\" or \"@{soa}\"",
+        "\"@{view}\" cannot be written with \"@{sorted}\", \"@{distinct}\", \"@{soa}\" or \"@{aligned}\"",
         view = AttributeName::View,
         sorted = AttributeName::Sorted,
         distinct = AttributeName::Distinct,
-        soa = AttributeName::Soa
+        soa = AttributeName::Soa,
+        aligned = AttributeName::Aligned
     )]
     ViewWith,
+    #[error(
+        "\"@{aligned}\" cannot be written with \"@{sorted}\" or \"@{view}\"",
+        aligned = AttributeName::Aligned,
+        sorted = AttributeName::Sorted,
+        view = AttributeName::View
+    )]
+    AlignedWith,
     #[error(
         "\"@{delta}\" needs a reliable event: a lost message would leave its receiver with the wrong values",
         delta = AttributeName::Delta
@@ -125,6 +135,16 @@ pub enum SchemaError {
     DeltaUnreliable,
     #[error("\"@{delta}\" may only be written on an event, not a function", delta = AttributeName::Delta)]
     DeltaFunction,
+    #[error("\"@{sync}\" may only be written on an event, not a function", sync = AttributeName::Sync)]
+    SyncFunction,
+    #[error("\"@{batch}\" may only be written on an event, not a function", batch = AttributeName::Batch)]
+    BatchFunction,
+    #[error(
+        "\"@{batch}\" cannot be written with \"@{delta}\"",
+        batch = AttributeName::Batch,
+        delta = AttributeName::Delta
+    )]
+    BatchDelta,
     #[error(
         "\"@{delta}\" needs a field it can leave out when unchanged: a number, enum, vector, rotation, unit, CFrame, string or ascii, an optional of one or of a bool, or a plain list of one or of bools",
         delta = AttributeName::Delta

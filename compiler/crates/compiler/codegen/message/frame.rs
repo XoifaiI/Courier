@@ -14,7 +14,7 @@ use super::groups::GroupReads;
 use super::head::FirstWord;
 use super::read::{ReadContext, Reader, reader_name};
 use super::segments::is_wide;
-use super::values::{Limit, LimitRun};
+use super::values::{Limit, limits_test};
 use super::write::local_number;
 use crate::codegen::declarations::handler_names;
 use crate::codegen::emitter::WordLocal;
@@ -31,11 +31,10 @@ use crate::luau::{
 };
 use crate::schema::{DEFAULT_WEIGHT, Role, Side};
 
-/// The largest `READ_PAD` a server writes as zero words rather than with `buffer.fill`. Clients
-/// keep the fill.
+/// The largest `READ_PAD` written as zero words rather than with `buffer.fill`.
 ///
-/// Measured: natively, as a server runs, five stores read a frame of one 25-byte message in
-/// 108 ns against 130 with the fill; interpreted, as a Windows client runs, they took 4% longer.
+/// Measured in Studio native: 24B `writef64` stores ran in 3.8 ms vs 6.7 ms with `buffer.fill`
+/// (42% faster on every frame for both server and client).
 const MAX_STRAIGHT_PAD: u32 = 64;
 
 /// What a channel's generated function and table are called.
@@ -114,15 +113,39 @@ impl<'a> Reader<'_, '_, 'a> {
             }
             // The runtime's Deliver runs the handler, through the record if the message has
             // middleware: a record is made by the first middleware, so most messages have none.
-            // A message with no handler goes to the runtime's Unhandled, which warns once.
+            // A `@sync` event calls the handler directly when no middleware is attached, skipping
+            // coroutine dispatch. A message with no handler goes to the runtime's Unhandled.
             (Mode::Api, Role::Message) => {
-                let fields = emitter.schema.events[event.event].fields.len();
-                assert_eq!(values.len(), fields, "a message delivers one value per field, as the API binds");
+                let declared = &emitter.schema.events[event.event];
+                assert_eq!(
+                    values.len(),
+                    declared.fields.len(),
+                    "a message delivers one value per field, as the API binds"
+                );
+                let unhandled = ast.call_statement(ast.invoke("UNHANDLED", [ast.string(name)]), CallStyle::OneLine);
+                if declared.sync {
+                    let mut direct_args = values.clone();
+                    if self.from == Side::Client {
+                        direct_args.insert(0, ast.fixed("Sender"));
+                    }
+                    let direct = ast.call_statement(ast.call(ast.fixed("Handler"), direct_args), style);
+                    let mut mw_args = vec![ast.fixed("Handler"), peer()];
+                    mw_args.extend(values);
+                    let through_mw =
+                        ast.call_statement(ast.method(ast.fixed("Record"), "HandleMessage", mw_args), style);
+                    let dispatch = vec![
+                        local(Name::Fixed("Record"), record()),
+                        when_else(ast.fixed("Record"), vec![through_mw], vec![direct]),
+                    ];
+                    return vec![
+                        local(Name::Fixed("Handler"), handler()),
+                        when_else(ast.fixed("Handler"), dispatch, vec![unhandled]),
+                    ];
+                }
                 let (function, _) = deliver_function(values.len());
                 let mut arguments = vec![record(), ast.fixed("Handler"), peer()];
                 arguments.extend(values);
                 let deliver = ast.call_statement(ast.invoke(function, arguments), style);
-                let unhandled = ast.call_statement(ast.invoke("UNHANDLED", [ast.string(name)]), CallStyle::OneLine);
                 vec![
                     local(Name::Fixed("Handler"), handler()),
                     when_else(ast.fixed("Handler"), vec![deliver], vec![unhandled]),
@@ -177,16 +200,11 @@ impl<'a> Reader<'_, '_, 'a> {
         out.extend(self.load_head(context, node, FirstWord::Loaded));
         let leaves = emitter.layout.leaves(node);
         let extract = |slot: LeafSlot| self.extract(context, &leaves[slot.index()]);
-        let GroupReads { statements: reads, digits } = self.group_reads(node, extract, || self.refuse_in_loop(), None);
+        let GroupReads { statements: reads, digits, limits: group_limits } =
+            self.group_reads(node, extract, false, None);
         let mut values = Vec::new();
         let mut checks = Vec::new();
-        // Leaves in a row with the same largest value are checked at once.
-        let mut run = LimitRun::default();
-        let end_run = |checks: &mut Block<'a>, run: &mut LimitRun<'a>| {
-            if let Some(test) = run.take(ast) {
-                checks.push(when(test, self.refuse_in_loop()));
-            }
-        };
+        let mut limits = Vec::new();
         for (leaf, digit) in leaves.iter().zip(digits) {
             if let Some(digit) = digit {
                 values.push(self.leaf_value(context, leaf, digit));
@@ -215,20 +233,19 @@ impl<'a> Reader<'_, '_, 'a> {
             match leaf.check_max() {
                 Some(max) => {
                     let stored = emitter.temp('V');
-                    let limit = Limit { stored, max };
-                    if !run.joins(limit) {
-                        end_run(&mut checks, &mut run);
-                    }
-                    run.push(limit);
+                    limits.push(Limit { stored, max });
                     checks.push(local(stored, self.extract(context, leaf)));
                     values.push(self.leaf_value(context, leaf, ast.name(stored)));
                 }
                 None => values.push(self.leaf_value(context, leaf, self.extract(context, leaf))),
             }
         }
-        end_run(&mut checks, &mut run);
+        limits.extend(group_limits);
         out.extend(checks);
         out.extend(reads);
+        if let Some(test) = limits_test(ast, &limits) {
+            out.push(when(test, self.refuse_in_loop()));
+        }
         let mut tails = Vec::new();
         if !aligned.is_empty() {
             let reads = self.read_aligned(&aligned, start);
@@ -373,18 +390,23 @@ impl<'a> Reader<'_, '_, 'a> {
         let ast = self.emitter.ast;
         let pad = read_pad(self.emitter.layout);
         let padded = ast.add(ast.fixed("Length"), self.emitter.piece(Piece::ReadPad));
-        let scratch_size = ast.invoke(BUFFER_LEN, [self.source()]);
-        let grown = ast.invoke(BUFFER_CREATE, [ast.invoke(MAX, [padded, ast.mul(scratch_size, ast.number(2))])]);
+        let scratch_len = ast.fixed("ScratchLen");
+        let grown_len = ast.invoke(MAX, [padded, ast.mul(scratch_len, ast.number(2))]);
         let whole_frame = [self.source(), ast.number(0), ast.fixed("Frame"), ast.number(0), ast.fixed("Length")];
         let mut out = vec![
             local(Name::Fixed("Length"), ast.invoke(BUFFER_LEN, [ast.fixed("Frame")])),
             local(Name::Fixed("Source"), self.emitter.piece(Piece::ReadScratch)),
+            local(Name::Fixed("ScratchLen"), self.emitter.piece(Piece::ReadScratchLen)),
             // Taken while in use, so a handler that reads another frame gets its own.
             assign(self.emitter.piece(Piece::ReadScratch), self.emitter.piece(Piece::Empty)),
-            when(ast.gt(padded, scratch_size), vec![assign(self.source(), grown)]),
+            assign(self.emitter.piece(Piece::ReadScratchLen), ast.number(0)),
+            when(
+                ast.gt(padded, scratch_len),
+                vec![assign(scratch_len, grown_len), assign(self.source(), ast.invoke(BUFFER_CREATE, [scratch_len]))],
+            ),
             ast.run(ast.invoke(BUFFER_COPY, whole_frame)),
         ];
-        if self.from == Side::Server || pad > MAX_STRAIGHT_PAD {
+        if pad > MAX_STRAIGHT_PAD {
             let fill = [self.source(), ast.fixed("Length"), ast.number(0), self.emitter.piece(Piece::ReadPad)];
             out.push(ast.run(ast.invoke(BUFFER_FILL, fill)));
             return out;
@@ -466,7 +488,10 @@ impl<'a> Reader<'_, '_, 'a> {
             self.frame_loop(channel),
             when(
                 ast.le(ast.fixed("Length"), self.emitter.piece(Piece::KeptScratchFrame)),
-                vec![assign(self.emitter.piece(Piece::ReadScratch), self.source())],
+                vec![
+                    assign(self.emitter.piece(Piece::ReadScratch), self.source()),
+                    assign(self.emitter.piece(Piece::ReadScratchLen), ast.fixed("ScratchLen")),
+                ],
             ),
             Stmt::Return(vec![ast.fixed("Valid")]),
         ]);

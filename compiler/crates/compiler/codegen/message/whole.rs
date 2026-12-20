@@ -1,8 +1,7 @@
 //! Whole values in a padded list: an item whose leaves sit on byte boundaries is written and
-//! read leaf by leaf with buffer calls (`writeu16`, `writef32`, and `writevector` where
-//! `BUFFER_VECTORS` allows), not added to a word bit by bit. A list of one-leaf items of one or
-//! two bytes is moved by word instead: four bytes of items combined into one `writeu32`, and
-//! split from one `readu32`.
+//! read leaf by leaf with buffer calls (`writeu16`, `writef32`, and `writevectorf32x3`), not added
+//! to a word bit by bit. A list of one-leaf items of one or two bytes is moved by word instead:
+//! four bytes of items combined into one `writeu32`, and split from one `readu32`.
 
 use super::arrays::Items;
 use super::head::at_byte;
@@ -10,10 +9,10 @@ use super::read::{ReadContext, Reader};
 use super::values::Stores;
 use super::write::{Context, WriteLocals, Writer, local_number};
 use crate::codegen::emitter::Binding;
-use crate::layout::{Encoding, Layout, Leaf, LeafKind, LeafSlot, NodeId, PathId, WORD_BITS, mask};
+use crate::layout::{ByteVector, Encoding, Layout, Leaf, LeafKind, NodeId, PathId, WORD_BITS, mask};
 use crate::luau::builtins::{
-    BAND, BOR, EXTRACT, LSHIFT, MAX, READF32, READF64, READU8, READU16, READU32, READVEC, RSHIFT, WRITEF32, WRITEF64,
-    WRITEU8, WRITEU16, WRITEU32, WRITEVEC,
+    BAND, BOR, EXTRACT, LSHIFT, MAX, READF32, READF64, READU8, READU16, READU32, READVEC, READVEC2, RSHIFT, WRITEF32,
+    WRITEF64, WRITEU8, WRITEU16, WRITEU32, WRITEVEC, WRITEVEC2,
 };
 use crate::luau::{Block, ExprId, Name, Stmt, assign, increase, local, typed_local, when};
 
@@ -92,22 +91,20 @@ impl DirectLeaf {
     }
 }
 
-/// Whether vectors in padded lists are read and written whole, with `READVEC` and `WRITEVEC`,
-/// rather than each axis as its own f32. Off while Roblox keeps `buffer.readvectorf32x3` and
-/// `buffer.writevectorf32x3` behind fast flags: a module that calls them fails where the
-/// flags are off. To try it, turn the flags on in Studio and set this to `true`.
-const BUFFER_VECTORS: bool = false;
-
-/// The vectors of a padded item written and read whole, if `BUFFER_VECTORS` allows: those of
-/// three f32s in a row.
-fn whole_vectors(layout: &Layout, node: NodeId) -> Vec<[LeafSlot; 3]> {
-    if BUFFER_VECTORS { layout.byte_vectors(node) } else { Vec::new() }
+/// The vectors of a padded item written and read whole: those of two or three f32s in a row.
+fn whole_vectors(layout: &Layout, node: NodeId) -> Vec<ByteVector> {
+    layout.byte_vectors(node)
 }
 
 /// Which axis a leaf is of a vector in `vectors`, read or written whole, if it is one: 0 for the
 /// axis that holds the vector, and 1 or 2 for the others.
-pub(super) fn axis_of(vectors: &[[LeafSlot; 3]], slot: usize) -> Option<usize> {
-    vectors.iter().find_map(|axes| axes.iter().position(|axis| axis.index() == slot))
+pub(super) fn axis_of(vectors: &[ByteVector], slot: usize) -> Option<usize> {
+    vectors.iter().find_map(|vec| vec.axes().iter().position(|axis| axis.index() == slot))
+}
+
+/// The `ByteVector` whose first axis sits at `slot`, if any.
+pub(super) fn vector_at(vectors: &[ByteVector], slot: usize) -> Option<ByteVector> {
+    vectors.iter().copied().find(|vec| vec.first().index() == slot)
 }
 
 /// How many items of `bits` each, of one or two bytes, make one 32-bit word.
@@ -145,9 +142,9 @@ impl<'a> Writer<'_, '_, 'a> {
         (leaves.len() == 1 || has_float || all_raw).then_some(writes)
     }
 
-    /// The path of the vector whose axes are `axes`.
-    fn vector_path(&self, element: NodeId, axes: &[LeafSlot; 3]) -> PathId {
-        let axis = self.emitter.layout.leaf(element, axes[0]).path;
+    /// The path of the vector `vec`.
+    fn vector_path(&self, element: NodeId, vec: ByteVector) -> PathId {
+        let axis = self.emitter.layout.leaf(element, vec.first()).path;
         self.emitter.layout.path(axis).parent.expect("an axis is a field of its vector")
     }
 
@@ -161,7 +158,7 @@ impl<'a> Writer<'_, '_, 'a> {
         element: NodeId,
         writes: &[DirectLeaf],
         byte: Name<'a>,
-        vectors: &[[LeafSlot; 3]],
+        vectors: &[ByteVector],
         context: Context,
     ) -> Block<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
@@ -182,11 +179,11 @@ impl<'a> Writer<'_, '_, 'a> {
                 context,
                 Stores { include: &is_stored, predeclared: &[], raw: true },
             ));
-            for axes in vectors {
+            for &vec in vectors {
                 out.push(typed_local(
-                    locals.leaves[axes[0].index()],
+                    locals.leaves[vec.first().index()],
                     "Vector3",
-                    emitter.read(self.vector_path(element, axes)),
+                    emitter.read(self.vector_path(element, vec)),
                 ));
             }
             let mut order: Vec<(usize, Direct)> = writes
@@ -218,7 +215,11 @@ impl<'a> Writer<'_, '_, 'a> {
                     rest = &rest[2..];
                     continue;
                 }
-                let write = if is_first_axis(slot) { WRITEVEC } else { call.write() };
+                let write = match vector_at(vectors, slot) {
+                    Some(vec) if vec.is_vec2() => WRITEVEC2,
+                    Some(_) => WRITEVEC,
+                    None => call.write(),
+                };
                 out.push(ast.run(ast.invoke(write, [self.stream(), at_offset(offset), value_of(slot)])));
                 rest = &rest[1..];
             }
@@ -227,25 +228,29 @@ impl<'a> Writer<'_, '_, 'a> {
         })
     }
 
-    /// A padded list of items written with buffer calls, leaf by leaf.
+    /// A padded list of items written with buffer calls, leaf by leaf (and whole vectors via
+    /// `WRITEVEC`). `fetch` binds the item local for row lists; column lists (`@soa`) read each
+    /// field directly from its column binding and pass `None`.
     pub(super) fn write_whole(
         &self,
         element: NodeId,
         writes: &[DirectLeaf],
-        items: &Items<'a>,
+        position: Name<'a>,
+        total: ExprId,
+        fetch: Option<Stmt<'a>>,
         context: Context,
     ) -> Block<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let byte = emitter.temp('B');
         let vectors = whole_vectors(emitter.layout, element);
-        let mut body = vec![items.fetch(self)];
+        let mut body: Block<'a> = fetch.into_iter().collect();
         body.extend(self.write_whole_item(element, writes, byte, &vectors, context));
         let block = vec![
             local(byte, ast.floor_div(self.cursor(), ast.number(8))),
-            Stmt::For { variable: items.position, from: ast.number(1), to: items.total, body },
+            Stmt::For { variable: position, from: ast.number(1), to: total, body },
         ];
         let bits = emitter.layout.node(element).bits;
-        vec![Stmt::Do(block), increase(self.cursor(), ast.mul(items.total, ast.number(bits)))]
+        vec![Stmt::Do(block), increase(self.cursor(), ast.mul(total, ast.number(bits)))]
     }
 
     /// A list of one-leaf items of one or two bytes: four bytes' worth of items are combined
@@ -325,19 +330,20 @@ impl<'a> Writer<'_, '_, 'a> {
 }
 
 impl<'a> Reader<'_, '_, 'a> {
-    /// The vectors of a node read whole: in a padded list, those of three f32s in a row.
-    pub(super) fn byte_vectors(&self, context: ReadContext<'a>, node: NodeId) -> Vec<[LeafSlot; 3]> {
+    /// The vectors of a node read whole: in a padded list, those of two or three f32s in a row.
+    pub(super) fn byte_vectors(&self, context: ReadContext<'a>, node: NodeId) -> Vec<ByteVector> {
         if !context.start.is_aligned() {
             return Vec::new();
         }
         whole_vectors(self.emitter.layout, node)
     }
 
-    /// Reads a whole vector into `name`.
-    pub(super) fn vector_assign(&self, leaf: &Leaf, name: Name<'a>) -> Stmt<'a> {
+    /// Reads a whole vector (`vec2` or `vector`) into `name`.
+    pub(super) fn vector_assign(&self, leaf: &Leaf, vec: ByteVector, name: Name<'a>) -> Stmt<'a> {
         let ast = self.emitter.ast;
         let offset = at_byte(ast, leaf.position() / 8);
-        assign(ast.name(name), ast.invoke(READVEC, [self.source(), offset]))
+        let read = if vec.is_vec2() { READVEC2 } else { READVEC };
+        assign(ast.name(name), ast.invoke(read, [self.source(), offset]))
     }
 
     /// Reads a padded list of one-leaf items of one or two bytes four bytes at a time: one

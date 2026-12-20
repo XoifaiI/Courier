@@ -8,14 +8,13 @@ use super::whole::{Direct, is_raw_int};
 use super::write::{Context, WriteLocals, Writer, local_number};
 use crate::codegen::declarations::{compares_names_in_turn, enum_names, index_table_name};
 use crate::codegen::pieces::Piece;
-use crate::layout::{Encoding, Layout, Leaf, LeafKind, NodeId, PathId, bits_for, mask};
-use crate::luau::builtins::{BAND, MAX, MIN, ROUND};
+use crate::layout::{ByteVector, Encoding, Layout, Leaf, LeafKind, NodeId, PathId, Shape, ShapeId};
+use crate::luau::builtins::{BAND, FLOOR, MAX, MIN, READU32, WRITEVEC, WRITEVEC2};
 use crate::luau::{Ast, Block, ExprId, Name, Stmt, assign, local, when};
 use crate::schema::{EnumId, Schema};
 
-/// The most stored values one range check gathers, so its `math.max` stays a fast call, which
-/// takes up to three arguments.
-pub(super) const LIMITS_TOGETHER: usize = 3;
+/// The most arguments one `math.max` fast call takes natively before falling back to C.
+pub(super) const MAX_FAST_ARGS: usize = 5;
 
 /// Which leaves `store_leaves` stores, and how.
 #[derive(Clone, Copy)]
@@ -48,14 +47,6 @@ pub(super) struct Limit<'a> {
 pub(super) struct LeafRead<'a> {
     pub(super) statements: Block<'a>,
     pub(super) check: Option<Limit<'a>>,
-}
-
-/// Range checks gathered in order, so that up to `LIMITS_TOGETHER` in a row with the same
-/// largest value are made at once.
-#[derive(Default)]
-pub(super) struct LimitRun<'a> {
-    max: u64,
-    stored: Vec<Name<'a>>,
 }
 
 /// Whether a writer works out a leaf's number before the stream is touched, in
@@ -104,51 +95,122 @@ pub(super) fn cframe_axes(layout: &Layout, node: NodeId) -> Vec<Option<CFrameAxi
     axes
 }
 
-/// The largest of `terms`, in one `math.max` call. `terms` must not be empty.
-///
-/// Measured: Bench's strings, four heads checked at once, read 7% faster interpreted and 8%
-/// native with one call than with a call of three inside another.
-pub(super) fn largest(ast: &Ast<'_>, terms: Vec<ExprId>) -> ExprId {
-    match terms[..] {
-        [one] => one,
-        _ => ast.invoke(MAX, terms),
+/// All `Shape::Vector` / `Shape::Vec2` leaves of `node` whose axes are raw `f32` leaves (not
+/// CFrame positions), so a writer can pack them via `buffer.writevectorf32x3`/`x2(FLOAT_BITS, 0, v)`
+/// and read their `u32` words directly instead of per-axis `FloatToBits32` calls.
+fn real_vectors(layout: &Layout, node: NodeId) -> Vec<ByteVector> {
+    let leaves = layout.leaves(node);
+    let mut out = Vec::new();
+    fn visit(layout: &Layout, leaves: &[Leaf], shape: ShapeId, out: &mut Vec<ByteVector>) {
+        match layout.shape(shape) {
+            Shape::Vector(axes)
+                if axes.iter().all(|axis| matches!(leaves[axis.index()].kind, LeafKind::Value(Encoding::F32))) =>
+            {
+                out.push(ByteVector::Vec3(*axes));
+            }
+            Shape::Vec2(axes)
+                if axes.iter().all(|axis| matches!(leaves[axis.index()].kind, LeafKind::Value(Encoding::F32))) =>
+            {
+                out.push(ByteVector::Vec2(*axes));
+            }
+            Shape::Struct(fields) => {
+                for field in layout.fields(fields) {
+                    visit(layout, leaves, field.shape, out);
+                }
+            }
+            Shape::Leaf(_)
+            | Shape::Vector(_)
+            | Shape::Vec2(_)
+            | Shape::Rotation { .. }
+            | Shape::Unit { .. }
+            | Shape::Tail(_) => {}
+        }
     }
+    visit(layout, leaves, layout.node(node).shape, &mut out);
+    out
+}
+
+/// The largest of `terms`, nesting `math.max` at `MAX_FAST_ARGS` so every call stays on the
+/// native fastcall path. `terms` must not be empty.
+pub(super) fn max_tree(ast: &Ast<'_>, mut terms: Vec<ExprId>) -> ExprId {
+    debug_assert!(!terms.is_empty(), "max_tree needs at least one term");
+    while terms.len() > 1 {
+        let mut next = Vec::with_capacity(terms.len().div_ceil(MAX_FAST_ARGS));
+        let mut iter = terms.into_iter();
+        loop {
+            let chunk: Vec<ExprId> = iter.by_ref().take(MAX_FAST_ARGS).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            next.push(match chunk[..] {
+                [one] => one,
+                _ => ast.invoke(MAX, chunk),
+            });
+        }
+        terms = next;
+    }
+    terms[0]
 }
 
 /// Whether any of `stored`, which share a largest value, is above it. Several are checked with
-/// one `math.max`.
-///
-/// Measured: a message of two rotations and a cframe took 4 to 6 ns less to read, of 255, with
-/// one `math.max`.
+/// `math.max`.
 pub(super) fn limit_exceeded<'a>(ast: &Ast<'a>, stored: &[Name<'a>], max: u64) -> ExprId {
-    ast.gt(largest(ast, stored.iter().map(|name| ast.name(*name)).collect()), ast.number(max as f64))
+    let terms = stored.iter().map(|name| ast.name(*name)).collect();
+    ast.gt(max_tree(ast, terms), ast.number(max as f64))
 }
 
-impl<'a> LimitRun<'a> {
-    /// Whether `limit` can join the checks gathered so far.
-    pub(super) fn joins(&self, limit: Limit<'a>) -> bool {
-        !self.stored.is_empty() && self.max == limit.max && self.stored.len() < LIMITS_TOGETHER
-    }
-
-    /// Adds `limit` to the run. The run must be empty or `joins` must accept it.
-    pub(super) fn push(&mut self, limit: Limit<'a>) {
-        debug_assert!(
-            self.stored.is_empty() || self.joins(limit),
-            "a limit that cannot join the run, for its largest value or a full run, waits for `take` to end it"
-        );
-        self.max = limit.max;
-        self.stored.push(limit.stored);
-    }
-
-    /// The test for the checks gathered, if any, leaving none.
-    pub(super) fn take(&mut self, ast: &Ast<'a>) -> Option<ExprId> {
-        if self.stored.is_empty() {
-            return None;
+/// Groups `limits` by equal `max`, preserving first-seen order.
+fn group_limits<'a>(limits: &[Limit<'a>]) -> Vec<(u64, Vec<Name<'a>>)> {
+    let mut grouped: Vec<(u64, Vec<Name<'a>>)> = Vec::new();
+    for &limit in limits {
+        if let Some((_, names)) = grouped.iter_mut().find(|(max, _)| *max == limit.max) {
+            names.push(limit.stored);
+        } else {
+            grouped.push((limit.max, vec![limit.stored]));
         }
-        let test = limit_exceeded(ast, &self.stored, self.max);
-        self.stored.clear();
-        Some(test)
     }
+    grouped
+}
+
+/// Excess terms `max_tree(V_i) - max` for each distinct `max` in `limits`. Positive iff some
+/// limit was exceeded.
+pub(super) fn limit_excess_terms<'a>(ast: &Ast<'a>, limits: &[Limit<'a>]) -> Vec<ExprId> {
+    group_limits(limits)
+        .into_iter()
+        .map(|(max, names)| {
+            let terms = names.into_iter().map(|name| ast.name(name)).collect();
+            ast.sub(max_tree(ast, terms), ast.number(max as f64))
+        })
+        .collect()
+}
+
+/// One branchless boolean expression that is true iff any limit in `limits` is exceeded.
+pub(super) fn limits_test<'a>(ast: &Ast<'a>, limits: &[Limit<'a>]) -> Option<ExprId> {
+    if limits.is_empty() {
+        return None;
+    }
+    let grouped = group_limits(limits);
+    if let [(max, names)] = &grouped[..] {
+        return Some(limit_exceeded(ast, names, *max));
+    }
+    let excesses: Vec<ExprId> = grouped
+        .into_iter()
+        .map(|(max, names)| {
+            let terms = names.into_iter().map(|name| ast.name(name)).collect();
+            ast.sub(max_tree(ast, terms), ast.number(max as f64))
+        })
+        .collect();
+    Some(ast.gt(max_tree(ast, excesses), ast.number(0)))
+}
+
+/// Updates `bad = math.max(bad, ...)` with all excess terms of `limits`.
+pub(super) fn accumulate_bad<'a>(ast: &Ast<'a>, bad: Name<'a>, limits: &[Limit<'a>]) -> Option<Stmt<'a>> {
+    if limits.is_empty() {
+        return None;
+    }
+    let mut terms = vec![ast.name(bad)];
+    terms.extend(limit_excess_terms(ast, limits));
+    Some(assign(ast.name(bad), max_tree(ast, terms)))
 }
 
 impl<'a> Writer<'_, '_, 'a> {
@@ -220,6 +282,14 @@ impl<'a> Writer<'_, '_, 'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let leaves = emitter.layout.leaves(node);
         let axes = cframe_axes(emitter.layout, node);
+        let vectors: Vec<ByteVector> = if stores.raw {
+            Vec::new()
+        } else {
+            real_vectors(emitter.layout, node)
+                .into_iter()
+                .filter(|vec| vec.axes().iter().all(|a| (stores.include)(a.index()) && axes[a.index()].is_none()))
+                .collect()
+        };
         let mut positions: Vec<Option<[Name<'a>; 3]>> = vec![None; leaves.len()];
         // PackCFrame returns a cframe's position and its rotation's four parts at once.
         let pack = |rotation: usize, position: [Name<'a>; 3]| {
@@ -234,6 +304,19 @@ impl<'a> Writer<'_, '_, 'a> {
         let mut out = Vec::new();
         for (slot, leaf) in leaves.iter().enumerate() {
             if matches!(leaf.kind, LeafKind::Group { .. }) || !(stores.include)(slot) {
+                continue;
+            }
+            if let Some(vec) = vectors.iter().find(|v| v.axes().iter().any(|a| a.index() == slot)) {
+                if vec.first().index() == slot {
+                    let vec_path = emitter.layout.path(leaf.path).parent.expect("an axis is a field of its vector");
+                    let scratch = emitter.piece(Piece::FloatBits);
+                    let write = if vec.is_vec2() { WRITEVEC2 } else { WRITEVEC };
+                    out.push(ast.run(ast.invoke(write, [scratch, ast.number(0), emitter.read(vec_path)])));
+                    for (axis_idx, &axis_slot) in vec.axes().iter().enumerate() {
+                        let word = ast.invoke(READU32, [scratch, ast.number((axis_idx * 4) as u32)]);
+                        out.push(self.bind(axis_slot.index(), &locals.leaves, word, stores.predeclared));
+                    }
+                }
                 continue;
             }
             let value = match axes[slot] {
@@ -332,24 +415,31 @@ impl<'a> Writer<'_, '_, 'a> {
     }
 
     /// The number an int is stored as: less `min`, then wrapped to its width or clamped to its
-    /// range.
+    /// range and floored (stays in doubles: 1 `vroundsd` vs `bit32.band` f2i+and+i2f).
     pub(super) fn stored_int(&self, min: i64, span: u64, wraps: bool, value: ExprId) -> ExprId {
         let ast = self.emitter.ast;
         let offset = ast.minus(value, min as f64);
         if wraps {
             return ast.invoke(BAND, [offset, ast.hex(span)]);
         }
-        ast.invoke(BAND, [self.clamp(offset, span), ast.hex(mask(bits_for(span)))])
+        ast.invoke(FLOOR, [self.clamp(offset, span)])
     }
 
-    /// The number a float is stored as: its step from `min`, clamped to its range.
-    ///
-    /// Measured: `math.round` and `math.floor(x + 0.5)` took the same time natively, and the
-    /// floor 6% longer interpreted.
+    /// The number a float is stored as: its step from `min`, clamped to its range, rounded via
+    /// `math.floor(... + 0.5)` (1 x64 insn vs 5 for `math.round`). When `min` is not huge
+    /// relative to the range, `-min * inv + 0.5` folds into one constant add, eliminating both
+    /// `- min` and `+ 0.5`.
     pub(super) fn stored_float(&self, min: f64, step: f64, steps: u64, value: ExprId) -> ExprId {
         let ast = self.emitter.ast;
-        let scaled = ast.mul(ast.minus(value, min), ast.number(1.0 / step));
-        ast.invoke(ROUND, [self.clamp(scaled, steps)])
+        let inv = 1.0 / step;
+        let shifted = if min == 0.0 {
+            ast.plus(ast.mul(value, ast.number(inv)), 0.5)
+        } else if min.abs() <= (steps as f64) * step * 2.0 {
+            ast.plus(ast.mul(value, ast.number(inv)), -min * inv + 0.5)
+        } else {
+            ast.plus(ast.mul(ast.minus(value, min), ast.number(inv)), 0.5)
+        };
+        ast.invoke(FLOOR, [self.clamp(shifted, steps)])
     }
 
     /// Fails if `PackUnit` found no direction, which it marks by a NaN `first` part.
@@ -451,16 +541,6 @@ impl<'a> Reader<'_, '_, 'a> {
     fn enum_names(&self, id: EnumId) -> ExprId {
         let ast = self.emitter.ast;
         ast.name(enum_names(ast, self.emitter.schema.enumeration(id)))
-    }
-
-    /// Reads a placed leaf into its local, refusing a value out of range.
-    pub(super) fn leaf_assign(&self, context: ReadContext<'a>, leaf: &Leaf, name: Name<'a>) -> Block<'a> {
-        let ast = self.emitter.ast;
-        let LeafRead { mut statements, check } = self.leaf_read(context, leaf, name);
-        if let Some(limit) = check {
-            statements.push(when(limit_exceeded(ast, &[limit.stored], limit.max), vec![self.refuse()]));
-        }
-        statements
     }
 
     /// Reads a placed leaf into its local, and returns the check it still needs, which the
