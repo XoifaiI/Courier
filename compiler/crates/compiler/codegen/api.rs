@@ -3,9 +3,10 @@
 use super::declarations::{alias, handler_names};
 use super::emitter::Emitter;
 use super::luau_types::{
-    Perspective, Typed, arguments, call_type, function_type, handler_type, luau_type, parameters, returns, typed_fields,
+    Perspective, Typed, arguments, batch_parameters, call_type, function_type, handler_type, luau_type, parameters,
+    returns, typed_fields,
 };
-use super::message::{batch_parameters, batch_writer, batch_writer_name, deliver_function, writer, writer_name};
+use super::message::{batch_writer, batch_writer_name, deliver_function, writer, writer_name};
 use super::options::{Mode, Storage, Target};
 use super::pieces::{Piece, stream_position};
 use crate::layout::{EventLayout, Remote};
@@ -383,7 +384,7 @@ impl<'a> Api<'_, '_, 'a> {
             many(Audience::List, with(Typed::new("Recipients", "{ Player }"), &typed)),
         ];
         if self.emitter.schema.events[event.event].batch {
-            let batch_typed = batch_parameters(self.emitter, event);
+            let batch_typed = batch_parameters(self.emitter.schema, &self.emitter.schema.events[event.event].fields);
             let many_batch = |audience: Audience, parameters| {
                 let deliver = self.write_batch_to_streams(event);
                 Method::new(audience.batch_method(), parameters, None, vec![self.each_player(audience, deliver)])
@@ -416,7 +417,12 @@ impl<'a> Api<'_, '_, 'a> {
         let mut methods = vec![Method::new("Fire", typed, None, body)];
         if declared.batch {
             let batch_body = vec![self.write_batch_call(event, self.client_stream(self.remote(event)))];
-            methods.push(Method::new("FireBatch", batch_parameters(emitter, event), None, batch_body));
+            methods.push(Method::new(
+                "FireBatch",
+                batch_parameters(emitter.schema, &declared.fields),
+                None,
+                batch_body,
+            ));
         }
         methods
     }

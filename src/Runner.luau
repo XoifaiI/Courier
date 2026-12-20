@@ -87,7 +87,7 @@ local function Spawn(Handler: Handler, ...: any): thread
 	return Thread
 end
 
-local function Deliver(Record: Record?, Handler: Handler, Sender: Player?, ...: any)
+local function Deliver(Record: Record?, Handler: Handler, Sender: Player?, ...: any): ()
 	if Record then
 		Record:HandleMessage(Handler, Sender, ...)
 		return
@@ -104,7 +104,7 @@ local function Deliver(Record: Record?, Handler: Handler, Sender: Player?, ...: 
 	end
 end
 
-local function Deliver1(Record: Record?, Handler: Handler, Sender: Player?, A: any)
+local function Deliver1(Record: Record?, Handler: Handler, Sender: Player?, A: any): ()
 	if Record then
 		Record:HandleMessage(Handler, Sender, A)
 		return
@@ -121,7 +121,7 @@ local function Deliver1(Record: Record?, Handler: Handler, Sender: Player?, A: a
 	end
 end
 
-local function Deliver2(Record: Record?, Handler: Handler, Sender: Player?, A: any, B: any)
+local function Deliver2(Record: Record?, Handler: Handler, Sender: Player?, A: any, B: any): ()
 	if Record then
 		Record:HandleMessage(Handler, Sender, A, B)
 		return
@@ -138,7 +138,7 @@ local function Deliver2(Record: Record?, Handler: Handler, Sender: Player?, A: a
 	end
 end
 
-local function Deliver3(Record: Record?, Handler: Handler, Sender: Player?, A: any, B: any, C: any)
+local function Deliver3(Record: Record?, Handler: Handler, Sender: Player?, A: any, B: any, C: any): ()
 	if Record then
 		Record:HandleMessage(Handler, Sender, A, B, C)
 		return

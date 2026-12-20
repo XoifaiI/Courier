@@ -642,11 +642,13 @@ impl<'s> Parser<'s> {
             Type::Optional(inner) => (inner, true),
             _ => (ty, false),
         };
-        let Type::Array { element, bounds, mut form } = *self.schema.ty(list) else {
+        let Type::Array { element, bounds, .. } = *self.schema.ty(list) else {
             return Err(SchemaError::ListAttribute(first.name.text()).at(first.span));
         };
+        let (mut sorted, mut distinct, mut columns, mut deep, mut aligned) = (false, false, false, false, false);
         let mut soa_span = None;
         let mut deep_span = None;
+        let mut aligned_span = None;
         for attribute in attributes.iter().filter(is_list_attribute) {
             debug_assert!(attribute.arguments.is_empty(), "a field's attributes take no numbers");
             match attribute.name {
@@ -665,56 +667,65 @@ impl<'s> Parser<'s> {
                     if !fits {
                         return Err(SchemaError::SortedElements.at(attribute.span));
                     }
-                    form.sorted = true;
+                    sorted = true;
                 }
                 AttributeName::Distinct => {
                     if !self.schema.ty(element).is_key() {
                         return Err(SchemaError::DistinctElements.at(attribute.span));
                     }
-                    form.distinct = true;
+                    distinct = true;
                 }
                 AttributeName::Soa => {
                     if !matches!(*self.schema.ty(element), Type::Struct(_)) {
                         return Err(SchemaError::ColumnElements.at(attribute.span));
                     }
                     soa_span = Some(attribute.span);
-                    form.columns = true;
+                    columns = true;
                 }
                 AttributeName::Deep => {
                     deep_span = Some(attribute.span);
-                    form.deep = true;
+                    deep = true;
                 }
                 AttributeName::View => {
                     if !checks.is_none() {
                         return Err(SchemaError::CheckedView.at(attribute.span));
                     }
                     self.checks.view_list(element, attribute.span);
-                    form.view = true;
                 }
                 AttributeName::Aligned => {
-                    form.aligned = true;
+                    aligned_span = Some(attribute.span);
+                    aligned = true;
                 }
             }
         }
         if let Some(span) = deep_span
-            && !form.columns
+            && !columns
         {
             return Err(SchemaError::DeepWithoutSoa.at(span));
         }
         if let Some(span) = soa_span {
             let Type::Struct(id) = *self.schema.ty(element) else { unreachable!("checked above") };
-            self.checks.column_struct(id, form.deep, span);
+            self.checks.column_struct(id, deep, span);
         }
         if let Some(view) = view
-            && (form.sorted || form.distinct || form.columns || form.aligned)
+            && (sorted || distinct || columns || aligned)
         {
             return Err(SchemaError::ViewWith.at(view.span));
         }
-        if let Some(aligned) = attributes.iter().find(|attribute| attribute.name == AttributeName::Aligned)
-            && (form.sorted || form.view)
+        if let Some(span) = aligned_span
+            && sorted
         {
-            return Err(SchemaError::AlignedWith.at(aligned.span));
+            return Err(SchemaError::AlignedWith.at(span));
         }
+        let form = if view.is_some() {
+            ListForm::View
+        } else if sorted {
+            ListForm::Sorted { distinct }
+        } else if columns {
+            ListForm::Columns { deep, aligned }
+        } else {
+            ListForm::Plain { distinct, aligned }
+        };
         let list = self.schema.intern(Type::Array { element, bounds, form });
         Ok(if optional { self.schema.intern(Type::Optional(list)) } else { list })
     }
@@ -974,7 +985,7 @@ struct T { Z: u8? }",
         )
         .expect("a struct declared later, holding an optional only within a field's struct");
         let Type::Optional(list) = *schema.ty(schema.events[0].fields[0].ty) else { panic!("an optional list") };
-        assert!(matches!(schema.ty(list), Type::Array { form: ListForm { columns: true, .. }, .. }));
+        assert!(matches!(schema.ty(list), Type::Array { form: ListForm::Columns { deep: false, aligned: false }, .. }));
         let schema = parse("event E from Server @cold @delta { A: bool? }").expect("an optional bool is kept");
         assert!(schema.events[0].is_delta() && schema.events[0].weight == COLD_WEIGHT);
     }
@@ -991,7 +1002,10 @@ struct S { X: f32 @finite, Y: u8 }",
         let finite = FieldChecks { utf8: false, finite: true };
         assert_eq!(checks, [utf8, finite, finite, finite, utf8, FieldChecks::default()]);
         let Type::Optional(list) = *schema.ty(schema.events[0].fields[4].ty) else { panic!("an optional list") };
-        assert!(matches!(schema.ty(list), Type::Array { form: ListForm { distinct: true, .. }, .. }));
+        assert!(matches!(
+            schema.ty(list),
+            Type::Array { form: ListForm::Plain { distinct: true, aligned: false }, .. }
+        ));
         assert!(schema.is_checked(&schema.events[0].fields[5]), "a struct with a checked field is checked");
         assert!(!schema.holds_checks(schema.events[0].fields[0].ty), "a string holds no field");
 

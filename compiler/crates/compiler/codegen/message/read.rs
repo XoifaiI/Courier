@@ -31,7 +31,7 @@ use crate::luau::{
     Block, Branch, CallStyle, Compile, Declaration, Entry, ExprId, Function, Name, Stmt, TableStyle, TypedName, assign,
     increase, local, when, when_else,
 };
-use crate::schema::{RESULT_OK, Role, Side, UNION_TAG};
+use crate::schema::{ListForm, RESULT_OK, Role, Side, UNION_TAG};
 
 /// What the readers of one side's frames generate their code from, and the state they keep
 /// while they do.
@@ -458,6 +458,8 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
                 Some(LeafRead { statements, check }) => {
                     if let Some(limit) = check {
                         if size == HeadSize::Segments {
+                            // Keep each range check inside its `do ... end` scope so temps stay
+                            // under Luau's 200-local limit on wide segmented heads.
                             let mut scoped = statements;
                             if let Some(test) = limits_test(ast, &[limit]) {
                                 scoped.push(when(test, vec![self.refuse()]));
@@ -549,18 +551,18 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
                     let total = self.count_read(*count, locals, out);
                     self.read_map(context, *count, MapEntry { key: *key, value: *entry }, total, value, out);
                 }
-                Tail::Array { count, element, form, .. } if form.view => {
+                Tail::Array { count, element, form: ListForm::View, .. } => {
                     let total = self.count_read(*count, locals, out);
                     self.read_view(ReadContext { start: Start::Bit, ..context }, *element, total, value, out);
                 }
-                Tail::Array { count, element, form, .. } if form.sorted => {
+                Tail::Array { count, element, form: ListForm::Sorted { distinct }, .. } => {
                     let total = self.count_read(*count, locals, out);
-                    self.read_sorted(*element, form.distinct, total, value, out);
+                    self.read_sorted(*element, *distinct, total, value, out);
                 }
                 Tail::Array { count, element, form, .. } => {
                     let total = self.count_read(*count, locals, out);
                     self.read_items(context, tail, total, value, out);
-                    if form.distinct && self.checks_values() {
+                    if matches!(form, ListForm::Plain { distinct: true, .. }) && self.checks_values() {
                         out.push(self.refuse_repeats(*element, value, total));
                     }
                 }

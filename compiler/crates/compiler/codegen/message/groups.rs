@@ -10,7 +10,7 @@ use super::write::{Writer, local_number};
 use super::{CARRY, WORD};
 use crate::layout::{LeafSlot, NodeId};
 use crate::luau::builtins::{FLOOR, RSHIFT};
-use crate::luau::{Block, ExprId, Name, assign, local, when};
+use crate::luau::{Ast, Block, ExprId, Name, assign, local, when};
 
 impl<'a> Writer<'_, '_, 'a> {
     /// Packs each included group's digits into its leaves. A group is included by its low leaf.
@@ -94,11 +94,11 @@ pub(super) fn f64_reciprocal_div(base: u64, max_dividend: u64) -> Option<f64> {
     }
     let exact_ge = |candidate: f64| -> bool {
         let bits = candidate.to_bits();
-        let exp = ((bits >> 52) & 0x7FF) as i32;
-        if exp == 0 || exp == 0x7FF {
+        let exp = ((bits >> 52) & 0x7ff) as i32;
+        if exp == 0 || exp == 0x7ff {
             return false;
         }
-        let mantissa = u128::from((bits & 0x000F_FFFF_FFFF_FFFF) | (1u64 << 52));
+        let mantissa = u128::from((bits & 0x000f_ffff_ffff_ffff) | (1u64 << 52));
         let shift = (1023 + 52 - exp) as u32;
         shift < 128 && mantissa.checked_mul(u128::from(base)).is_some_and(|p| p >= (1u128 << shift))
     };
@@ -128,6 +128,19 @@ pub(super) fn f64_reciprocal_div(base: u64, max_dividend: u64) -> Option<f64> {
         }
     }
     Some(inv)
+}
+
+/// Emits exact integer floor division `dividend // base` for `0 <= dividend <= max_dividend`,
+/// preferring 32-bit shift/multiply, then an exact IEEE-754 f64 reciprocal, then `//`.
+pub(super) fn div_by_base<'a>(ast: &Ast<'a>, dividend: ExprId, base: u64, max_dividend: u64) -> ExprId {
+    match magic_div(base, max_dividend) {
+        Some((1, shift)) => ast.invoke(RSHIFT, [dividend, ast.number(shift)]),
+        Some((magic, shift)) => ast.invoke(RSHIFT, [ast.mul(dividend, ast.number(magic as f64)), ast.number(shift)]),
+        None => match f64_reciprocal_div(base, max_dividend) {
+            Some(inv) => ast.invoke(FLOOR, [ast.mul(dividend, ast.number(inv))]),
+            None => ast.floor_div(dividend, ast.number(base as f64)),
+        },
+    }
 }
 
 impl<'a> Reader<'_, '_, 'a> {
@@ -176,16 +189,7 @@ impl<'a> Reader<'_, '_, 'a> {
                     break;
                 }
                 let next = emitter.temp('Q');
-                let div = match magic_div(digit.base, max_dividend) {
-                    Some((1, shift)) => ast.invoke(RSHIFT, [ast.name(quotient), ast.number(shift)]),
-                    Some((magic, shift)) => {
-                        ast.invoke(RSHIFT, [ast.mul(ast.name(quotient), ast.number(magic as f64)), ast.number(shift)])
-                    }
-                    None => match f64_reciprocal_div(digit.base, max_dividend) {
-                        Some(inv) => ast.invoke(FLOOR, [ast.mul(ast.name(quotient), ast.number(inv))]),
-                        None => ast.floor_div(ast.name(quotient), ast.number(digit.base as f64)),
-                    },
-                };
+                let div = div_by_base(ast, ast.name(quotient), digit.base, max_dividend);
                 out.push(local(next, div));
                 let rest = ast.sub(ast.name(quotient), ast.mul(ast.name(next), ast.number(digit.base as f64)));
                 digits[member.index()] = Some(rest);
@@ -259,7 +263,7 @@ mod tests {
 
     #[test]
     fn f64_reciprocal_div_is_exact_at_boundaries() {
-        let inv = f64_reciprocal_div(2049, 129_037_854_734).expect("Blueprint 37-bit group uses f64 reciprocal");
+        let inv = f64_reciprocal_div(2049, 129_037_854_734).expect("37-bit group uses f64 reciprocal");
         for q in [0u64, 1, 2048, 2049, 2050, 4097, 4098, 62_976_014 * 2049, 62_976_014 * 2049 + 2048, 129_037_854_734] {
             assert_eq!(((q as f64) * inv).floor() as u64, q / 2049, "q={q}");
         }

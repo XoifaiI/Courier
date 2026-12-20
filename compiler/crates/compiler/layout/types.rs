@@ -666,35 +666,43 @@ impl<'a> Layout<'a> {
         out
     }
 
+    /// Whether `axes` are placed f32 leaves sitting side by side starting on a byte boundary.
+    fn is_byte_aligned_f32_axes(&self, node: NodeId, axes: &[LeafSlot]) -> bool {
+        let Some((&first, rest)) = axes.split_first() else { return false };
+        let origin = self.leaf(node, first);
+        if !matches!(origin.kind, LeafKind::Value(Encoding::F32))
+            || !origin.is_placed()
+            || !origin.position().is_multiple_of(8)
+        {
+            return false;
+        }
+        rest.iter().enumerate().all(|(index, &slot)| {
+            let leaf = self.leaf(node, slot);
+            matches!(leaf.kind, LeafKind::Value(Encoding::F32))
+                && leaf.is_placed()
+                && leaf.position() == origin.position() + (index as u32 + 1) * 32
+        })
+    }
+
     fn collect_byte_vectors(&self, node: NodeId, shape: ShapeId, out: &mut Vec<ByteVector>) {
         match self.shape(shape) {
-            Shape::Vector(axes) => {
-                let [x, y, z] = axes.map(|axis| self.leaf(node, axis));
-                let real = [x, y, z]
-                    .iter()
-                    .all(|leaf| matches!(leaf.kind, LeafKind::Value(Encoding::F32)) && leaf.is_placed());
-                if real
-                    && x.position().is_multiple_of(8)
-                    && y.position() == x.position() + 32
-                    && z.position() == x.position() + 64
-                {
-                    out.push(ByteVector::Vec3(*axes));
-                }
+            Shape::Vector(axes) if self.is_byte_aligned_f32_axes(node, axes) => {
+                out.push(ByteVector::Vec3(*axes));
             }
-            Shape::Vec2(axes) => {
-                let [x, y] = axes.map(|axis| self.leaf(node, axis));
-                let real =
-                    [x, y].iter().all(|leaf| matches!(leaf.kind, LeafKind::Value(Encoding::F32)) && leaf.is_placed());
-                if real && x.position().is_multiple_of(8) && y.position() == x.position() + 32 {
-                    out.push(ByteVector::Vec2(*axes));
-                }
+            Shape::Vec2(axes) if self.is_byte_aligned_f32_axes(node, axes) => {
+                out.push(ByteVector::Vec2(*axes));
             }
             Shape::Struct(fields) => {
                 for field in self.fields(fields) {
                     self.collect_byte_vectors(node, field.shape, out);
                 }
             }
-            Shape::Leaf(_) | Shape::Rotation { .. } | Shape::Unit { .. } | Shape::Tail(_) => {}
+            Shape::Leaf(_)
+            | Shape::Vector(_)
+            | Shape::Vec2(_)
+            | Shape::Rotation { .. }
+            | Shape::Unit { .. }
+            | Shape::Tail(_) => {}
         }
     }
 

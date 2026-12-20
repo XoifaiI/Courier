@@ -7,7 +7,7 @@
 
 use super::accumulator::{Accumulator, bits_below_cursor};
 use super::arrays::Items;
-use super::groups::magic_div;
+use super::groups::div_by_base;
 use super::read::{ReadContext, Reader};
 use super::values::Stores;
 use super::write::{Context, WriteLocals, Writer, local_number};
@@ -253,13 +253,7 @@ impl<'a> Reader<'_, '_, 'a> {
         let target =
             ast.index(ast.name(split.list), ast.add(ast.name(split.items_before), ast.name(split.digit_position)));
         let max_dividend = if chunk.bits < 32 { (1u64 << chunk.bits) - 1 } else { u64::from(u32::MAX) };
-        let next_rest = match magic_div(chunk.base, max_dividend) {
-            Some((1, shift)) => ast.invoke(RSHIFT, [ast.name(split.value), ast.number(shift)]),
-            Some((magic, shift)) => {
-                ast.invoke(RSHIFT, [ast.mul(ast.name(split.value), ast.number(magic as f64)), ast.number(shift)])
-            }
-            None => ast.floor_div(ast.name(split.value), base),
-        };
+        let next_rest = div_by_base(ast, ast.name(split.value), chunk.base, max_dividend);
         let mut out = vec![Stmt::For {
             variable: split.digit_position,
             from: ast.number(1),

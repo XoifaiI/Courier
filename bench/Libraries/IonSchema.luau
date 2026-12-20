@@ -1,18 +1,28 @@
 --!strict
 
 --[=[
-	IonSchema: the 100 events of Tests expressed in Ion v0.2's codecs, used by both runtime Ion
-	and Ion's optional AOT compiler. Each field uses Ion's smallest codec that satisfies its range
-	and step: Ion.range (<= 16 bits), Ion.vec3Q (6B or 4B packed), Ion.rot32 (4B), Ion.cframeQ,
-	Ion.tagged with "Kind", Ion.soaColumns for @soa lists, Ion.fixedArray for exact-length lists,
-	and Ion.u16 for BasePart indices (converted to/from Tests.Parts in the adapter, as Ion has no
-	Instance codec).
+	IonSchema: the 100 events of Tests expressed in Ion v0.2's codecs, plus the shared Library
+	adapter used by both runtime Ion (`Ion.luau`) and AOT-compiled Ion (`IonAOT.luau`). Each field
+	uses Ion's smallest codec that satisfies its range and step: Ion.range (<= 16 bits), Ion.vec3Q
+	(6B or 4B packed), Ion.rot32 (4B), Ion.cframeQ, Ion.tagged with "Kind", Ion.soaColumns for
+	@soa lists, Ion.fixedArray for exact-length lists, and Ion.u16 for BasePart indices (converted
+	to/from Tests.Parts in the adapter, as Ion has no Instance codec).
 
-	Return type: factory function (Ion) -> schema table for Ion.net
+	Return type: module table with BuildSchema and BuildLibrary
 	Example usage:
-		local Schema = IonSchema(Ion)
-		local Net = Ion.net("Bench", Schema)
+		local Library = IonSchema.BuildLibrary(Ion, "Ion", "Bench", nil)
 --]=]
+
+local Adapter = require("./Adapter")
+local Tests = require("../Tests")
+
+local PART_EVENTS: { [string]: boolean } = {
+	Melee = true,
+	Parry = true,
+	Knockback = true,
+	Revive = true,
+	Door = true,
+}
 
 local function BuildSchema(Ion: any): { [string]: any }
 	local U8, U16, U32 = Ion.u8, Ion.u16, Ion.u32
@@ -254,4 +264,66 @@ local function BuildSchema(Ion: any): { [string]: any }
 	}
 end
 
-return BuildSchema
+local function BuildLibrary(Ion: any, Label: string, NetName: string, Compiled: any?): Adapter.Library
+	local PartIndex: { [Instance]: number } = {}
+
+	local function IndexOf(Part: Instance): number
+		if next(PartIndex) == nil then
+			for Index, Each in Tests.Parts() do
+				PartIndex[Each] = Index
+			end
+		end
+		return assert(PartIndex[Part], `{Label}: the part is not in Tests.Parts`)
+	end
+
+	local Options = if Compiled ~= nil then { compiled = Compiled } else nil
+	local Net = Ion.net(NetName, BuildSchema(Ion), Options)
+
+	local Fire: { [string]: (Message: Tests.Message) -> () } = {}
+
+	for _, Event in Tests.Events do
+		local Channel = assert(Net[Event.Name], `{Label}: no channel for {Event.Name}`)
+		local Send = Channel.send
+		local Values = Adapter.Positions(Event)
+		if PART_EVENTS[Event.Name] then
+			local Count = #Event.Fields
+			if Count == 1 then
+				Fire[Event.Name] = function(Message: Tests.Message)
+					Send(IndexOf(Message[1]))
+				end
+			elseif Count == 2 then
+				Fire[Event.Name] = function(Message: Tests.Message)
+					Send(IndexOf(Message[1]), Message[2])
+				end
+			else
+				Fire[Event.Name] = function(Message: Tests.Message)
+					Send(IndexOf(Message[1]), Message[2], Message[3])
+				end
+			end
+		else
+			Fire[Event.Name] = function(Message: Tests.Message)
+				Send(Values(Message))
+			end
+		end
+	end
+
+	return {
+		Form = { Columns = true },
+		Fire = Fire,
+		On = function(Event: string, Handler: (Player, ...any) -> ())
+			local Channel = assert(Net[Event], `{Label}: no channel for {Event}`)
+			if PART_EVENTS[Event] then
+				Channel.on(function(Player: Player, Index: number, ...: any)
+					Handler(Player, Tests.Parts()[Index], ...)
+				end)
+			else
+				Channel.on(Handler)
+			end
+		end,
+	}
+end
+
+return {
+	BuildSchema = BuildSchema,
+	BuildLibrary = BuildLibrary,
+}

@@ -39,10 +39,21 @@ const MASK_WORD: u32 = 24;
 
 /// The range of a sorted list's items, from its element's only leaf, an int: `min` to
 /// `min + span`. The first item is sent less `min`, in `bits`.
+#[derive(Clone, Copy)]
 struct ItemRange {
     min: i64,
     span: u64,
     bits: u32,
+}
+
+/// The shared locals and bounds of a sorted list being written or read.
+#[derive(Clone, Copy)]
+struct SortedList<'a> {
+    list: Name<'a>,
+    previous: Name<'a>,
+    total: ExprId,
+    distinct: bool,
+    range: ItemRange,
 }
 
 impl ItemRange {
@@ -74,7 +85,7 @@ impl<'a> Writer<'_, '_, 'a> {
         }
         let high = ast.invoke(RSHIFT, [first, ast.number(16)]);
         let joined = ast.add(high, ast.mul(order, ast.number(f64::from(1u32 << (bits - 16)))));
-        vec![append(ast.invoke(BAND, [first, ast.hex(0xFFFF)]), 16), append(joined, bits - 16 + SORTED_K_BITS)]
+        vec![append(ast.invoke(BAND, [first, ast.hex(0xffff)]), 16), append(joined, bits - 16 + SORTED_K_BITS)]
     }
 
     /// Writes a sorted list of `total` items, raising an error on an item out of order or out
@@ -88,10 +99,12 @@ impl<'a> Writer<'_, '_, 'a> {
         context: Context,
     ) -> Block<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
-        let ItemRange { min, span, bits } = ItemRange::of(emitter.layout, element);
+        let range = ItemRange::of(emitter.layout, element);
+        let ItemRange { min, span, bits } = range;
         let list = emitter.temp('L');
         let (previous, last, spread, order) =
             (emitter.temp('P'), emitter.temp('N'), emitter.temp('D'), emitter.temp('K'));
+        let sorted = SortedList { list, previous, total, distinct, range };
         let item = |at: ExprId| item_at(ast, list, at, min);
         let between = if distinct { "above" } else { "at least" };
         let message = format!(
@@ -129,9 +142,9 @@ impl<'a> Writer<'_, '_, 'a> {
             self.check_room(ast.number(bits + SORTED_K_BITS)),
         ];
         body.extend(self.append_head(ast.name(previous), ast.name(order), bits));
-        let gaps = self.write_gaps(list, previous, order, total, distinct, min, span, fail());
+        let gaps = self.write_gaps(sorted, order, fail());
         if distinct {
-            let bitmask = self.write_mask(list, previous, last, spread, total, min, fail());
+            let bitmask = self.write_mask(sorted, last, spread, fail());
             body.push(when_else(ast.eq(ast.name(order), ast.number(MASK_ORDER)), bitmask, gaps));
         } else {
             body.extend(gaps);
@@ -143,19 +156,9 @@ impl<'a> Writer<'_, '_, 'a> {
     /// Exp-Golomb code of order `order`, running `fail` on an item out of order or out of range.
     /// Hoists `2^order` out of the loop and inlines the fast <= `WINDOW_BITS` code path so
     /// `shifted` and `top` are computed once per item rather than twice.
-    #[allow(clippy::too_many_arguments)]
-    fn write_gaps(
-        &self,
-        list: Name<'a>,
-        previous: Name<'a>,
-        order: Name<'a>,
-        total: ExprId,
-        distinct: bool,
-        min: i64,
-        span: u64,
-        fail: Block<'a>,
-    ) -> Block<'a> {
+    fn write_gaps(&self, sorted: SortedList<'a>, order: Name<'a>, fail: Block<'a>) -> Block<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let SortedList { list, previous, total, distinct, range: ItemRange { min, span, .. } } = sorted;
         let (order_pow, position, value, gap, shifted, top) = (
             emitter.temp('Q'),
             emitter.temp('I'),
@@ -213,18 +216,9 @@ impl<'a> Writer<'_, '_, 'a> {
     /// first item, up to `last`, running `fail` on an item that is not above the one before or
     /// is past the last. Room for every bit is checked once: an item that passes is at most
     /// `last`, so no bit past it is written.
-    #[allow(clippy::too_many_arguments)]
-    fn write_mask(
-        &self,
-        list: Name<'a>,
-        previous: Name<'a>,
-        last: Name<'a>,
-        spread: Name<'a>,
-        total: ExprId,
-        min: i64,
-        fail: Block<'a>,
-    ) -> Block<'a> {
+    fn write_mask(&self, sorted: SortedList<'a>, last: Name<'a>, spread: Name<'a>, fail: Block<'a>) -> Block<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let SortedList { list, previous, total, range: ItemRange { min, .. }, .. } = sorted;
         let (bits, base, position, value) =
             (emitter.temp('T'), emitter.temp('B'), emitter.temp('I'), emitter.temp('V'));
         let append = |value: ExprId, width: ExprId| {
@@ -269,18 +263,11 @@ impl<'a> Reader<'_, '_, 'a> {
         out: &mut Block<'a>,
     ) {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
-        let ItemRange { min, span, bits } = ItemRange::of(emitter.layout, element);
+        let range = ItemRange::of(emitter.layout, element);
+        let ItemRange { min, span, bits } = range;
         let (previous, order) = (emitter.temp('P'), emitter.temp('K'));
+        let sorted = SortedList { list, previous, total, distinct, range };
         let peek = |at: ExprId| self.emitter.call(Piece::Peek, [self.source(), at]);
-        let first = if bits <= BITS_PAST_CURSOR {
-            ast.invoke(BAND, [peek(self.cursor()), ast.hex(mask(bits))])
-        } else {
-            let high = ast.invoke(BAND, [peek(ast.add(self.cursor(), ast.number(16))), ast.hex(mask(bits - 16))]);
-            ast.add(
-                ast.invoke(BAND, [peek(self.cursor()), ast.hex(0xFFFF)]),
-                ast.invoke(LSHIFT, [high, ast.number(16)]),
-            )
-        };
         // A bit at least for each item after the first, as a gap or a bit of a bitmask.
         let least = ast.add(total, ast.number(f64::from(bits + SORTED_K_BITS - 1)));
         // A distinct list's order may also be `MASK_ORDER`, which the order's bits hold.
@@ -306,6 +293,15 @@ impl<'a> Reader<'_, '_, 'a> {
                 increase(self.cursor(), ast.number(bits + SORTED_K_BITS)),
             ]
         } else {
+            let first = if bits <= BITS_PAST_CURSOR {
+                ast.invoke(BAND, [peek(self.cursor()), ast.hex(mask(bits))])
+            } else {
+                let high = ast.invoke(BAND, [peek(ast.add(self.cursor(), ast.number(16))), ast.hex(mask(bits - 16))]);
+                ast.add(
+                    ast.invoke(BAND, [peek(self.cursor()), ast.hex(0xffff)]),
+                    ast.invoke(LSHIFT, [high, ast.number(16)]),
+                )
+            };
             vec![
                 local(previous, first),
                 increase(self.cursor(), ast.number(bits)),
@@ -317,9 +313,9 @@ impl<'a> Reader<'_, '_, 'a> {
             body.push(when(head_bad, vec![self.refuse()]));
         }
         body.push(assign(ast.index(ast.name(list), ast.number(1)), ast.plus(ast.name(previous), min as f64)));
-        let gaps = self.read_gaps(list, previous, order, total, distinct, min, span);
+        let gaps = self.read_gaps(sorted, order);
         if distinct {
-            let bitmask = self.read_mask(list, previous, total, min, span);
+            let bitmask = self.read_mask(sorted);
             body.push(when_else(ast.eq(ast.name(order), ast.number(MASK_ORDER)), bitmask, gaps));
         } else {
             body.extend(gaps);
@@ -335,18 +331,9 @@ impl<'a> Reader<'_, '_, 'a> {
     /// `order`, into `list`, after `previous`, the first item less `min`. Hoists `2^order` out
     /// of the loop and inlines the fast <= `WINDOW_BITS` path, calling `ReadCodedSlow` only on
     /// long codes.
-    #[allow(clippy::too_many_arguments)]
-    fn read_gaps(
-        &self,
-        list: Name<'a>,
-        previous: Name<'a>,
-        order: Name<'a>,
-        total: ExprId,
-        distinct: bool,
-        min: i64,
-        span: u64,
-    ) -> Block<'a> {
+    fn read_gaps(&self, sorted: SortedList<'a>, order: Name<'a>) -> Block<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let SortedList { list, previous, total, distinct, range: ItemRange { min, span, .. } } = sorted;
         let (order_pow, position, window, zeros, payload, length, gap) = (
             emitter.temp('Q'),
             emitter.temp('I'),
@@ -401,8 +388,9 @@ impl<'a> Reader<'_, '_, 'a> {
     /// item less `min`: a word of `MASK_WORD` bits at a time, taking its set bits until the list
     /// has `total` items, then moving the cursor to just past the last one. Every reader refuses
     /// a bitmask that runs past the frame's bits, so a run of zeros cannot read on forever.
-    fn read_mask(&self, list: Name<'a>, previous: Name<'a>, total: ExprId, min: i64, span: u64) -> Block<'a> {
+    fn read_mask(&self, sorted: SortedList<'a>) -> Block<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let SortedList { list, previous, total, range: ItemRange { min, span, .. }, .. } = sorted;
         let (base, found, word, skip, bit) =
             (emitter.temp('B'), emitter.temp('F'), emitter.temp('U'), emitter.temp('S'), emitter.temp('X'));
         let past_bits = || when(ast.gt(self.cursor(), self.bit_limit()), vec![self.refuse()]);

@@ -10,7 +10,7 @@ use super::HeadCheck;
 use super::read::{ReadContext, ReadLocals, Reader};
 use super::write::{Context, Writer};
 use crate::codegen::emitter::{Binding, Emitter};
-use crate::layout::{NodeId, PathId, Shape, ShapeField, ShapeId};
+use crate::layout::{ByteVector, NodeId, PathId, Shape, ShapeField, ShapeId};
 use crate::luau::builtins::TABLE_CREATE;
 use crate::luau::{BinOp, Block, Entry, ExprId, Name, Stmt, TableStyle, assign, local, when};
 
@@ -76,33 +76,32 @@ impl<'a> Columns<'a> {
     }
 }
 
-/// Walks `fields`, declaring a local for each nested table and leaf column, binding each leaf's
-/// `PathId` to `Binding::Column`, and recording `(dotted_name, local)` in `leaves`.
-#[allow(clippy::too_many_arguments)]
-fn bind_write_columns<'a>(
-    emitter: &Emitter<'_, 'a>,
-    parent_expr: ExprId,
-    parent_path: PathId,
-    prefix: &str,
-    fields: &[ColumnField<'a>],
+/// Walks a `@soa` column tree during writing, binding each leaf's `PathId` to `Binding::Column`
+/// and collecting `(dotted_name, local)` for the equal-length check.
+struct ColumnBinder<'b, 'e, 'a> {
+    emitter: &'b Emitter<'e, 'a>,
     position: Name<'a>,
-    out: &mut Block<'a>,
-    leaves: &mut Vec<(String, Name<'a>)>,
-) {
-    let (ast, layout) = (emitter.ast, emitter.layout);
-    for entry in fields {
-        let child_path = layout.child(parent_path, entry.field);
-        let dotted = if prefix.is_empty() { entry.field.to_string() } else { format!("{prefix}.{}", entry.field) };
-        match &entry.kind {
-            ColumnKind::Leaf(column) => {
-                out.push(local(*column, ast.field(parent_expr, entry.field)));
-                emitter.bind(child_path, Binding::Column { column: *column, position });
-                leaves.push((dotted, *column));
-            }
-            ColumnKind::Nested(sub) => {
-                let table = emitter.temp('L');
-                out.push(local(table, ast.field(parent_expr, entry.field)));
-                bind_write_columns(emitter, ast.name(table), child_path, &dotted, sub, position, out, leaves);
+    out: &'b mut Block<'a>,
+    leaves: Vec<(String, Name<'a>)>,
+}
+
+impl<'a> ColumnBinder<'_, '_, 'a> {
+    fn bind(&mut self, parent_expr: ExprId, parent_path: PathId, prefix: &str, fields: &[ColumnField<'a>]) {
+        let (ast, layout) = (self.emitter.ast, self.emitter.layout);
+        for entry in fields {
+            let child_path = layout.child(parent_path, entry.field);
+            let dotted = if prefix.is_empty() { entry.field.to_string() } else { format!("{prefix}.{}", entry.field) };
+            match &entry.kind {
+                ColumnKind::Leaf(column) => {
+                    self.out.push(local(*column, ast.field(parent_expr, entry.field)));
+                    self.emitter.bind(child_path, Binding::Column { column: *column, position: self.position });
+                    self.leaves.push((dotted, *column));
+                }
+                ColumnKind::Nested(sub) => {
+                    let table = self.emitter.temp('L');
+                    self.out.push(local(table, ast.field(parent_expr, entry.field)));
+                    self.bind(ast.name(table), child_path, &dotted, sub);
+                }
             }
         }
     }
@@ -155,8 +154,9 @@ impl<'a> Writer<'_, '_, 'a> {
         let columns = Columns::new(emitter, element, deep);
         let mut out = vec![local(list, emitter.read(path))];
         let base = layout.node(element).base;
-        let mut leaves = Vec::new();
-        bind_write_columns(emitter, ast.name(list), base, "", &columns.fields, position, &mut out, &mut leaves);
+        let mut binder = ColumnBinder { emitter, position, out: &mut out, leaves: Vec::new() };
+        binder.bind(ast.name(list), base, "", &columns.fields);
+        let leaves = binder.leaves;
 
         let (first, rest) = leaves.split_first().expect("a list held as columns has a field");
         let length = |column: Name<'a>| ast.length(ast.name(column));
@@ -193,7 +193,7 @@ impl<'a> Writer<'_, '_, 'a> {
 struct ReadValues<'r> {
     leaves: &'r [ExprId],
     tails: &'r [ExprId],
-    vectors: &'r [crate::layout::ByteVector],
+    vectors: &'r [ByteVector],
 }
 
 impl<'a> Reader<'_, '_, 'a> {

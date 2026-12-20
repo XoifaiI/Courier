@@ -11,6 +11,13 @@ use std::collections::HashMap;
 use super::types::{Declaration, Schema, StructId, Type, TypeId};
 use super::{SchemaError, SchemaFailure, Span};
 
+/// A `@soa` list's struct check, recorded during parsing and verified once cycles are ruled out.
+struct ColumnStructCheck {
+    id: StructId,
+    deep: bool,
+    span: Span,
+}
+
 /// What the checks after parsing look at, recorded while the unit is read.
 #[derive(Default)]
 pub(super) struct UnitChecks {
@@ -18,8 +25,8 @@ pub(super) struct UnitChecks {
     declaration_spans: HashMap<Declaration, Span>,
     /// Each unreliable event's index in `schema.events`, and where it was declared.
     unreliable_events: Vec<(usize, Span)>,
-    /// The struct of each `@soa` list, whether `@deep` was written, and where the attribute was written.
-    column_structs: Vec<(StructId, bool, Span)>,
+    /// Each `@soa` list's struct check.
+    column_structs: Vec<ColumnStructCheck>,
     /// The item type of each `@view` list, and where the attribute was written.
     view_lists: Vec<(TypeId, Span)>,
     /// Each delta event's index in `schema.events`, and where `@delta` was written.
@@ -36,7 +43,7 @@ impl UnitChecks {
     }
 
     pub(super) fn column_struct(&mut self, id: StructId, deep: bool, span: Span) {
-        self.column_structs.push((id, deep, span));
+        self.column_structs.push(ColumnStructCheck { id, deep, span });
     }
 
     pub(super) fn view_list(&mut self, element: TypeId, span: Span) {
@@ -92,9 +99,9 @@ impl UnitChecks {
     /// field's list must be as long, so none may hold a nil. With `@deep`, nested structs are
     /// split into columns too, so their fields may not hold nil either. A struct always has a field.
     fn column_structs_hold_no_nil(&self, schema: &Schema) -> Result<(), SchemaFailure> {
-        for &(id, deep, span) in &self.column_structs {
-            if struct_has_nil_field(schema, id, deep) {
-                return Err(SchemaError::ColumnElements.at(span));
+        for check in &self.column_structs {
+            if struct_has_nil_field(schema, check.id, check.deep) {
+                return Err(SchemaError::ColumnElements.at(check.span));
             }
         }
         Ok(())

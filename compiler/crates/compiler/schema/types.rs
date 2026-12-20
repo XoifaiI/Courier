@@ -66,22 +66,41 @@ impl Bounds {
     }
 }
 
-/// Which attributes a list carries: `@sorted`, `@distinct`, `@soa` (`columns`), `@deep`, `@view`
-/// and `@aligned`. What each means is in `AttributeName`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ListForm {
-    pub sorted: bool,
-    pub distinct: bool,
-    pub columns: bool,
-    pub deep: bool,
-    pub view: bool,
-    pub aligned: bool,
+/// How a list is laid out on the wire and represented in Luau. Invalid attribute combinations
+/// (`@view` with anything else, `@deep` without `@soa`, `@aligned` with `@sorted`, etc.) are
+/// unrepresentable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListForm {
+    /// A regular list of items, optionally `@distinct` and/or `@aligned`.
+    Plain { distinct: bool, aligned: bool },
+    /// `@sorted` integers sent as Exp-Golomb gaps (or a bitmask when `distinct`).
+    Sorted { distinct: bool },
+    /// `@soa` struct-of-lists (`deep` also splits nested structs into columns), optionally `@aligned`.
+    Columns { deep: bool, aligned: bool },
+    /// `@view`: lazy zero-allocation reader `{ Count, Read(Index) }`.
+    View,
+}
+
+impl Default for ListForm {
+    fn default() -> ListForm {
+        ListForm::Plain { distinct: false, aligned: false }
+    }
 }
 
 impl ListForm {
     /// Whether the list carries none of the attributes.
     pub fn is_plain(self) -> bool {
         self == ListForm::default()
+    }
+
+    /// Whether the list carries `@sorted`.
+    pub fn is_sorted(self) -> bool {
+        matches!(self, ListForm::Sorted { .. })
+    }
+
+    /// Whether the list carries `@aligned`.
+    pub fn is_aligned(self) -> bool {
+        matches!(self, ListForm::Plain { aligned: true, .. } | ListForm::Columns { aligned: true, .. })
     }
 }
 

@@ -2,6 +2,7 @@
 //! event that can outgrow its stream. Read from a finished layout; the codegen never uses it.
 
 use super::types::{BytesKind, Count, Layout, LeafKind, MAX_PADDING_BITS, NodeId, Tail, ascii_bytes};
+use crate::schema::ListForm;
 
 /// `MAX_PADDING_BITS`, as the bits it adds to a most.
 const MAX_PADDING: u64 = MAX_PADDING_BITS as u64;
@@ -73,7 +74,7 @@ impl Layout<'_> {
                 Tail::Optional { node, .. } => self.most(node)?,
                 Tail::Array { count, element, chunk, padded, form, .. } => {
                     let max = count.max()?;
-                    if by_item || form.sorted || form.columns {
+                    if by_item || matches!(form, ListForm::Sorted { .. } | ListForm::Columns { .. }) {
                         return None;
                     }
                     match chunk {

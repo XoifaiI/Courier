@@ -98,7 +98,7 @@ local function SendResults(Reply: Reply, Name: string, Sender: Player?, CallId: 
 	Reply(Sender, CallId, false, HANDLER_FAILED)
 end
 
-function CallProto.Reject(self: CallData, Reason: string)
+function CallProto.Reject(self: CallData, Reason: string): ()
 	self.Rejection = Reason or REJECTED
 end
 
@@ -144,7 +144,7 @@ function Event.RunMiddlewares(self: EventData, Sender: Player?, Args: Args): Cal
 	return Call
 end
 
-function Event.HandleMessage(self: EventData, Handler: Handler, Sender: Player?, ...: any)
+function Event.HandleMessage(self: EventData, Handler: Handler, Sender: Player?, ...: any): ()
 	if self.Middlewares[1] == nil then
 		if Sender then
 			Spawn(Handler, Sender, ...)
@@ -156,7 +156,7 @@ function Event.HandleMessage(self: EventData, Handler: Handler, Sender: Player?,
 	Spawn(Event.HandleMessageThroughMiddlewares, self, Handler, Sender, ...)
 end
 
-function Event.HandleMessageThroughMiddlewares(self: EventData, Handler: Handler, Sender: Player?, ...: any)
+function Event.HandleMessageThroughMiddlewares(self: EventData, Handler: Handler, Sender: Player?, ...: any): ()
 	local Call = Event.RunMiddlewares(self, Sender, self.Pack(...))
 	if Call.Rejection then
 		return
@@ -168,7 +168,7 @@ function Event.HandleMessageThroughMiddlewares(self: EventData, Handler: Handler
 	end
 end
 
-function Event.HandleInvoke(self: EventData, Handler: unknown, Sender: Player?, CallId: number, ...: any)
+function Event.HandleInvoke(self: EventData, Handler: unknown, Sender: Player?, CallId: number, ...: any): ()
 	local Reply = self.Reply
 	if Reply == nil then
 		error("Courier: a function's event has no Reply to answer its calls with")
@@ -187,7 +187,7 @@ function Event.AnswerInvoke(
 	Sender: Player?,
 	CallId: number,
 	...: any
-)
+): ()
 	if self.Middlewares[1] == nil then
 		if Sender then
 			SendResults(Reply, self.Name, Sender, CallId, pcall(Handler, Sender, ...))

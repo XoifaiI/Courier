@@ -19,3 +19,11 @@ thiserror = "2"
 [profile.release]
 lto = true
 codegen-units = 1
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"

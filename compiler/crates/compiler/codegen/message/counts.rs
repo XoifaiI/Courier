@@ -16,6 +16,7 @@ use crate::luau::builtins::{
     BAND, BUFFER_LEN, COUNTLZ, COUNTRZ, EXTRACT, LSHIFT, READU32, RSHIFT, STRING_LEN, WRITEU32,
 };
 use crate::luau::{BinOp, Block, Declaration, ExprId, Name, Stmt, assign, increase, local, when, when_else};
+use crate::schema::ListForm;
 
 impl<'a> Writer<'_, '_, 'a> {
     /// Stores each sent count in its local, and raises an error when a list, string or map
@@ -27,12 +28,11 @@ impl<'a> Writer<'_, '_, 'a> {
             let (path, count, unit, total) = match *tail {
                 Tail::Array { path, count, element, form, .. } => {
                     let list = emitter.read(path);
-                    let list = if form.columns {
-                        Columns::first_path(emitter, element, form.deep)
+                    let list = match form {
+                        ListForm::Columns { deep, .. } => Columns::first_path(emitter, element, deep)
                             .into_iter()
-                            .fold(list, |expr, field| ast.field(expr, field))
-                    } else {
-                        list
+                            .fold(list, |expr, field| ast.field(expr, field)),
+                        ListForm::Plain { .. } | ListForm::Sorted { .. } | ListForm::View => list,
                     };
                     (path, count, "items", ast.length(list))
                 }

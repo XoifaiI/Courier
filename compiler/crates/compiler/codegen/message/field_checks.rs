@@ -12,7 +12,7 @@ use super::read::Reader;
 use crate::codegen::emitter::Emitter;
 use crate::luau::builtins::{ABS, UTF8_LEN};
 use crate::luau::{Ast, BinOp, Block, Branch, Expr, ExprId, Stmt, local, when};
-use crate::schema::{Field, FieldChecks, StructId, Type, TypeId, UNION_TAG};
+use crate::schema::{Field, FieldChecks, ListForm, StructId, Type, TypeId, UNION_TAG};
 
 /// The smallest magnitude an f32 rounds to infinity: halfway between the largest f32 and 2^128.
 const F32_LIMIT: f64 = 340_282_356_779_733_661_637_539_395_458_142_568_448.0;
@@ -80,9 +80,9 @@ impl<'a> Walk<'_, '_, 'a> {
                 self.value(inner, checks, value, place, &mut tests);
                 out.push(when(ast.ne(value, ast.nil()), tests));
             }
-            Type::Array { element, form, .. } if form.columns => {
+            Type::Array { element, form: ListForm::Columns { deep, .. }, .. } => {
                 let Type::Struct(id) = *schema.ty(element) else { panic!("a @soa list holds structs") };
-                self.check_columns(id, form.deep, value, &format!("{place}[]"), out);
+                self.check_columns(id, deep, value, &format!("{place}[]"), out);
             }
             Type::Array { element, .. } => self.items(element, checks, value, &format!("{place}[]"), out),
             Type::Map { value: entry, .. } => {

@@ -344,6 +344,27 @@ impl<'a> Reader<'_, '_, 'a> {
         out.push(local(list, ast.cast(ast.table(entries, TableStyle::OneLine), "any")));
     }
 
+    /// Loads `total_bits` (`<= 32`) from the unaligned cursor into `local W0`, reading a fifth
+    /// byte only when `total_bits > BITS_PAST_CURSOR`.
+    fn load_unaligned_word(&self, total_bits: u32, out: &mut Block<'a>) {
+        let ast = self.emitter.ast;
+        out.push(local(Name::Fixed("Byte"), self.cursor_byte()));
+        out.push(local(Name::Fixed("Shift"), ast.invoke(BAND, [self.cursor(), ast.number(7)])));
+        out.push(local(Name::Fixed("A0"), ast.invoke(READU32, [self.source(), ast.fixed("Byte")])));
+        let shifted_a0 = ast.invoke(RSHIFT, [ast.fixed("A0"), ast.fixed("Shift")]);
+        if total_bits <= BITS_PAST_CURSOR {
+            out.push(local(Name::Fixed("W0"), shifted_a0));
+        } else {
+            out.push(local(
+                Name::Fixed("A1"),
+                ast.invoke(READU8, [self.source(), ast.add(ast.fixed("Byte"), ast.number(4))]),
+            ));
+            let back = ast.sub(ast.number(31), ast.fixed("Shift"));
+            let high = ast.invoke(LSHIFT, [ast.invoke(LSHIFT, [ast.fixed("A1"), back]), ast.number(1)]);
+            out.push(local(Name::Fixed("W0"), ast.invoke(BOR, [shifted_a0, high])));
+        }
+    }
+
     /// Reads `fixed` single-leaf items whose combined bits fit in one 32-bit word from a single
     /// word load and one combined range check. Returns `false` if the element does not qualify.
     fn read_unrolled_word(
@@ -377,28 +398,14 @@ impl<'a> Reader<'_, '_, 'a> {
         let decls: Vec<Declaration<'a>> = stored.iter().map(|&name| Declaration::typed(name, "number")).collect();
         out.push(Stmt::Declare(decls));
 
-        let mut body = vec![local(Name::Fixed("Byte"), self.cursor_byte())];
         let word = Name::Fixed("W0");
+        let mut body = Vec::new();
         match context.start {
             Start::Byte => {
+                body.push(local(Name::Fixed("Byte"), self.cursor_byte()));
                 body.push(local(word, ast.invoke(READU32, [self.source(), ast.fixed("Byte")])));
             }
-            Start::Bit => {
-                body.push(local(Name::Fixed("Shift"), ast.invoke(BAND, [self.cursor(), ast.number(7)])));
-                body.push(local(Name::Fixed("A0"), ast.invoke(READU32, [self.source(), ast.fixed("Byte")])));
-                let shifted_a0 = ast.invoke(RSHIFT, [ast.fixed("A0"), ast.fixed("Shift")]);
-                if total_bits <= BITS_PAST_CURSOR {
-                    body.push(local(word, shifted_a0));
-                } else {
-                    body.push(local(
-                        Name::Fixed("A1"),
-                        ast.invoke(READU8, [self.source(), ast.add(ast.fixed("Byte"), ast.number(4))]),
-                    ));
-                    let back = ast.sub(ast.number(31), ast.fixed("Shift"));
-                    let high = ast.invoke(LSHIFT, [ast.invoke(LSHIFT, [ast.fixed("A1"), back]), ast.number(1)]);
-                    body.push(local(word, ast.invoke(BOR, [shifted_a0, high])));
-                }
-            }
+            Start::Bit => self.load_unaligned_word(total_bits, &mut body),
             Start::ItemByte(_) => unreachable!(),
         }
 
@@ -650,7 +657,10 @@ impl<'a> Reader<'_, '_, 'a> {
             self.read_bool_bytes(context, element, total, list, out);
             return;
         }
-        let columns = if form.columns { Some(Columns::new(emitter, element, form.deep)) } else { None };
+        let columns = match form {
+            ListForm::Columns { deep, .. } => Some(Columns::new(emitter, element, deep)),
+            ListForm::Plain { .. } | ListForm::Sorted { .. } | ListForm::View => None,
+        };
         if columns.is_none()
             && let Some(fixed) = self.try_unroll(count, element)
         {
@@ -757,8 +767,8 @@ impl<'a> Reader<'_, '_, 'a> {
     }
 
     /// Reads pairs of 9..=16-bit single-leaf unaligned items from one 32-bit shifted word per
-    /// iteration (e.g. 14-bit quantized heights in `MapChunk`). Returns `(loop_stmt, items_done)`
-    /// and whether a fixed count was completely covered.
+    /// iteration (e.g. 14-bit quantized values). Returns `(loop_stmt, leading)` describing how
+    /// many items were covered.
     fn read_pairs_by_word(
         &self,
         reading: &ItemReading<'a>,
@@ -787,23 +797,8 @@ impl<'a> Reader<'_, '_, 'a> {
         let end = emitter.temp('E');
         let s0 = emitter.temp('S');
         let s1 = emitter.temp('S');
-        let mut body = vec![
-            local(Name::Fixed("Byte"), self.cursor_byte()),
-            local(Name::Fixed("Shift"), ast.invoke(BAND, [self.cursor(), ast.number(7)])),
-            local(Name::Fixed("A0"), ast.invoke(READU32, [self.source(), ast.fixed("Byte")])),
-        ];
-        let shifted_a0 = ast.invoke(RSHIFT, [ast.fixed("A0"), ast.fixed("Shift")]);
-        if pair_bits <= BITS_PAST_CURSOR {
-            body.push(local(Name::Fixed("W0"), shifted_a0));
-        } else {
-            body.push(local(
-                Name::Fixed("A1"),
-                ast.invoke(READU8, [self.source(), ast.add(ast.fixed("Byte"), ast.number(4))]),
-            ));
-            let back = ast.sub(ast.number(31), ast.fixed("Shift"));
-            let high = ast.invoke(LSHIFT, [ast.invoke(LSHIFT, [ast.fixed("A1"), back]), ast.number(1)]);
-            body.push(local(Name::Fixed("W0"), ast.invoke(BOR, [shifted_a0, high])));
-        }
+        let mut body = Vec::new();
+        self.load_unaligned_word(pair_bits, &mut body);
         let mask = (1u64 << bits) - 1;
         body.push(local(s0, ast.invoke(BAND, [ast.fixed("W0"), ast.hex(mask)])));
         let raw1 = if pair_bits == 32 {

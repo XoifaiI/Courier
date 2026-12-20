@@ -15,7 +15,7 @@ use super::aligned::{align_cursor, aligned_run, continues_run, is_sized};
 use super::delta::{DeltaFields, ListDelta};
 use super::field_checks::check_fields;
 use crate::codegen::emitter::{Binding, Emitter};
-use crate::codegen::luau_types::{Perspective, parameters, typed_fields};
+use crate::codegen::luau_types::{Perspective, batch_parameters, parameters, typed_fields};
 use crate::codegen::options::{Mode, Storage};
 use crate::codegen::pieces::Piece;
 use crate::layout::{Count, EventLayout, Layout, LeafKind, NodeId, PathId, Tail};
@@ -24,7 +24,7 @@ use crate::luau::{
     BinOp, Block, Compile, ExprId, Function, Name, Stmt, TypedName, assign, increase, local, typed_local, when,
     when_else,
 };
-use crate::schema::{ERROR_REASON, Field, RESULT_OK, Role, UnionId};
+use crate::schema::{ERROR_REASON, Field, ListForm, RESULT_OK, Role, UnionId};
 
 /// What the writer of one event generates its code from, and the state it keeps while it does.
 pub(super) struct Writer<'e, 'f, 'a> {
@@ -265,10 +265,10 @@ impl<'a> Writer<'_, '_, 'a> {
                         if delta { ast.name(self.delta.changed(path)) } else { ast.ne(emitter.read(path), ast.nil()) };
                     out.push(when(sent, self.write_node(inner, context, HeadCheck::Needed)));
                 }
-                Tail::Array { path, count, element, form, .. } if form.sorted => {
+                Tail::Array { path, count, element, form: ListForm::Sorted { distinct }, .. } => {
                     out.extend(self.write_coded_count(count, locals.counts[index]));
                     let total = locals.count(emitter, index, count);
-                    out.extend(self.write_sorted(path, element, form.distinct, total, context));
+                    out.extend(self.write_sorted(path, element, distinct, total, context));
                 }
                 Tail::Array { path, count, element, chunk, padded, form } => {
                     out.extend(self.write_coded_count(count, locals.counts[index]));
@@ -280,10 +280,14 @@ impl<'a> Writer<'_, '_, 'a> {
                     }
                     let prefix = self.inner_prefix(context, path, "[].");
                     let inner = Context { prefix: &prefix, aligned: padded };
-                    if form.columns {
-                        whole.extend(self.write_columns(path, element, total, form.deep, context, inner));
-                    } else {
-                        whole.extend(self.write_array(path, count, element, chunk, total, inner));
+                    match form {
+                        ListForm::Columns { deep, .. } => {
+                            whole.extend(self.write_columns(path, element, total, deep, context, inner));
+                        }
+                        ListForm::Plain { .. } | ListForm::View => {
+                            whole.extend(self.write_array(path, count, element, chunk, total, inner));
+                        }
+                        ListForm::Sorted { .. } => unreachable!("handled above"),
                     }
                     match self.delta.list(path) {
                         Some(ListDelta { by_item: Some(by_item), .. }) => {
@@ -292,7 +296,7 @@ impl<'a> Writer<'_, '_, 'a> {
                         }
                         _ => out.extend(whole),
                     }
-                    if form.distinct {
+                    if matches!(form, ListForm::Plain { distinct: true, .. }) {
                         out.push(self.fail_repeats(path, element, total, context));
                     }
                 }
@@ -503,17 +507,9 @@ impl<'a> Writer<'_, '_, 'a> {
     /// Loads the stream's cursor, and checks it has room for the message's head.
     fn open_stream(&self, event: &EventLayout) -> Block<'a> {
         let (layout, ast) = (self.emitter.layout, self.emitter.ast);
-        let mut bits = layout.node(event.node).bits;
+        let bits = self.fixed_item_bits(event);
         let mut out = vec![local(Name::Fixed("Cursor"), self.header(Piece::HeaderCursor))];
 
-        if self.sized {
-            // A message of a head and aligned floats takes at most 7 bits of padding.
-            let floats = layout.tails(event.node).iter().filter_map(|tail| match *tail {
-                Tail::Aligned { node, .. } => Some(layout.node(node).bits),
-                _ => None,
-            });
-            bits += floats.sum::<u32>() + 7;
-        }
         if self.sized || layout.tails(event.node).is_empty() {
             // A message of a known size calls `Full` if it does not fit, which empties the stream
             // through the full handler. Its bits count any padding already, so none is aligned.
@@ -628,22 +624,6 @@ pub(crate) fn batch_writer_name<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayo
     emitter.ast.symbol("batch writer", format!("WriteBatch{}", emitter.schema.events[event.event].name))
 }
 
-/// The column parameters for a `@batch` event: `Count: number`, followed by `{ T }` for each field.
-pub(crate) fn batch_parameters<'a>(
-    emitter: &Emitter<'_, 'a>,
-    event: &EventLayout,
-) -> Vec<crate::codegen::luau_types::Typed<'a>> {
-    use crate::codegen::luau_types::{Typed, luau_type};
-    let declared = &emitter.schema.events[event.event];
-    let mut all = Vec::with_capacity(declared.fields.len() + 1);
-    all.push(Typed::new("Count", "number"));
-    for field in &declared.fields {
-        let ty = format!("{{ {} }}", luau_type(emitter.schema, field.ty, Perspective::Sender));
-        all.push(Typed::field(&field.name, ty));
-    }
-    all
-}
-
 /// The batch writer function of a `@batch` event: writes `Count` messages from per-field column
 /// arrays into `Stream`. Sized/tail-free events run a single chunked register-resident loop with
 /// amortized header reads/writes and zero per-item limit checks; events with variable tails loop
@@ -658,10 +638,11 @@ pub(crate) fn batch_writer<'a>(
     emitter.begin_function();
     let declared = &emitter.schema.events[event.event];
     let mut signature = vec![TypedName::new(Name::Fixed("Stream"), "Stream")];
-    signature.extend(parameters(&batch_parameters(emitter, event)));
+    signature.extend(parameters(&batch_parameters(emitter.schema, &declared.fields)));
 
     let count = ast.fixed("Count");
-    let mut body = vec![when(ast.binary(BinOp::Le, count, ast.number(0)), vec![Stmt::Return(Vec::new())])];
+    // `not (Count > 0)` guards against 0, negative counts, and NaN in one check.
+    let mut body = vec![when(ast.not(ast.gt(count, ast.number(0))), vec![Stmt::Return(Vec::new())])];
 
     let sized = is_sized(emitter.layout, event.node);
     let tail_free = emitter.layout.tails(event.node).is_empty();

@@ -4,14 +4,14 @@
 use super::BITS_PAST_CURSOR;
 use super::HeadCheck;
 use super::distinct::can_be_nan;
-use super::packed::{ItemPart, write_byte_stride_step};
+use super::packed::{ByteStrideWriter, ItemPart, WordPacker};
 use super::read::{ReadContext, ReadLocals, Reader};
 use super::values::{Stores, limits_test};
 use super::write::{Context, WriteLocals, Writer, local_number};
 use crate::codegen::emitter::{Binding, WordLocal};
 use crate::codegen::pieces::Piece;
 use crate::layout::{Count, Encoding, Leaf, LeafKind, NodeId, PathId};
-use crate::luau::builtins::{BAND, BOR, COUNTLZ, LSHIFT, MIN, READU8, READU16, READU32, RSHIFT, TABLE_CLONE, WRITEU8};
+use crate::luau::builtins::{BAND, BOR, COUNTLZ, LSHIFT, MIN, READU8, READU16, READU32, RSHIFT, TABLE_CLONE};
 use crate::luau::{Block, Declaration, ExprId, Name, Stmt, TableStyle, assign, increase, local, when};
 
 /// A new map is cloned from a template already sized for its count, so it does not grow as
@@ -24,11 +24,19 @@ fn ceil_log2(value: u32) -> u32 {
     32 - (value - 1).leading_zeros()
 }
 
-/// A map entry's two parts: their nodes, or their values as read.
+/// A map entry's two parts: their nodes, locals, contexts, or values as read.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct MapEntry<T> {
     pub(super) key: T,
     pub(super) value: T,
+}
+
+/// Loop-invariant byte cursor and shift locals for fixed byte-stride map entry reads.
+#[derive(Clone, Copy)]
+struct ReadStride<'a> {
+    byte: Name<'a>,
+    shift: Name<'a>,
+    back: Option<Name<'a>>,
 }
 
 /// The largest template a map with this count uses, as a power of two; 0 for none.
@@ -94,8 +102,13 @@ impl<'a> Writer<'_, '_, 'a> {
         let layout = emitter.layout;
         let tail_free = layout.tails(key).is_empty() && layout.tails(value).is_empty();
         if tail_free
-            && let Some(block) =
-                self.write_map_by_bytes(key, value, key_local, value_local, &values, key_context, value_context, total)
+            && let Some(block) = self.write_map_by_bytes(
+                MapEntry { key, value },
+                MapEntry { key: key_local, value: value_local },
+                MapEntry { key: key_context, value: value_context },
+                &values,
+                total,
+            )
         {
             return block;
         }
@@ -115,118 +128,62 @@ impl<'a> Writer<'_, '_, 'a> {
 
     /// Writes a tail-free, group-free map whose `key_bits + value_bits` is an exact multiple of 8
     /// in `8..=56` (e.g. `map(u32, u8)` = 40b, `map(u8, u16)` = 24b) using loop-invariant
-    /// byte-stride writes (`Byte`, `P`, `Carry`) and one hoisted room check.
-    #[allow(clippy::too_many_arguments)]
+    /// byte-stride writes (`ByteStrideWriter`) and one hoisted room check.
     fn write_map_by_bytes(
         &self,
-        key: NodeId,
-        value: NodeId,
-        key_local: Name<'a>,
-        value_local: Name<'a>,
+        nodes: MapEntry<NodeId>,
+        locals: MapEntry<Name<'a>>,
+        contexts: MapEntry<Context>,
         values: &[ExprId],
-        key_context: Context,
-        value_context: Context,
         total: ExprId,
     ) -> Option<Block<'a>> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let layout = emitter.layout;
-        let key_bits = layout.node(key).bits;
-        let total_bits = key_bits + layout.node(value).bits;
+        let key_bits = layout.node(nodes.key).bits;
+        let total_bits = key_bits + layout.node(nodes.value).bits;
         let plain = |node: NodeId| {
             layout.groups(node).is_empty()
                 && layout.leaves(node).iter().all(|leaf| {
                     leaf.is_placed() && leaf.bits() > 0 && !matches!(leaf.kind, LeafKind::Value(Encoding::F64 { .. }))
                 })
         };
-        if !(8..=56).contains(&total_bits) || !total_bits.is_multiple_of(8) || !plain(key) || !plain(value) {
+        if !(8..=56).contains(&total_bits) || !total_bits.is_multiple_of(8) || !plain(nodes.key) || !plain(nodes.value)
+        {
             return None;
         }
-        let byte = emitter.temp('B');
-        let p = emitter.temp('P');
-        let carry = emitter.temp('Q');
-        let m0 = emitter.temp('T');
-        let m1 = emitter.temp('T');
+        let stride = ByteStrideWriter::new(self);
 
         let mut body = Vec::new();
-        let (key_locals, value_locals) = (WriteLocals::new(emitter, key), WriteLocals::new(emitter, value));
-        body.extend(emitter.scope(layout.node(key).base, || {
-            let mut out = self.early_values(key, &key_locals, key_context);
-            out.extend(self.store_leaves(key, &key_locals, key_context, Stores::ALL));
+        let (key_locals, value_locals) = (WriteLocals::new(emitter, nodes.key), WriteLocals::new(emitter, nodes.value));
+        body.extend(emitter.scope(layout.node(nodes.key).base, || {
+            let mut out = self.early_values(nodes.key, &key_locals, contexts.key);
+            out.extend(self.store_leaves(nodes.key, &key_locals, contexts.key, Stores::ALL));
             out
         }));
-        body.extend(emitter.scope(layout.node(value).base, || {
-            let mut out = self.early_values(value, &value_locals, value_context);
-            out.extend(self.store_leaves(value, &value_locals, value_context, Stores::ALL));
+        body.extend(emitter.scope(layout.node(nodes.value).base, || {
+            let mut out = self.early_values(nodes.value, &value_locals, contexts.value);
+            out.extend(self.store_leaves(nodes.value, &value_locals, contexts.value, Stores::ALL));
             out
         }));
 
-        let mut w0_terms = Vec::new();
-        let mut w1_terms = Vec::new();
-        let mut push_leaf = |leaf: &Leaf, local_name: Name<'a>, base_offset: u32| {
-            let off = base_offset + leaf.position();
-            let bits = leaf.bits();
-            let val = ast.name(local_name);
-            if leaf.is_flag() {
-                // Early flag locals already hold `1 << leaf.offset_in_word()`; shift if moved.
-                let orig = leaf.offset_in_word();
-                if off < 32 {
-                    let term = if off == orig {
-                        val
-                    } else if off > orig {
-                        ast.mul(val, ast.number((1u64 << (off - orig)) as f64))
-                    } else {
-                        ast.invoke(RSHIFT, [val, ast.number(orig - off)])
-                    };
-                    w0_terms.push(term);
+        let mut packer = WordPacker::default();
+        let mut pack_node = |node: NodeId, node_locals: &WriteLocals<'a>, base_offset: u32| {
+            for (leaf, &name) in layout.leaves(node).iter().zip(&node_locals.leaves) {
+                let offset = base_offset + leaf.position();
+                if leaf.is_flag() {
+                    packer.push_flag(ast, ast.name(name), offset, leaf.offset_in_word());
                 } else {
-                    let hi_off = off - 32;
-                    let term = if hi_off == orig {
-                        val
-                    } else if hi_off > orig {
-                        ast.mul(val, ast.number((1u64 << (hi_off - orig)) as f64))
-                    } else {
-                        ast.invoke(RSHIFT, [val, ast.number(orig - hi_off)])
-                    };
-                    w1_terms.push(term);
+                    packer.push(ast, ast.name(name), offset, leaf.bits());
                 }
-                return;
-            }
-            if off + bits <= 32 {
-                let term = if off == 0 { val } else { ast.mul(val, ast.number((1u64 << off) as f64)) };
-                w0_terms.push(term);
-            } else if off < 32 {
-                w0_terms.push(ast.invoke(LSHIFT, [val, ast.number(off)]));
-                w1_terms.push(ast.invoke(RSHIFT, [val, ast.number(32 - off)]));
-            } else {
-                let hi_off = off - 32;
-                let term = if hi_off == 0 { val } else { ast.mul(val, ast.number((1u64 << hi_off) as f64)) };
-                w1_terms.push(term);
             }
         };
-        for (leaf, &name) in layout.leaves(key).iter().zip(&key_locals.leaves) {
-            push_leaf(leaf, name, 0);
-        }
-        for (leaf, &name) in layout.leaves(value).iter().zip(&value_locals.leaves) {
-            push_leaf(leaf, name, key_bits);
-        }
-        let w0 = ast.sum(w0_terms);
-        let w1 = if w1_terms.is_empty() { None } else { Some(ast.sum(w1_terms)) };
-        body.extend(write_byte_stride_step(ast, self.stream(), byte, p, carry, w0, w1, total_bits, m0, m1));
+        pack_node(nodes.key, &key_locals, 0);
+        pack_node(nodes.value, &value_locals, key_bits);
+        body.extend(stride.write(self, packer.finish(ast), total_bits));
 
-        let shift = ast.invoke(BAND, [self.cursor(), ast.number(7)]);
-        let block = vec![
-            local(byte, ast.floor_div(self.cursor(), ast.number(8))),
-            local(p, ast.invoke(LSHIFT, [ast.number(1), shift])),
-            local(
-                carry,
-                ast.invoke(
-                    BAND,
-                    [ast.invoke(READU8, [self.stream(), ast.name(byte)]), ast.sub(ast.name(p), ast.number(1))],
-                ),
-            ),
-            Stmt::ForIn { names: vec![key_local, value_local], values: values.to_vec(), body },
-            ast.run(ast.invoke(WRITEU8, [self.stream(), ast.name(byte), ast.name(carry)])),
-        ];
+        let mut block = stride.open(self);
+        block.push(Stmt::ForIn { names: vec![locals.key, locals.value], values: values.to_vec(), body });
+        block.push(stride.close(self));
         Some(vec![
             self.check_room(ast.mul(total, ast.number(total_bits))),
             Stmt::Do(block),
@@ -256,13 +213,13 @@ impl<'a> Reader<'_, '_, 'a> {
     }
 
     /// Reads a fixed-head map entry (key and value side by side, up to 192 bits / 6 words) from
-    /// one contiguous window of raw words. When `byte_stride` is `Some((byte, shift, back))`,
-    /// reuses loop-invariant byte/shift locals and advances `byte` by `bits / 8`.
+    /// one contiguous window of raw words. When `stride` is `Some`, reuses loop-invariant
+    /// byte/shift locals and advances `stride.byte` by `bits / 8`.
     fn read_pair(
         &self,
         context: ReadContext<'a>,
         MapEntry { key, value }: MapEntry<NodeId>,
-        byte_stride: Option<(Name<'a>, Name<'a>, Option<Name<'a>>)>,
+        stride: Option<ReadStride<'a>>,
         out: &mut Block<'a>,
     ) -> Option<MapEntry<ExprId>> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
@@ -308,8 +265,8 @@ impl<'a> Reader<'_, '_, 'a> {
         out.push(Stmt::Declare(declared.collect()));
 
         let mut body = Vec::new();
-        let (byte_expr, shift_expr, back_expr) = match byte_stride {
-            Some((b, s, bk)) => (ast.name(b), ast.name(s), bk.map(|n| ast.name(n))),
+        let (byte_expr, shift_expr, back_expr) = match stride {
+            Some(stride) => (ast.name(stride.byte), ast.name(stride.shift), stride.back.map(|n| ast.name(n))),
             None => {
                 body.push(local(Name::Fixed("Byte"), self.cursor_byte()));
                 body.push(local(Name::Fixed("Shift"), ast.invoke(BAND, [self.cursor(), ast.number(7)])));
@@ -375,8 +332,8 @@ impl<'a> Reader<'_, '_, 'a> {
             body.push(when(test, vec![self.refuse()]));
         }
         out.push(Stmt::Do(body));
-        match byte_stride {
-            Some((b, _, _)) => out.push(increase(ast.name(b), ast.number(bits / 8))),
+        match stride {
+            Some(stride) => out.push(increase(ast.name(stride.byte), ast.number(bits / 8))),
             None => out.push(increase(self.cursor(), ast.number(bits))),
         }
         self.read_tails(context, key, &key_locals, 0, out);
@@ -412,26 +369,23 @@ impl<'a> Reader<'_, '_, 'a> {
         let pair_bits = layout.node(key).bits + layout.node(value).bits;
         let can_stride =
             reading.heads.is_fixed() && tail_free && pair_bits > 0 && pair_bits <= 192 && pair_bits.is_multiple_of(8);
-        let byte_stride = if can_stride {
-            let b = emitter.temp('B');
-            let s = emitter.temp('S');
-            let bk = (pair_bits > BITS_PAST_CURSOR).then(|| emitter.temp('K'));
-            Some((b, s, bk))
-        } else {
-            None
-        };
+        let stride = can_stride.then(|| ReadStride {
+            byte: emitter.temp('B'),
+            shift: emitter.temp('S'),
+            back: (pair_bits > BITS_PAST_CURSOR).then(|| emitter.temp('K')),
+        });
         let paired = if reading.heads.is_fixed() {
-            self.read_pair(reading.context, entry_nodes, byte_stride, &mut body)
+            self.read_pair(reading.context, entry_nodes, stride, &mut body)
         } else {
             None
         };
         if paired.is_some()
-            && let Some((b, s, bk)) = byte_stride
+            && let Some(stride) = stride
         {
-            out.push(local(b, self.cursor_byte()));
-            out.push(local(s, ast.invoke(BAND, [self.cursor(), ast.number(7)])));
-            if let Some(bk) = bk {
-                out.push(local(bk, ast.sub(ast.number(31), ast.name(s))));
+            out.push(local(stride.byte, self.cursor_byte()));
+            out.push(local(stride.shift, ast.invoke(BAND, [self.cursor(), ast.number(7)])));
+            if let Some(back) = stride.back {
+                out.push(local(back, ast.sub(ast.number(31), ast.name(stride.shift))));
             }
         }
         let read_value = match paired {
@@ -452,7 +406,7 @@ impl<'a> Reader<'_, '_, 'a> {
         let target = ast.index(ast.name(map), ast.name(key_local));
         body.extend(self.store_if_arrived(value, read_value, vec![assign(target, read_value)]));
         out.push(Stmt::For { variable: emitter.temp('I'), from: ast.number(1), to: total, body });
-        if paired.is_some() && byte_stride.is_some() {
+        if paired.is_some() && stride.is_some() {
             out.push(increase(self.cursor(), ast.mul(total, ast.number(pair_bits))));
         }
         out.extend(self.check_strings_end_at_heads(&reading));

@@ -5,7 +5,9 @@ use std::fmt::{self, Write as _};
 use super::attribute::AttributeName;
 use super::built_in_type::{BuiltInType, SizedInt};
 use super::keyword::{DeclarationKind, Keyword};
-use super::types::{Bounds, COLD_WEIGHT, DEFAULT_WEIGHT, Declaration, Field, HOT_WEIGHT, Role, Schema, Type, TypeId};
+use super::types::{
+    Bounds, COLD_WEIGHT, DEFAULT_WEIGHT, Declaration, Field, HOT_WEIGHT, ListForm, Role, Schema, Type, TypeId,
+};
 
 impl Schema<'_> {
     /// The schema as source text, which parses back to a schema that prints the same: the same
@@ -114,24 +116,32 @@ impl Schema<'_> {
             Type::Optional(inner) => *inner,
             _ => ty,
         };
-        if let Type::Array { form, .. } = self.ty(list) {
-            if form.sorted {
-                write!(out, " @{}", AttributeName::Sorted)?;
-            }
-            if form.distinct {
-                write!(out, " @{}", AttributeName::Distinct)?;
-            }
-            if form.columns {
-                write!(out, " @{}", AttributeName::Soa)?;
-            }
-            if form.deep {
-                write!(out, " @{}", AttributeName::Deep)?;
-            }
-            if form.view {
-                write!(out, " @{}", AttributeName::View)?;
-            }
-            if form.aligned {
-                write!(out, " @{}", AttributeName::Aligned)?;
+        if let Type::Array { form, .. } = *self.ty(list) {
+            match form {
+                ListForm::Plain { distinct, aligned } => {
+                    if distinct {
+                        write!(out, " @{}", AttributeName::Distinct)?;
+                    }
+                    if aligned {
+                        write!(out, " @{}", AttributeName::Aligned)?;
+                    }
+                }
+                ListForm::Sorted { distinct } => {
+                    write!(out, " @{}", AttributeName::Sorted)?;
+                    if distinct {
+                        write!(out, " @{}", AttributeName::Distinct)?;
+                    }
+                }
+                ListForm::Columns { deep, aligned } => {
+                    write!(out, " @{}", AttributeName::Soa)?;
+                    if deep {
+                        write!(out, " @{}", AttributeName::Deep)?;
+                    }
+                    if aligned {
+                        write!(out, " @{}", AttributeName::Aligned)?;
+                    }
+                }
+                ListForm::View => write!(out, " @{}", AttributeName::View)?,
             }
         }
         Ok(())

@@ -219,7 +219,7 @@ local function TimeoutTask(Reference: TimeoutReference)
 	task.spawn(Caller, false)
 end
 
-local function Create<T...>(Status: Status, Values: Packed?, Reason: string?): Future<T...>
+local function CreateBody(Status: Status, Values: Packed?, Reason: string?): FutureData
 	local Body: FutureData = {
 		__future = true,
 		Status = Status,
@@ -228,26 +228,30 @@ local function Create<T...>(Status: Status, Values: Packed?, Reason: string?): F
 		Waiting = {},
 		Timeouts = {},
 	}
-	return setmetatable(Body :: any, Future) :: any
+	setmetatable(Body :: any, Future)
+	return Body
+end
+
+local function Create<T...>(Status: Status, Values: Packed?, Reason: string?): Future<T...>
+	return (CreateBody(Status, Values, Reason) :: unknown) :: Future<T...>
 end
 
 local function New<Args..., Ret...>(Callback: (Args...) -> Ret..., ...: Args...): Future<Ret...>
-	local NewFuture: Future<Ret...> = Create("Pending")
-	local WeakReference: FutureReference = setmetatable({ Inst = NewFuture :: any }, { __mode = "v" })
+	local Body = CreateBody("Pending")
+	local WeakReference: FutureReference = setmetatable({ Inst = Body }, { __mode = "v" })
 	Spawn(FutureTask, Callback, WeakReference, ...)
-	return NewFuture
+	return (Body :: unknown) :: Future<Ret...>
 end
 
 local function Pending<T...>(OnCancel: (() -> ())?): (Future<T...>, Done)
-	local NewFuture: Future<T...> = Create("Pending")
-	local Body: FutureData = NewFuture :: any
+	local Body = CreateBody("Pending")
 	Body.OnCancel = OnCancel
 
 	local function Done(Success: boolean, ...: any)
 		Settle(Body, Success, ...)
 	end
 
-	return NewFuture, Done
+	return (Body :: unknown) :: Future<T...>, Done
 end
 
 local function Completed<T...>(...: T...): Future<T...>
@@ -278,7 +282,7 @@ function Future.Wait(self: FutureData, Timeout: number?): (boolean, ...any)
 	return coroutine.yield()
 end
 
-function Future.Cancel(self: FutureData)
+function Future.Cancel(self: FutureData): ()
 	assert(self.Status == "Pending", ALREADY_HAPPENED)
 	local Thread = self.Thread
 	Conclude(self, "Cancelled", nil, nil)

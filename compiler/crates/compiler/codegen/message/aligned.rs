@@ -1,24 +1,23 @@
 //! Aligned floats: the floats, doubles and full-precision vectors of an event that holds
 //! enough of them, sent after its head on bytes (`Tail::Aligned`). A run of them in a row
 //! takes one padding and one room check, each float/double one buffer call and each vector one
-//! `buffer.writevectorf32x3` / `buffer.readvectorf32x3` call.
+//! `buffer.writevectorf32x2`/`x3` or `buffer.readvectorf32x2`/`x3` call.
 //!
 //! `behind` is the number of head bits the cursor has not yet moved past. Padding is computed
 //! from there in one step.
 
 use super::head::byte_plus;
 use super::read::Reader;
+use super::whole::{vector_read, vector_write};
 use super::write::{Writer, local_number};
 use crate::layout::{ByteVector, Encoding, Layout, LeafKind, NodeId, PathId, Tail};
-use crate::luau::builtins::{
-    BAND, READF32, READF64, READVEC, READVEC2, RSHIFT, WRITEF32, WRITEF64, WRITEVEC, WRITEVEC2,
-};
+use crate::luau::builtins::{BAND, READF32, READF64, RSHIFT, WRITEF32, WRITEF64};
 use crate::luau::{Ast, Block, ExprId, Name, Stmt, assign, increase, local, typed_local};
 
 /// The cursor `behind` bits on, padded up to the next byte.
 pub(super) fn aligned_cursor(ast: &Ast<'_>, behind: u32) -> ExprId {
     let past = ast.add(ast.fixed("Cursor"), ast.number(behind + 7));
-    ast.invoke(BAND, [past, ast.hex(0xFFFF_FFF8)])
+    ast.invoke(BAND, [past, ast.hex(0xffff_fff8)])
 }
 
 /// Moves `Cursor`, a writer's or a reader's, up to the next byte, where a padded list starts.
@@ -102,8 +101,7 @@ impl<'a> Writer<'_, '_, 'a> {
                 block.extend(emitter.scope(base, || {
                     let value = emitter.temp('X');
                     let at = byte_plus(ast, byte, offset);
-                    let write = if vec.is_vec2() { WRITEVEC2 } else { WRITEVEC };
-                    writes.push(ast.run(ast.invoke(write, [self.stream(), at, ast.name(value)])));
+                    writes.push(ast.run(ast.invoke(vector_write(vec), [self.stream(), at, ast.name(value)])));
                     vec![typed_local(value, "Vector3", emitter.read(base))]
                 }));
             } else {
@@ -156,11 +154,15 @@ impl<'a> Reader<'_, '_, 'a> {
             if let Some(vec) = aligned_vector(layout, node) {
                 let name = targets.map_or_else(|| emitter.temp('V'), |names| names[node_index]);
                 let at = byte_plus(ast, byte, offset);
-                let read = if vec.is_vec2() { READVEC2 } else { READVEC };
-                out.push(typed_local(name, "Vector3", ast.invoke(read, [self.source(), at])));
+                out.push(typed_local(name, "Vector3", ast.invoke(vector_read(vec), [self.source(), at])));
                 values.push(ast.name(name));
             } else {
                 let leaves = layout.leaves(node);
+                debug_assert_eq!(
+                    leaves.iter().filter(|leaf| float_of(leaf.kind).is_some()).count(),
+                    1,
+                    "a non-vector aligned tail node holds one scalar float or double"
+                );
                 let mut read = vec![ast.nil(); leaves.len()];
                 for (slot, leaf) in leaves.iter().enumerate() {
                     let Some(float) = float_of(leaf.kind) else { continue };

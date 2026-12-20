@@ -94,6 +94,7 @@ pub(crate) enum Piece {
     Sender,
     Empty,
     ReadScratch,
+    /// Cached byte length of `ReadScratch`, updated atomically beside every `READ_SCRATCH` write.
     ReadScratchLen,
     /// The largest frame whose scratch buffer a reader keeps (see `KEPT_SCRATCH_FRAME`).
     KeptScratchFrame,
@@ -174,6 +175,7 @@ pub(crate) enum Piece {
     /// step is 0 and the last 1 exactly.
     UnpackUnit,
     AsciiScratch,
+    /// Cached byte length of `AsciiScratch`, updated atomically beside every `ASCII_SCRATCH` write.
     AsciiScratchLen,
     /// Each eight characters' seven bits, the first lowest, in seven bytes; the last
     /// characters, fewer than eight, in only the bytes their bits reach. Copies into
@@ -197,8 +199,9 @@ pub(crate) enum Piece {
     MapTemplates,
     NewMapTemplate,
     MapTemplate,
-    /// Scratch buffer and epoch counter for bounded-integer `@distinct` repeat checks. Allocated
-    /// lazily on first use so schemas that never send a distinct list hold 0 bytes.
+    /// Scratch buffer, cached byte length (`SeenLen`, updated atomically beside `SEEN_BYTES`),
+    /// and epoch counter for bounded-integer `@distinct` repeat checks. Allocated lazily on first
+    /// use so schemas that never send a distinct list hold 0 bytes.
     SeenBytes,
     SeenLen,
     SeenEpoch,

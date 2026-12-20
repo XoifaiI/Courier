@@ -3,7 +3,7 @@
 
 use super::options::Mode;
 use crate::luau::{Name, TypedName};
-use crate::schema::{Event, Field, Role, Schema, Side, StructId, Type, TypeId, UNION_TAG, Union};
+use crate::schema::{Event, Field, ListForm, Role, Schema, Side, StructId, Type, TypeId, UNION_TAG, Union};
 
 /// The fields of a view (`@view`) that its receiver gets, and the name of `Read`'s parameter. A
 /// view's type is built here (`luau_type`) and its value in `message/view.rs`.
@@ -110,7 +110,7 @@ pub(crate) fn luau_type(schema: &Schema, ty: TypeId, perspective: Perspective) -
             if inner.ends_with('?') { inner } else { format!("{inner}?") }
         }
         // A receiver's view: `Read` returns an item's fields, or the item when not a struct.
-        Type::Array { element, form, .. } if form.view && perspective == Perspective::Receiver => {
+        Type::Array { element, form: ListForm::View, .. } if perspective == Perspective::Receiver => {
             let item = match schema.ty(*element) {
                 Type::Struct(id) => {
                     let fields: Vec<String> = schema
@@ -126,9 +126,9 @@ pub(crate) fn luau_type(schema: &Schema, ty: TypeId, perspective: Perspective) -
             format!("{{ {VIEW_COUNT}: number, {VIEW_READ}: ({VIEW_INDEX}: number) -> {item} }}")
         }
         // A struct of lists, each of a field's values (and nested structs of lists with `@deep`).
-        Type::Array { element, form, .. } if form.columns => {
+        Type::Array { element, form: ListForm::Columns { deep, .. }, .. } => {
             let Type::Struct(id) = schema.ty(*element) else { panic!("a list held as columns holds structs") };
-            columns_type(schema, *id, form.deep, perspective)
+            columns_type(schema, *id, *deep, perspective)
         }
         Type::Array { element, .. } => format!("{{ {} }}", non_nil_type(schema, *element, perspective)),
         Type::Map { key, value, .. } => {
@@ -176,6 +176,17 @@ impl<'a> Typed<'a> {
 /// Each field with its Luau type, as `perspective` sees it.
 pub(crate) fn typed_fields<'a>(schema: &Schema, fields: &'a [Field], perspective: Perspective) -> Vec<Typed<'a>> {
     fields.iter().map(|field| Typed::field(&field.name, luau_type(schema, field.ty, perspective))).collect()
+}
+
+/// The column parameters for a `@batch` event: `Count: number`, followed by `{ T }` for each field.
+pub(crate) fn batch_parameters<'a>(schema: &Schema, fields: &'a [Field]) -> Vec<Typed<'a>> {
+    let mut all = Vec::with_capacity(fields.len() + 1);
+    all.push(Typed::new("Count", "number"));
+    for field in fields {
+        let ty = format!("{{ {} }}", luau_type(schema, field.ty, Perspective::Sender));
+        all.push(Typed::field(&field.name, ty));
+    }
+    all
 }
 
 /// The function parameters that hold `typed`.

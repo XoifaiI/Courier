@@ -22,53 +22,148 @@ const fn gcd(mut a: u32, mut b: u32) -> u32 {
     a
 }
 
-/// Emits the statements that write a byte-aligned `total_bits` (8, 16, 24, 32, 40, 48, or 56)
-/// packed across `w0` (low 32 bits) and optional `w1` (upper bits) at byte `byte` with
-/// loop-invariant shift multiplier `p` and bit-carry `carry`, advancing `byte` by `total_bits / 8`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn write_byte_stride_step<'a>(
-    ast: &Ast<'a>,
-    stream: ExprId,
+/// Packs leaves spanning up to 56 bits into a low 32-bit word (`w0`) and optional upper word (`w1`).
+#[derive(Default)]
+pub(super) struct WordPacker<'a> {
+    w0_terms: Vec<ExprId>,
+    w1_terms: Vec<ExprId>,
+    _marker: std::marker::PhantomData<&'a ()>,
+}
+
+impl<'a> WordPacker<'a> {
+    /// Adds a non-flag value of `bits` bits starting at bit `offset`.
+    pub(super) fn push(&mut self, ast: &Ast<'a>, val: ExprId, offset: u32, bits: u32) {
+        if offset + bits <= 32 {
+            let term = if offset == 0 { val } else { ast.mul(val, ast.number(power_of_two(offset))) };
+            self.w0_terms.push(term);
+        } else if offset < 32 {
+            self.w0_terms.push(ast.invoke(LSHIFT, [val, ast.number(offset)]));
+            self.w1_terms.push(ast.invoke(RSHIFT, [val, ast.number(32 - offset)]));
+        } else {
+            let hi_off = offset - 32;
+            let term = if hi_off == 0 { val } else { ast.mul(val, ast.number(power_of_two(hi_off))) };
+            self.w1_terms.push(term);
+        }
+    }
+
+    /// Adds a pre-shifted flag (`1 << orig_bit`) moved to bit `offset`.
+    pub(super) fn push_flag(&mut self, ast: &Ast<'a>, val: ExprId, offset: u32, orig_bit: u32) {
+        let (target_off, terms) =
+            if offset < 32 { (offset, &mut self.w0_terms) } else { (offset - 32, &mut self.w1_terms) };
+        let term = if target_off == orig_bit {
+            val
+        } else if target_off > orig_bit {
+            ast.mul(val, ast.number(power_of_two(target_off - orig_bit)))
+        } else {
+            ast.invoke(RSHIFT, [val, ast.number(orig_bit - target_off)])
+        };
+        terms.push(term);
+    }
+
+    pub(super) fn finish(self, ast: &Ast<'a>) -> (ExprId, Option<ExprId>) {
+        let w0 = ast.sum(self.w0_terms);
+        let w1 = (!self.w1_terms.is_empty()).then(|| ast.sum(self.w1_terms));
+        (w0, w1)
+    }
+}
+
+/// Writes repeated whole-byte packed chunks (`8..=56` bits, multiple of 8) at an arbitrary bit
+/// offset using a loop-invariant shift multiplier `p`, running byte cursor `byte`, and bit carry
+/// `carry` — eliminating per-iteration `if 32 <= F` accumulator branches.
+pub(super) struct ByteStrideWriter<'a> {
     byte: Name<'a>,
     p: Name<'a>,
     carry: Name<'a>,
-    w0: ExprId,
-    w1: Option<ExprId>,
-    total_bits: u32,
     m0: Name<'a>,
     m1: Name<'a>,
-) -> Block<'a> {
-    debug_assert!(total_bits.is_multiple_of(8) && (8..=56).contains(&total_bits));
-    let bytes = total_bits / 8;
-    let mut out = Vec::new();
-    let scaled0 = ast.add(ast.mul(w0, ast.name(p)), ast.name(carry));
-    out.push(local(m0, scaled0));
-    if total_bits <= 32 {
-        let write = match bytes {
-            1 => WRITEU8,
-            2 => WRITEU16,
-            _ => WRITEU32,
-        };
-        out.push(ast.run(ast.invoke(write, [stream, ast.name(byte), ast.name(m0)])));
-        let shift_down = 1.0 / (1u64 << total_bits) as f64;
-        out.push(assign(ast.name(carry), ast.invoke(FLOOR, [ast.mul(ast.name(m0), ast.number(shift_down))])));
-    } else {
-        out.push(ast.run(ast.invoke(WRITEU32, [stream, ast.name(byte), ast.name(m0)])));
-        let rem_bits = total_bits - 32;
-        let low_carry = ast.invoke(FLOOR, [ast.mul(ast.name(m0), ast.number(CARRY))]);
-        let w1 = w1.expect("total_bits > 32 requires w1");
-        out.push(local(m1, ast.add(ast.mul(w1, ast.name(p)), low_carry)));
-        let write = match rem_bits {
-            8 => WRITEU8,
-            16 => WRITEU16,
-            _ => WRITEU32,
-        };
-        out.push(ast.run(ast.invoke(write, [stream, ast.add(ast.name(byte), ast.number(4)), ast.name(m1)])));
-        let shift_down = 1.0 / (1u64 << rem_bits) as f64;
-        out.push(assign(ast.name(carry), ast.invoke(FLOOR, [ast.mul(ast.name(m1), ast.number(shift_down))])));
+}
+
+impl<'a> ByteStrideWriter<'a> {
+    pub(super) fn new(writer: &Writer<'_, '_, 'a>) -> ByteStrideWriter<'a> {
+        let emitter = writer.emitter;
+        ByteStrideWriter {
+            byte: emitter.temp('B'),
+            p: emitter.temp('P'),
+            carry: emitter.temp('Q'),
+            m0: emitter.temp('T'),
+            m1: emitter.temp('T'),
+        }
     }
-    out.push(increase(ast.name(byte), ast.number(bytes)));
-    out
+
+    /// Initializes `byte`, `p = 1 << (Cursor & 7)`, and `carry = Stream[byte] & (p - 1)`.
+    pub(super) fn open(&self, writer: &Writer<'_, '_, 'a>) -> Block<'a> {
+        let ast = writer.emitter.ast;
+        let shift = ast.invoke(BAND, [writer.cursor(), ast.number(7)]);
+        vec![
+            local(self.byte, ast.floor_div(writer.cursor(), ast.number(8))),
+            local(self.p, ast.invoke(LSHIFT, [ast.number(1), shift])),
+            local(
+                self.carry,
+                ast.invoke(
+                    BAND,
+                    [
+                        ast.invoke(READU8, [writer.stream(), ast.name(self.byte)]),
+                        ast.sub(ast.name(self.p), ast.number(1)),
+                    ],
+                ),
+            ),
+        ]
+    }
+
+    /// Writes `total_bits` (8, 16, 24, 32, 40, 48, or 56) from `(w0, w1)` and advances `byte`.
+    pub(super) fn write(
+        &self,
+        writer: &Writer<'_, '_, 'a>,
+        words: (ExprId, Option<ExprId>),
+        total_bits: u32,
+    ) -> Block<'a> {
+        debug_assert!(total_bits.is_multiple_of(8) && (8..=56).contains(&total_bits));
+        let ast = writer.emitter.ast;
+        let stream = writer.stream();
+        let (w0, w1) = words;
+        let bytes = total_bits / 8;
+        let mut out = vec![local(self.m0, ast.add(ast.mul(w0, ast.name(self.p)), ast.name(self.carry)))];
+        if total_bits <= 32 {
+            let write = match bytes {
+                1 => WRITEU8,
+                2 => WRITEU16,
+                _ => WRITEU32,
+            };
+            out.push(ast.run(ast.invoke(write, [stream, ast.name(self.byte), ast.name(self.m0)])));
+            let shift_down = 1.0 / power_of_two(total_bits);
+            out.push(assign(
+                ast.name(self.carry),
+                ast.invoke(FLOOR, [ast.mul(ast.name(self.m0), ast.number(shift_down))]),
+            ));
+        } else {
+            out.push(ast.run(ast.invoke(WRITEU32, [stream, ast.name(self.byte), ast.name(self.m0)])));
+            let rem_bits = total_bits - 32;
+            let low_carry = ast.invoke(FLOOR, [ast.mul(ast.name(self.m0), ast.number(CARRY))]);
+            let w1 = w1.expect("total_bits > 32 requires w1");
+            out.push(local(self.m1, ast.add(ast.mul(w1, ast.name(self.p)), low_carry)));
+            let write = match rem_bits {
+                8 => WRITEU8,
+                16 => WRITEU16,
+                _ => WRITEU32,
+            };
+            out.push(
+                ast.run(ast.invoke(write, [stream, ast.add(ast.name(self.byte), ast.number(4)), ast.name(self.m1)])),
+            );
+            let shift_down = 1.0 / power_of_two(rem_bits);
+            out.push(assign(
+                ast.name(self.carry),
+                ast.invoke(FLOOR, [ast.mul(ast.name(self.m1), ast.number(shift_down))]),
+            ));
+        }
+        out.push(increase(ast.name(self.byte), ast.number(bytes)));
+        out
+    }
+
+    /// Flushes the remaining carry bits to the final byte.
+    pub(super) fn close(&self, writer: &Writer<'_, '_, 'a>) -> Stmt<'a> {
+        let ast = writer.emitter.ast;
+        ast.run(ast.invoke(WRITEU8, [writer.stream(), ast.name(self.byte), ast.name(self.carry)]))
+    }
 }
 
 /// One of the nodes side by side in a packed item, such as a map entry's key, and where it is
@@ -206,16 +301,12 @@ impl<'a> Writer<'_, '_, 'a> {
             Count::Fixed(_) => return None,
             _ => (ast.floor_div(items.total, ast.number(k)), true),
         };
-        let byte = emitter.temp('B');
-        let p = emitter.temp('P');
-        let carry = emitter.temp('Q');
+        let stride = ByteStrideWriter::new(self);
         let group_idx = emitter.temp('G');
-        let m0 = emitter.temp('T');
-        let m1 = emitter.temp('T');
         let list_expr = emitter.read(items.path);
 
         let mut body = Vec::new();
-        let mut vals = Vec::with_capacity(k as usize);
+        let mut packer = WordPacker::default();
         let base_pos = ast.mul(ast.name(group_idx), ast.number(k));
         for j in 0..k {
             let back = k - 1 - j;
@@ -228,43 +319,13 @@ impl<'a> Writer<'_, '_, 'a> {
             };
             let v = emitter.temp('V');
             body.push(local_number(v, stored));
-            vals.push(v);
+            packer.push(ast, ast.name(v), j * bits, bits);
         }
-        let mut w0_terms = Vec::new();
-        let mut w1_terms = Vec::new();
-        for (j, &v) in vals.iter().enumerate() {
-            let off = j as u32 * bits;
-            if off + bits <= 32 {
-                let term = if off == 0 { ast.name(v) } else { ast.mul(ast.name(v), ast.number(power_of_two(off))) };
-                w0_terms.push(term);
-            } else if off < 32 {
-                w0_terms.push(ast.invoke(LSHIFT, [ast.name(v), ast.number(off)]));
-                w1_terms.push(ast.invoke(RSHIFT, [ast.name(v), ast.number(32 - off)]));
-            } else {
-                let hi_off = off - 32;
-                let term =
-                    if hi_off == 0 { ast.name(v) } else { ast.mul(ast.name(v), ast.number(power_of_two(hi_off))) };
-                w1_terms.push(term);
-            }
-        }
-        let w0 = ast.sum(w0_terms);
-        let w1 = if w1_terms.is_empty() { None } else { Some(ast.sum(w1_terms)) };
-        body.extend(write_byte_stride_step(ast, self.stream(), byte, p, carry, w0, w1, total_bits, m0, m1));
+        body.extend(stride.write(self, packer.finish(ast), total_bits));
 
-        let shift = ast.invoke(BAND, [self.cursor(), ast.number(7)]);
-        let block = vec![
-            local(byte, ast.floor_div(self.cursor(), ast.number(8))),
-            local(p, ast.invoke(LSHIFT, [ast.number(1), shift])),
-            local(
-                carry,
-                ast.invoke(
-                    BAND,
-                    [ast.invoke(READU8, [self.stream(), ast.name(byte)]), ast.sub(ast.name(p), ast.number(1))],
-                ),
-            ),
-            Stmt::For { variable: group_idx, from: ast.number(1), to: groups, body },
-            ast.run(ast.invoke(WRITEU8, [self.stream(), ast.name(byte), ast.name(carry)])),
-        ];
+        let mut block = stride.open(self);
+        block.push(Stmt::For { variable: group_idx, from: ast.number(1), to: groups, body });
+        block.push(stride.close(self));
         let done_items = ast.mul(groups, ast.number(k));
         let mut out = vec![Stmt::Do(block), increase(self.cursor(), ast.mul(done_items, ast.number(bits)))];
         if has_tail {

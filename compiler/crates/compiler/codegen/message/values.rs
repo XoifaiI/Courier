@@ -4,12 +4,12 @@ use std::borrow::Cow;
 
 use super::read::{ReadContext, Reader};
 use super::segments::Target;
-use super::whole::{Direct, is_raw_int};
+use super::whole::{Direct, is_raw_int, vector_write};
 use super::write::{Context, WriteLocals, Writer, local_number};
 use crate::codegen::declarations::{compares_names_in_turn, enum_names, index_table_name};
 use crate::codegen::pieces::Piece;
 use crate::layout::{ByteVector, Encoding, Layout, Leaf, LeafKind, NodeId, PathId, Shape, ShapeId};
-use crate::luau::builtins::{BAND, FLOOR, MAX, MIN, READU32, WRITEVEC, WRITEVEC2};
+use crate::luau::builtins::{BAND, FLOOR, MAX, MIN, READU32};
 use crate::luau::{Ast, Block, ExprId, Name, Stmt, assign, local, when};
 use crate::schema::{EnumId, Schema};
 
@@ -172,10 +172,10 @@ fn group_limits<'a>(limits: &[Limit<'a>]) -> Vec<(u64, Vec<Name<'a>>)> {
     grouped
 }
 
-/// Excess terms `max_tree(V_i) - max` for each distinct `max` in `limits`. Positive iff some
+/// Excess terms `max_tree(V_i) - max` for each distinct `max` in `grouped`. Positive iff some
 /// limit was exceeded.
-pub(super) fn limit_excess_terms<'a>(ast: &Ast<'a>, limits: &[Limit<'a>]) -> Vec<ExprId> {
-    group_limits(limits)
+fn excess_terms<'a>(ast: &Ast<'a>, grouped: Vec<(u64, Vec<Name<'a>>)>) -> Vec<ExprId> {
+    grouped
         .into_iter()
         .map(|(max, names)| {
             let terms = names.into_iter().map(|name| ast.name(name)).collect();
@@ -193,14 +193,7 @@ pub(super) fn limits_test<'a>(ast: &Ast<'a>, limits: &[Limit<'a>]) -> Option<Exp
     if let [(max, names)] = &grouped[..] {
         return Some(limit_exceeded(ast, names, *max));
     }
-    let excesses: Vec<ExprId> = grouped
-        .into_iter()
-        .map(|(max, names)| {
-            let terms = names.into_iter().map(|name| ast.name(name)).collect();
-            ast.sub(max_tree(ast, terms), ast.number(max as f64))
-        })
-        .collect();
-    Some(ast.gt(max_tree(ast, excesses), ast.number(0)))
+    Some(ast.gt(max_tree(ast, excess_terms(ast, grouped)), ast.number(0)))
 }
 
 /// Updates `bad = math.max(bad, ...)` with all excess terms of `limits`.
@@ -209,7 +202,7 @@ pub(super) fn accumulate_bad<'a>(ast: &Ast<'a>, bad: Name<'a>, limits: &[Limit<'
         return None;
     }
     let mut terms = vec![ast.name(bad)];
-    terms.extend(limit_excess_terms(ast, limits));
+    terms.extend(excess_terms(ast, group_limits(limits)));
     Some(assign(ast.name(bad), max_tree(ast, terms)))
 }
 
@@ -310,8 +303,7 @@ impl<'a> Writer<'_, '_, 'a> {
                 if vec.first().index() == slot {
                     let vec_path = emitter.layout.path(leaf.path).parent.expect("an axis is a field of its vector");
                     let scratch = emitter.piece(Piece::FloatBits);
-                    let write = if vec.is_vec2() { WRITEVEC2 } else { WRITEVEC };
-                    out.push(ast.run(ast.invoke(write, [scratch, ast.number(0), emitter.read(vec_path)])));
+                    out.push(ast.run(ast.invoke(vector_write(*vec), [scratch, ast.number(0), emitter.read(vec_path)])));
                     for (axis_idx, &axis_slot) in vec.axes().iter().enumerate() {
                         let word = ast.invoke(READU32, [scratch, ast.number((axis_idx * 4) as u32)]);
                         out.push(self.bind(axis_slot.index(), &locals.leaves, word, stores.predeclared));

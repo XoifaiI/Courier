@@ -86,7 +86,7 @@ pub fn measure(schema: &Schema, ty: TypeId) -> Result<Measure, LayoutFailure> {
     let layout = &builder.layout;
     let measured = layout.node(node);
     let (per_item, item_varies) = match layout.tails(node).first() {
-        Some(Tail::Array { element, chunk: None, form: ListForm { sorted: false, .. }, .. }) => {
+        Some(Tail::Array { element, chunk: None, form, .. }) if !form.is_sorted() => {
             (Some(layout.node(*element).min_bits), varies(layout, *element))
         }
         Some(Tail::Map { key, value, .. }) => (
@@ -128,9 +128,9 @@ fn fewest_bits(schema: &Schema, event: &Event) -> Option<u32> {
 pub fn varies(layout: &Layout, node: NodeId) -> bool {
     layout.tails(node).iter().any(|tail| match tail {
         Tail::Instance { .. } => false,
-        Tail::Array {
-            count: Count::Fixed(_), element, padded: false, form: ListForm { sorted: false, .. }, ..
-        } => varies(layout, *element),
+        Tail::Array { count: Count::Fixed(_), element, padded: false, form, .. } if !form.is_sorted() => {
+            varies(layout, *element)
+        }
         Tail::Array { .. }
         | Tail::Optional { .. }
         | Tail::Map { .. }
@@ -140,7 +140,7 @@ pub fn varies(layout: &Layout, node: NodeId) -> bool {
     })
 }
 
-/// A node being event_layouts out.
+/// A node being laid out.
 #[derive(Default)]
 struct OpenNode<'a> {
     leaves: Vec<Leaf>,
@@ -174,6 +174,10 @@ struct Builder<'a> {
     /// leaves. Measured: finding them takes about 3 ms.
     groups_by_maxes: HashMap<Vec<u64>, Vec<Vec<usize>>>,
 }
+
+/// The axis labels of a 3D (`vector`) and 2D (`vec2`) vector.
+const AXES_3: [&str; 3] = ["X", "Y", "Z"];
+const AXES_2: [&str; 2] = ["X", "Y"];
 
 impl<'a> Builder<'a> {
     fn new(schema: &'a Schema<'a>) -> Builder<'a> {
@@ -460,41 +464,35 @@ impl<'a> Builder<'a> {
         Ok(self.shape(Shape::Struct(start..self.layout.shape_fields.len() as u32)))
     }
 
-    /// A vector's three axes, each a leaf of `encoding` up to `max`, is_delta_field together on the
-    /// wire.
-    fn axes(&mut self, encoding: Encoding, max: u64, path: PathId) -> Result<[LeafSlot; 3], LayoutFailure> {
+    /// A vector's axes, each a leaf of `encoding` up to `max`, kept together on the wire.
+    fn axes<const N: usize>(
+        &mut self,
+        encoding: Encoding,
+        max: u64,
+        labels: [&'a str; N],
+        path: PathId,
+    ) -> Result<[LeafSlot; N], LayoutFailure> {
         let first = self.current().leaves.len();
-        let mut axes = [LeafSlot(0); 3];
-        for (slot, axis) in axes.iter_mut().zip(["X", "Y", "Z"]) {
+        let mut axes = [LeafSlot(0); N];
+        for (slot, axis) in axes.iter_mut().zip(labels) {
             let axis_path = self.path(Some(path), Some(axis));
             *slot = self.leaf(LeafKind::Value(encoding), max, axis_path)?;
         }
-        self.current().vectors.push(first..first + 3);
+        self.current().vectors.push(first..first + N);
         Ok(axes)
     }
 
-    /// The axes of a quantized vector, or of a CFrame's position.
-    fn quantized_axes(&mut self, min: f64, max: f64, step: f64, path: PathId) -> Result<[LeafSlot; 3], LayoutFailure> {
+    /// The axes of a quantized vector (`vector`, `vec2`, or a CFrame's position).
+    fn quantized_axes<const N: usize>(
+        &mut self,
+        min: f64,
+        max: f64,
+        step: f64,
+        labels: [&'a str; N],
+        path: PathId,
+    ) -> Result<[LeafSlot; N], LayoutFailure> {
         let steps = float_steps(min, max, step);
-        self.axes(Encoding::Float { min, step, steps }, steps, path)
-    }
-
-    /// A 2D vector's two axes (`X`, `Y`), kept together on the wire.
-    fn axes2(&mut self, encoding: Encoding, max: u64, path: PathId) -> Result<[LeafSlot; 2], LayoutFailure> {
-        let first = self.current().leaves.len();
-        let mut axes = [LeafSlot(0); 2];
-        for (slot, axis) in axes.iter_mut().zip(["X", "Y"]) {
-            let axis_path = self.path(Some(path), Some(axis));
-            *slot = self.leaf(LeafKind::Value(encoding), max, axis_path)?;
-        }
-        self.current().vectors.push(first..first + 2);
-        Ok(axes)
-    }
-
-    /// The axes of a quantized 2D vector (`vec2`).
-    fn quantized_axes2(&mut self, min: f64, max: f64, step: f64, path: PathId) -> Result<[LeafSlot; 2], LayoutFailure> {
-        let steps = float_steps(min, max, step);
-        self.axes2(Encoding::Float { min, step, steps }, steps, path)
+        self.axes(Encoding::Float { min, step, steps }, steps, labels, path)
     }
 
     /// A map's key or value, as a node of its own.
@@ -571,11 +569,11 @@ impl<'a> Builder<'a> {
                 value_leaf(self, Encoding::Float { min, step, steps }, steps)
             }
             &Type::Vector { min, max, step } => {
-                let axes = self.quantized_axes(min, max, step, path)?;
+                let axes = self.quantized_axes(min, max, step, AXES_3, path)?;
                 Ok(self.shape(Shape::Vector(axes)))
             }
             &Type::Vec2 { min, max, step } => {
-                let axes = self.quantized_axes2(min, max, step, path)?;
+                let axes = self.quantized_axes(min, max, step, AXES_2, path)?;
                 Ok(self.shape(Shape::Vec2(axes)))
             }
             Type::Real { .. } | Type::RealVector | Type::RealVec2 if self.align_floats => self.aligned(ty, path),
@@ -587,18 +585,18 @@ impl<'a> Builder<'a> {
                 Ok(self.shape(Shape::Leaf(high)))
             }
             Type::RealVector => {
-                let axes = self.axes(Encoding::F32, u64::from(u32::MAX), path)?;
+                let axes = self.axes(Encoding::F32, u64::from(u32::MAX), AXES_3, path)?;
                 Ok(self.shape(Shape::Vector(axes)))
             }
             Type::RealVec2 => {
-                let axes = self.axes2(Encoding::F32, u64::from(u32::MAX), path)?;
+                let axes = self.axes(Encoding::F32, u64::from(u32::MAX), AXES_2, path)?;
                 Ok(self.shape(Shape::Vec2(axes)))
             }
             &Type::Map { key, value, bounds } => self.map(key, value, bounds, path),
             &Type::Rotation { degrees } => self.rotation(degrees, None, path),
             &Type::Unit { degrees } => self.unit(degrees, path),
             &Type::CFrame { min, max, step, degrees } => {
-                let position = self.quantized_axes(min, max, step, path)?;
+                let position = self.quantized_axes(min, max, step, AXES_3, path)?;
                 self.rotation(degrees, Some(position), path)
             }
             &Type::Enum(id) => {
@@ -671,21 +669,20 @@ impl<'a> Builder<'a> {
         let node = self.node(0, base, |builder, base| builder.add(element, base))?;
         let element_node = self.layout.node(node);
         let element_bits = u64::from(element_node.min_bits);
-        // A list of one small leaf may be chunked. A sorted list sends gaps, and a list of columns
-        // or a view reads its items one by one, so none of them is.
-        let may_chunk = !form.sorted && !form.columns && !form.view && self.layout.tails(node).is_empty();
+        // A plain unaligned list of one small leaf may be chunked.
+        let may_chunk = matches!(form, ListForm::Plain { aligned: false, .. }) && self.layout.tails(node).is_empty();
         let chunk = match self.layout.leaves(node) {
             [leaf] if may_chunk && leaf.is_placed() => Chunk::new(leaf.max_value()),
             _ => None,
         };
         self.trail.pop();
         // A view finds an item by its position alone: each takes the same bits.
-        if form.view && !self.layout.tails(node).is_empty() {
+        if form == ListForm::View && !self.layout.tails(node).is_empty() {
             return Err(self.fail(LayoutError::ViewElement));
         }
         if let Count::Fixed(fixed) = count {
             let fixed = u64::from(fixed);
-            let bits = if form.sorted {
+            let bits = if form.is_sorted() {
                 // The first item whole, the gaps' order, then a bit at least per gap.
                 match fixed {
                     0 => 0,
@@ -699,10 +696,15 @@ impl<'a> Builder<'a> {
             };
             self.add_min_bits(bits)?;
         }
-        if form.aligned && !self.can_pad(count, node) {
+        if form.is_aligned() && !self.can_pad(count, node) {
             return Err(self.fail(LayoutError::AlignedElement));
         }
-        let padded = chunk.is_none() && !form.sorted && !form.view && (form.aligned || self.is_padded(count, node));
+        let padded = match form {
+            ListForm::Sorted { .. } | ListForm::View => false,
+            ListForm::Plain { aligned, .. } | ListForm::Columns { aligned, .. } => {
+                chunk.is_none() && (aligned || self.is_padded(count, node))
+            }
+        };
         Ok(self.tail(Tail::Array { path, count, element: node, chunk, padded, form }))
     }
 
@@ -1051,5 +1053,17 @@ mod tests {
             }
             other => panic!("expected a list too large to lay out, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn aligned_disables_chunking_for_whole_byte_elements() {
+        // `int(0..200)` takes 8 bits and is chunkable without `@aligned`, so `@aligned` must
+        // suppress chunking rather than silently leaving `padded = false`.
+        let schema = parse("event A from Server { X: int(0..200)[..16] @aligned }").expect("valid");
+        let layout = layout(&schema).expect("lays out");
+        let node = layout.channels[0].events[0].node;
+        let Tail::Array { chunk, padded, .. } = layout.tails(node)[0] else { panic!("a list") };
+        assert!(chunk.is_none(), "@aligned list must not be chunked");
+        assert!(padded, "@aligned list must be padded");
     }
 }

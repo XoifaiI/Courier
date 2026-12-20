@@ -129,8 +129,8 @@ local Config: Config = {
 local Bound: CommonSchema = UnboundSchema
 local Forget: ((Player: Player) -> ())? = nil
 
-local Reliable: RemoteEvent = nil :: any
-local Unreliable: UnreliableRemoteEvent = nil :: any
+local Reliable: RemoteEvent? = nil
+local Unreliable: UnreliableRemoteEvent? = nil
 
 local PlayerStreams: { [Player]: { Stream } } = {}
 local PlayerList: { Player } = {}
@@ -170,9 +170,11 @@ local function SendFrame(Stream: Stream, Remote: Remote, Player: Player?)
 	StreamSpare[Stream] = Frame
 end
 
-local function Send(Stream: Stream)
+local function Send(Stream: Stream): ()
 	local Remote = if StreamReliable[Stream] then Reliable else Unreliable
-	SendFrame(Stream, Remote, StreamOwner[Stream])
+	if Remote then
+		SendFrame(Stream, Remote, StreamOwner[Stream])
+	end
 end
 
 local function NewStreams(Owner: Player?): { Stream }
@@ -189,26 +191,30 @@ local function NewStreams(Owner: Player?): { Stream }
 	return Streams
 end
 
-local function Flush()
+local function Flush(): ()
+	local ReliableRemote, UnreliableRemote = Reliable, Unreliable
+	if ReliableRemote == nil or UnreliableRemote == nil then
+		return
+	end
 	local IsEmpty = Bound.IsEmpty
 	if IS_SERVER then
 		for Index = 1, #StreamList do
 			local Streams = StreamList[Index]
 			local Player = PlayerList[Index]
 			if not IsEmpty(Streams[RELIABLE_STREAM]) then
-				SendFrame(Streams[RELIABLE_STREAM], Reliable, Player)
+				SendFrame(Streams[RELIABLE_STREAM], ReliableRemote, Player)
 			end
 			if not IsEmpty(Streams[UNRELIABLE_STREAM]) then
-				SendFrame(Streams[UNRELIABLE_STREAM], Unreliable, Player)
+				SendFrame(Streams[UNRELIABLE_STREAM], UnreliableRemote, Player)
 			end
 		end
 		return
 	end
 	if not IsEmpty(ClientStreams[RELIABLE_STREAM]) then
-		SendFrame(ClientStreams[RELIABLE_STREAM], Reliable, nil)
+		SendFrame(ClientStreams[RELIABLE_STREAM], ReliableRemote, nil)
 	end
 	if not IsEmpty(ClientStreams[UNRELIABLE_STREAM]) then
-		SendFrame(ClientStreams[UNRELIABLE_STREAM], Unreliable, nil)
+		SendFrame(ClientStreams[UNRELIABLE_STREAM], UnreliableRemote, nil)
 	end
 end
 
@@ -313,7 +319,7 @@ local function Invoke(Peer: Player?, Write: (Stream: Stream, CallId: number, ...
 	return Job
 end
 
-local function Complete(Peer: Player?, CallId: number, Success: boolean, ...: any)
+local function Complete(Peer: Player?, CallId: number, Success: boolean, ...: any): ()
 	local Pending = PendingFor(Peer)
 	if Pending == nil then
 		return
@@ -326,7 +332,7 @@ local function Complete(Peer: Player?, CallId: number, Success: boolean, ...: an
 	Settled(Success, ...)
 end
 
-local function Unhandled(Name: string)
+local function Unhandled(Name: string): ()
 	if WarnedUnhandled[Name] then
 		return
 	end
@@ -346,7 +352,7 @@ local function TakeSchema(Schema: CommonSchema)
 	RunService.Heartbeat:Connect(Flush)
 end
 
-local function BindServer(Schema: ServerSchema)
+local function BindServer(Schema: ServerSchema): ()
 	if not IS_SERVER then
 		error("Courier: the Server module was required on a client; client scripts require the Client module", 2)
 	end
@@ -354,18 +360,20 @@ local function BindServer(Schema: ServerSchema)
 
 	local Remotes = Instance.new("Folder")
 	Remotes.Name = "Remotes"
-	Reliable = Instance.new("RemoteEvent")
-	Reliable.Name = "Reliable"
-	Reliable.Parent = Remotes
-	Unreliable = Instance.new("UnreliableRemoteEvent")
-	Unreliable.Name = "Unreliable"
-	Unreliable.Parent = Remotes
+	local ReliableRemote = Instance.new("RemoteEvent")
+	ReliableRemote.Name = "Reliable"
+	ReliableRemote.Parent = Remotes
+	local UnreliableRemote = Instance.new("UnreliableRemoteEvent")
+	UnreliableRemote.Name = "Unreliable"
+	UnreliableRemote.Parent = Remotes
+	Reliable = ReliableRemote
+	Unreliable = UnreliableRemote
 	local ReadReliable = Schema.ReadReliableOnServer
 	local ReadUnreliable = Schema.ReadUnreliableOnServer
-	Reliable.OnServerEvent:Connect(function(Player, Frame, Instances)
+	ReliableRemote.OnServerEvent:Connect(function(Player, Frame, Instances)
 		Receive(ReadReliable, Player, Frame, Instances)
 	end)
-	Unreliable.OnServerEvent:Connect(function(Player, Frame, Instances)
+	UnreliableRemote.OnServerEvent:Connect(function(Player, Frame, Instances)
 		Receive(ReadUnreliable, Player, Frame, Instances)
 	end)
 	Remotes:SetAttribute("SchemaHash", Schema.SchemaHash)
@@ -379,7 +387,7 @@ local function BindServer(Schema: ServerSchema)
 	Players.PlayerRemoving:Connect(RemovePlayer)
 end
 
-local function BindClient(Schema: ClientSchema)
+local function BindClient(Schema: ClientSchema): ()
 	if IS_SERVER then
 		error("Courier: the Client module was required on the server; server scripts require the Server module", 2)
 	end
@@ -392,15 +400,17 @@ local function BindClient(Schema: ClientSchema)
 		)
 	end
 	TakeSchema(Schema)
-	Reliable = Remotes:WaitForChild("Reliable") :: RemoteEvent
-	Unreliable = Remotes:WaitForChild("Unreliable") :: UnreliableRemoteEvent
+	local ReliableRemote = Remotes:WaitForChild("Reliable") :: RemoteEvent
+	local UnreliableRemote = Remotes:WaitForChild("Unreliable") :: UnreliableRemoteEvent
+	Reliable = ReliableRemote
+	Unreliable = UnreliableRemote
 
 	local Streams = NewStreams(nil)
 	ClientStreams[RELIABLE_STREAM] = Streams[RELIABLE_STREAM]
 	ClientStreams[UNRELIABLE_STREAM] = Streams[UNRELIABLE_STREAM]
 
-	Reliable.OnClientEvent:Connect(Schema.ReadReliableOnClient :: (...any) -> ())
-	Unreliable.OnClientEvent:Connect(Schema.ReadUnreliableOnClient :: (...any) -> ())
+	ReliableRemote.OnClientEvent:Connect(Schema.ReadReliableOnClient :: (...any) -> ())
+	UnreliableRemote.OnClientEvent:Connect(Schema.ReadUnreliableOnClient :: (...any) -> ())
 end
 
 return table.freeze({

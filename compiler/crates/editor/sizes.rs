@@ -143,7 +143,7 @@ fn collection_text(noun: &str, measured: Measure, bounds: Bounds, items: &str) -
 /// How a list's items are sent. The layout measures each item of a plain list; a sorted list is
 /// sent as gaps, and a list of one small value in chunks, so neither has a size per item.
 fn list_items_text(form: ListForm, per_item: Option<u32>, item_varies: bool) -> String {
-    if form.sorted {
+    if form.is_sorted() {
         return "the first item, then the gaps between items".to_string();
     }
     match per_item {

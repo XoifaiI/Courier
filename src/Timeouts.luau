@@ -108,7 +108,7 @@ local function Expire(Queue: Queue)
 	end
 end
 
-local function Watch(Seconds: number, Calls: Calls, Id: number, Done: Done)
+local function Watch(Seconds: number, Calls: Calls, Id: number, Done: Done): ()
 	local Queue = Queues[Seconds]
 	if Queue == nil then
 		Queue = NewQueue()
