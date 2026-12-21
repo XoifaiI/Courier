@@ -8,7 +8,7 @@ use courier_compiler::schema::{
     MAX_DEGREES, MAX_WEIGHT, MIN_DEGREES, SizedInt, SpannedToken, Token,
 };
 
-use crate::declarations::{declared_kind, enclosing_field, is_field_name};
+use crate::declarations::{declared_kind, enclosing_field, is_attribute_name, is_field_name};
 
 /// How a bounded string, buffer, list or map count is written, shared by their docs.
 const BOUNDS: &str = "Bounds: none for any length, `(..N)` for at most N, `(M..N)` for M to N, `(N)` for exactly N";
@@ -98,13 +98,20 @@ fn keyword_doc(keyword: Keyword) -> &'static str {
 }
 
 fn attribute_doc(attribute: AttributeName) -> String {
-    let place = match (attribute, attribute.place()) {
-        (AttributeName::Utf8, _) => "Written after a string field's type, or a list or optional of strings.",
-        (AttributeName::Finite, _) => {
-            "Written after an `f32`, `f64` or `vector` field's type, or a list or optional of them."
+    let place = match attribute {
+        AttributeName::Utf8 => "Written after a string field's type, or a list or optional of strings.",
+        AttributeName::Finite => {
+            "Written after an `f32`, `f64`, `vector` or `vec2` field's type, or a list or optional of them."
         }
-        (_, AttributePlace::Field) => "Written after a list field's type.",
-        (_, AttributePlace::Event) => "Written after an event's or function's side.",
+        AttributeName::Deep => "Written after a list field's type together with `@soa`.",
+        AttributeName::View => "Written after a list field's type on an event (not in a struct, union or function).",
+        AttributeName::Delta => "Written after a reliable event's side (not a function or `@batch` event).",
+        AttributeName::Sync => "Written after an event's side (not a function).",
+        AttributeName::Batch => "Written after an event's side (not a function or `@delta` event).",
+        _ => match attribute.place() {
+            AttributePlace::Field => "Written after a list field's type.",
+            AttributePlace::Event => "Written after an event's or function's side.",
+        },
     };
     let detail = match attribute {
         AttributeName::Weight => format!(
@@ -112,6 +119,10 @@ fn attribute_doc(attribute: AttributeName) -> String {
              `@cold` {COLD_WEIGHT}. Heavier events get shorter ids."
         ),
         AttributeName::Hot | AttributeName::Cold => " Ids are shorter for events sent more often.".to_string(),
+        AttributeName::Batch => {
+            " Fixed-size whole-byte events also pack into one wire batch (tag, count, then byte-aligned items)."
+                .to_string()
+        }
         AttributeName::Sorted
         | AttributeName::Distinct
         | AttributeName::Soa
@@ -119,8 +130,7 @@ fn attribute_doc(attribute: AttributeName) -> String {
         | AttributeName::View
         | AttributeName::Aligned
         | AttributeName::Delta
-        | AttributeName::Sync
-        | AttributeName::Batch => String::new(),
+        | AttributeName::Sync => String::new(),
         AttributeName::Utf8 | AttributeName::Finite => {
             " `Fire` raises an error on a value that fails it, and the server refuses a client's message with one."
                 .to_string()
@@ -136,7 +146,7 @@ pub(crate) fn word_doc(tokens: &[SpannedToken], index: usize) -> Option<String> 
     if is_field_name(tokens, index) || declared_kind(tokens, index).is_some() {
         return None;
     }
-    if index > 0 && tokens[index - 1].token == Token::Symbol("@") {
+    if is_attribute_name(tokens, index) {
         return AttributeName::from_text(word).map(attribute_doc);
     }
     // A keyword in a field's type, as in `X: event`, is a type's name, not the keyword.
@@ -201,5 +211,9 @@ mod tests {
         for attribute in AttributeName::ALL {
             assert!(!attribute_doc(attribute).contains("  "), "{attribute}");
         }
+        assert!(attribute_doc(AttributeName::Finite).contains("`vec2`"));
+        assert!(attribute_doc(AttributeName::Batch).contains("wire batch"));
+        assert!(attribute_doc(AttributeName::Sync).contains("not a function"));
+        assert!(attribute_doc(AttributeName::Delta).contains("reliable event"));
     }
 }

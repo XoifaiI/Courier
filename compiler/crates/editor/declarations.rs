@@ -92,6 +92,11 @@ pub(crate) fn is_instance_class(tokens: &[SpannedToken], index: usize) -> bool {
         && tokens[index - 2].token.word() == Some(BuiltInType::Instance.text())
 }
 
+/// Whether the token at `index` is the name of an attribute, right after `@`.
+pub(crate) fn is_attribute_name(tokens: &[SpannedToken], index: usize) -> bool {
+    index > 0 && tokens[index - 1].token == Token::Symbol("@")
+}
+
 /// Every declaration in a file's tokens, in order.
 pub(crate) fn declarations<'s>(tokens: &[SpannedToken<'s>]) -> Vec<DeclaredName<'s>> {
     let mut found = Vec::new();
@@ -156,6 +161,9 @@ fn name_use_in<'s>(
     context: impl FnOnce() -> Context<'s>,
 ) -> Option<NameUse<'s>> {
     let name = tokens[index].token.word()?;
+    if is_attribute_name(tokens, index) {
+        return None;
+    }
     if let Some(kind) = declared_kind(tokens, index) {
         return Some(NameUse::Declaration { kind, name });
     }

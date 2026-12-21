@@ -95,7 +95,8 @@ impl Layout<'_> {
                     Most { bits: 0, bytes: u64::from(bytes) }
                 }
                 Tail::Instance { .. } => Most::default(),
-                // Aligned values follow one another in whole bytes, so only the first pads.
+                // Consecutive aligned values (or tails that write no bit-section bits) stay on a
+                // byte boundary, so only the first pads. Any tail that writes bits resets it.
                 Tail::Aligned { node, .. } => {
                     let padding = if aligned { 0 } else { MAX_PADDING };
                     aligned = true;
@@ -109,6 +110,9 @@ impl Layout<'_> {
                     largest
                 }
             };
+            if !matches!(*tail, Tail::Aligned { .. } | Tail::Instance { .. } | Tail::Bytes { .. }) {
+                aligned = false;
+            }
             most = most.add(tail_most)?;
         }
         Some(most)
@@ -166,6 +170,16 @@ mod tests {
         assert!(matches!(layout.tails(node), [Tail::Aligned { .. }, Tail::Aligned { .. }, Tail::Aligned { .. }]));
         let head = u64::from(layout.node(node).bits);
         assert_eq!(layout.max_size(node), MaxSize::Bytes((head + 7 + 32 + 32 + 64).div_ceil(8)));
+    }
+
+    #[test]
+    fn aligned_floats_separated_by_a_bit_tail_each_pad() {
+        let source = "event A from Server { X: f32, Flags: bool[2..5], Y: f64 }";
+        let schema = parse(source).expect("valid");
+        let layout = layout(&schema).expect("lays out");
+        let node = layout.channels[0].events[0].node;
+        let head = u64::from(layout.node(node).bits);
+        assert_eq!(layout.max_size(node), MaxSize::Bytes((head + 7 + 32 + 5 + 7 + 64).div_ceil(8)));
     }
 
     #[test]

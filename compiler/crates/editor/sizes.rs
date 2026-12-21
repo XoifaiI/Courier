@@ -141,10 +141,17 @@ fn collection_text(noun: &str, measured: Measure, bounds: Bounds, items: &str) -
 }
 
 /// How a list's items are sent. The layout measures each item of a plain list; a sorted list is
-/// sent as gaps, and a list of one small value in chunks, so neither has a size per item.
+/// sent as gaps (or a bitmask when distinct and dense), and a list of one small value in chunks,
+/// so neither has a size per item.
 fn list_items_text(form: ListForm, per_item: Option<u32>, item_varies: bool) -> String {
-    if form.is_sorted() {
-        return "the first item, then the gaps between items".to_string();
+    match form {
+        ListForm::Sorted { distinct: true } => {
+            return "the first item, then the gaps between items or a bitmask when dense".to_string();
+        }
+        ListForm::Sorted { distinct: false } => {
+            return "the first item, then the gaps between items".to_string();
+        }
+        ListForm::Plain { .. } | ListForm::Columns { .. } | ListForm::View => {}
     }
     match per_item {
         Some(item) => format!("{} per item", Size::new(item, item_varies).text()),
@@ -337,12 +344,21 @@ fn message_heading(layout: &Layout, message: &EventLayout, name: &str, variable_
         0 => "with no id, as no other event shares its remote".to_string(),
         bits => format!("the {bits} bit id included"),
     };
+    let batch_note = message
+        .batch
+        .as_ref()
+        .and_then(|batch| {
+            let code = layout.batch_code(message)?;
+            let item_bits = layout.node(batch.node).bits;
+            Some(format!("; wire batch: {} bit id, count, then {} per item", code.width, bytes_text(item_bits)))
+        })
+        .unwrap_or_default();
     // An event's floats on bytes after its head take up to `MAX_PADDING_BITS` before them.
     let aligned = layout.tails(message.node).iter().any(|tail| matches!(tail, Tail::Aligned { .. }));
     if aligned && variable_fields.is_empty() {
         format!(
             "**{name}**: {total} to {} per message, {id_text}; up to {MAX_PADDING_BITS} bits before its floats put \
-             them on a byte",
+             them on a byte{batch_note}",
             bits_text(total + MAX_PADDING_BITS)
         )
     } else if layout::varies(layout, message.node) {
@@ -355,9 +371,9 @@ fn message_heading(layout: &Layout, message: &EventLayout, name: &str, variable_
             MaxSize::Unbounded => "; no maximum, as a list, map or text has no bound".to_string(),
             MaxSize::Unknown => String::new(),
         };
-        format!("**{name}**: at least {} per message, {id_text}; more with {more}{most}", bits_text(total))
+        format!("**{name}**: at least {} per message, {id_text}; more with {more}{most}{batch_note}", bits_text(total))
     } else {
-        format!("**{name}**: {} per message ({}), {id_text}", bits_text(total), bytes_text(total))
+        format!("**{name}**: {} per message ({}), {id_text}{batch_note}", bits_text(total), bytes_text(total))
     }
 }
 
@@ -588,6 +604,28 @@ event Types from Client {
             "**Aim**: 128 to 135 bits per message, with no id, as no other event shares its remote; up to 7 bits before its floats put them on a byte
 - `At`: 96 bits
 - `Turn`: 32 bits"
+        );
+    }
+
+    #[test]
+    fn a_batch_event_and_sorted_distinct_list_describe_their_wire_encodings() {
+        let schema = parse(
+            "event Ticks from Server @batch { Id: u16, Value: u8 }
+event Set from Client { Ids: u8[..10] @sorted @distinct }",
+        )
+        .expect("parses");
+        let layout = layout::layout(&schema).expect("lays out");
+        let [ticks] = message_layouts(&schema, &layout, "Ticks")[..] else { panic!("one message") };
+        assert!(
+            message_text(&schema, &layout, ticks)
+                .starts_with("**Ticks**: 26 bits per message (3.2 bytes), the 2 bit id included; wire batch: 2 bit id, count, then 3 bytes per item"),
+            "{}",
+            message_text(&schema, &layout, ticks)
+        );
+        let ids = schema.events[1].fields[0].ty;
+        assert_eq!(
+            type_text(&schema, ids),
+            "a list of up to 10: a 4 bit count, then the first item, then the gaps between items or a bitmask when dense"
         );
     }
 }

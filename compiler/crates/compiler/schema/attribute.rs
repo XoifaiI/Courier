@@ -27,8 +27,8 @@ pub enum AttributeName {
     /// A string that must be UTF-8: `Fire` raises an error on one that is not, and a reader
     /// that checks values refuses the frame.
     Utf8,
-    /// An `f32`, `f64` or full-precision vector that must be finite: `Fire` raises an error on
-    /// NaN or infinity, and a reader that checks values refuses the frame.
+    /// An `f32`, `f64`, or full-precision `vector`/`vec2` that must be finite: `Fire` raises an
+    /// error on NaN or infinity, and a reader that checks values refuses the frame.
     Finite,
     /// An event that sends only the fields that changed since its last message on the same
     /// stream; its receiver keeps the others. Reliable events only.
@@ -117,7 +117,9 @@ impl AttributeName {
             AttributeName::Finite => "the number must not be NaN or infinity, or the message is refused",
             AttributeName::Delta => "sends only the fields that changed, and of a list only its changed items",
             AttributeName::Sync => "runs the handler directly on the reader thread without spawning a coroutine",
-            AttributeName::Batch => "generates FireBatch / WriteBatch to send many messages in one tight loop",
+            AttributeName::Batch => {
+                "generates FireBatch / WriteBatch; fixed whole-byte events pack into one wire batch"
+            }
             AttributeName::Hot => "sent often: a short id",
             AttributeName::Cold => "sent rarely: a long id",
             AttributeName::Weight => "how often it is sent, compared with an event that has no weight",

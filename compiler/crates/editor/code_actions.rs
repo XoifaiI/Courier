@@ -3,7 +3,8 @@
 
 use courier_compiler::Span;
 use courier_compiler::schema::{
-    AttributeName, BuiltInType, Keyword, SchemaError, SizedInt, SourceFile, SpannedToken, Token,
+    AttributeName, AttributePlace, BuiltInType, DeclarationKind, Keyword, SchemaError, SizedInt, SourceFile,
+    SpannedToken, Token,
 };
 use lsp_types::{
     CodeAction, CodeActionKind, DocumentChanges, OneOf, OptionalVersionedTextDocumentIdentifier, Range,
@@ -75,15 +76,39 @@ impl Place<'_, '_> {
         (name + 1..self.tokens.len()).find(|&index| self.tokens[index].token == Token::Symbol(")")).unwrap_or(name)
     }
 
-    /// The index of the `unreliable` in the header of the declaration around the token at `from`:
-    /// looked for back to the declaration's keyword and on to its `{`.
-    fn unreliable_near(&self, from: usize) -> Option<usize> {
-        let is_unreliable = |index: &usize| self.tokens[*index].token == Token::Keyword(Keyword::Unreliable);
+    /// The header range `[declaration_keyword, '{')` around `from`.
+    fn header_range(&self, from: usize) -> Option<(usize, usize)> {
         let header_end = (from..self.tokens.len()).find(|&index| self.tokens[index].token == Token::Symbol("{"))?;
         let header_start = (0..from)
             .rev()
             .find(|&index| matches!(self.tokens[index].token, Token::Keyword(Keyword::Declaration(_))))?;
-        (header_start..header_end).find(is_unreliable)
+        Some((header_start, header_end))
+    }
+
+    fn header_kind(&self, from: usize) -> Option<DeclarationKind> {
+        let (start, _) = self.header_range(from)?;
+        match self.tokens[start].token {
+            Token::Keyword(Keyword::Declaration(kind)) => Some(kind),
+            _ => None,
+        }
+    }
+
+    fn unreliable_near(&self, from: usize) -> Option<usize> {
+        let (header_start, header_end) = self.header_range(from)?;
+        (header_start..header_end).find(|&index| self.tokens[index].token == Token::Keyword(Keyword::Unreliable))
+    }
+
+    fn header_attribute_near(&self, from: usize, attribute: AttributeName) -> Option<usize> {
+        let (header_start, header_end) = self.header_range(from)?;
+        (header_start..header_end).find(|&index| {
+            self.tokens[index].token == Token::Symbol("@")
+                && self.tokens.get(index + 1).and_then(|next| next.token.word()) == Some(attribute.text())
+        })
+    }
+
+    fn insert_before(&self, index: usize, new_text: String) -> TextEdit {
+        let start = lsp_position(self.text, self.tokens[index].span);
+        TextEdit { range: Range { start, end: start }, new_text }
     }
 }
 
@@ -174,7 +199,13 @@ fn fixes<'s>(error: &SchemaError, place: &Place<'_, 's>, unit_tokens: &[Vec<Span
             change_to(place, names)
         }
         SchemaError::UnknownAttribute { name, place: attribute_place } if is_symbol(at, "@") => {
-            let allowed = AttributeName::ALL.into_iter().filter(|attribute| attribute.place() == *attribute_place);
+            let is_function =
+                *attribute_place == AttributePlace::Event && place.header_kind(at) == Some(DeclarationKind::Function);
+            let allowed = AttributeName::ALL.into_iter().filter(|attribute| {
+                attribute.place() == *attribute_place
+                    && (!is_function
+                        || !matches!(attribute, AttributeName::Delta | AttributeName::Sync | AttributeName::Batch))
+            });
             let names = nearest(name, allowed.map(AttributeName::text).collect::<Vec<_>>());
             let name_place = Place { index: at + 1, ..*place };
             change_to(&name_place, names)
@@ -205,7 +236,31 @@ fn fixes<'s>(error: &SchemaError, place: &Place<'_, 's>, unit_tokens: &[Vec<Span
             let unreliable = place.unreliable_near(at).and_then(|index| remove(place, index, index));
             [remove(place, at, at + 1), unreliable].into_iter().flatten().collect()
         }
-        SchemaError::DeltaFunction | SchemaError::WeightTwice if is_symbol(at, "@") => {
+        SchemaError::BatchDelta if is_symbol(at, "@") => {
+            let delta = place
+                .header_attribute_near(at, AttributeName::Delta)
+                .and_then(|index| remove(place, index, place.attribute_end(index)));
+            [remove(place, at, place.attribute_end(at)), delta].into_iter().flatten().collect()
+        }
+        SchemaError::DeepWithoutSoa if is_symbol(at, "@") => {
+            let add_soa =
+                Fix { title: "Add `@soa`".to_string(), edits: vec![place.insert_before(at, "@soa ".to_string())] };
+            [Some(add_soa), remove(place, at, place.attribute_end(at))].into_iter().flatten().collect()
+        }
+        SchemaError::DeltaFunction
+        | SchemaError::SyncFunction
+        | SchemaError::BatchFunction
+        | SchemaError::WeightTwice
+        | SchemaError::ViewPlace
+        | SchemaError::ViewWith
+        | SchemaError::AlignedWith
+        | SchemaError::CheckedView
+        | SchemaError::ListAttribute(_)
+        | SchemaError::Utf8Values
+        | SchemaError::FiniteValues
+        | SchemaError::Repeated { kind: "attribute", .. }
+            if is_symbol(at, "@") =>
+        {
             remove(place, at, place.attribute_end(at)).into_iter().collect()
         }
         SchemaError::UnreliableInstances(_) => {
@@ -363,6 +418,31 @@ mod tests {
                 "function A from Server { X: u8 } -> { Y: u8 }",
             ),
             (
+                "function A from Server @sync { X: u8 } -> { Y: u8 }",
+                "Remove `@sync`",
+                "function A from Server { X: u8 } -> { Y: u8 }",
+            ),
+            (
+                "function A from Server @batch { X: u8 } -> { Y: u8 }",
+                "Remove `@batch`",
+                "function A from Server { X: u8 } -> { Y: u8 }",
+            ),
+            ("struct S { X: u8[..4] @view }", "Remove `@view`", "struct S { X: u8[..4] }"),
+            (
+                "event A from Server { X: u8[..4] @sorted @aligned }",
+                "Remove `@aligned`",
+                "event A from Server { X: u8[..4] @sorted }",
+            ),
+            (
+                "event A from Server { X: f32[..4] @view @finite }",
+                "Remove `@view`",
+                "event A from Server { X: f32[..4] @finite }",
+            ),
+            ("event A from Server { X: u8 @sorted }", "Remove `@sorted`", "event A from Server { X: u8 }"),
+            ("event A from Server { X: u8 @utf8 }", "Remove `@utf8`", "event A from Server { X: u8 }"),
+            ("event A from Server { X: u8 @finite }", "Remove `@finite`", "event A from Server { X: u8 }"),
+            ("event A from Server @hot @hot { X: u8 }", "Remove `@hot`", "event A from Server @hot { X: u8 }"),
+            (
                 "event A from Server unreliable { X: Instance }",
                 "Remove `unreliable`",
                 "event A from Server { X: Instance }",
@@ -381,6 +461,31 @@ mod tests {
         let titles: Vec<&str> = both.iter().map(|(title, _)| title.as_str()).collect();
         assert_eq!(titles, ["Remove `@delta`", "Remove `unreliable`"]);
         assert_eq!(both[1].1, "event A from Server @delta { X: u8 }");
+
+        let batch_delta = fixed("event A from Server @delta @batch { X: u8 }");
+        assert_eq!(
+            batch_delta,
+            [
+                ("Remove `@batch`".to_string(), "event A from Server @delta { X: u8 }".to_string()),
+                ("Remove `@delta`".to_string(), "event A from Server @batch { X: u8 }".to_string()),
+            ]
+        );
+
+        let deep = fixed("struct P { X: u8 } event A from Server { Ps: P[..4] @deep }");
+        assert_eq!(
+            deep,
+            [
+                (
+                    "Add `@soa`".to_string(),
+                    "struct P { X: u8 } event A from Server { Ps: P[..4] @soa @deep }".to_string()
+                ),
+                ("Remove `@deep`".to_string(), "struct P { X: u8 } event A from Server { Ps: P[..4] }".to_string()),
+            ]
+        );
+        assert!(
+            fixed("function A from Server @batc { X: u8 } -> { Y: u8 }").is_empty(),
+            "function ignores event-only typos"
+        );
     }
 
     #[test]

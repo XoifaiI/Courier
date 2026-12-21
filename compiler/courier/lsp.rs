@@ -189,24 +189,36 @@ fn folder_schema_paths(path: &Path, folder: &Path, open_paths: impl Iterator<Ite
     paths
 }
 
+/// A map key for comparing file paths across URI percent-encoding and Windows path casing.
+fn path_key(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        PathBuf::from(path.to_string_lossy().replace('/', "\\").to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
 /// The document at `uri` with the other schemas of its folder. An open schema is read as the
 /// editor holds it and the rest from disk; a file that cannot be read is empty. When the folder
 /// cannot be found, or a file in it has no URI, the document is read alone.
 fn unit_of(documents: &Documents, uri: &Uri) -> OpenUnit {
     let Some(path) = path_from_uri(uri.as_str()) else { return lone_unit(documents, uri) };
     let Some(folder) = path.parent() else { return lone_unit(documents, uri) };
-    // Each open document's path, to its URI as the editor sent it and its text.
     let mut open: HashMap<PathBuf, (&String, &String)> = HashMap::new();
     for (open_uri, text) in documents {
         if let Some(open_path) = path_from_uri(open_uri) {
-            open.insert(open_path, (open_uri, text));
+            open.insert(path_key(&open_path), (open_uri, text));
         }
     }
-    let paths = folder_schema_paths(&path, folder, open.keys().cloned());
+    let open_paths = documents.keys().filter_map(|open_uri| path_from_uri(open_uri));
+    let paths = folder_schema_paths(&path, folder, open_paths);
     let mut files = Vec::new();
     let mut uris = Vec::new();
     for candidate in &paths {
-        let (candidate_uri, text) = match open.get(candidate) {
+        let (candidate_uri, text) = match open.get(&path_key(candidate)) {
             Some((open_uri, text)) => (open_uri.parse().ok(), (*text).clone()),
             None => (uri_from_path(candidate), read_schema(candidate).unwrap_or_default()),
         };
@@ -214,7 +226,8 @@ fn unit_of(documents: &Documents, uri: &Uri) -> OpenUnit {
         files.push(Source { name: file_name(candidate), text });
         uris.push(candidate_uri);
     }
-    match paths.iter().position(|candidate| *candidate == path) {
+    let target = path_key(&path);
+    match paths.iter().position(|candidate| path_key(candidate) == target) {
         Some(current) if files.len() == paths.len() => OpenUnit { files, uris, current },
         _ => lone_unit(documents, uri),
     }
@@ -323,6 +336,12 @@ impl Server {
     /// Every schema in the workspace's folders, and every open one, as a URI and its text: an
     /// open one's as the editor holds it.
     fn workspace_schemas(&self) -> Vec<(Uri, String)> {
+        let mut open_by_path: HashMap<PathBuf, (&String, &String)> = HashMap::new();
+        for (open_uri, text) in &self.documents {
+            if let Some(open_path) = path_from_uri(open_uri) {
+                open_by_path.insert(path_key(&open_path), (open_uri, text));
+            }
+        }
         let paths: Vec<PathBuf> = self
             .roots
             .iter()
@@ -331,21 +350,29 @@ impl Server {
             .take(MAX_WORKSPACE_SCHEMAS)
             .collect();
         let mut found: Vec<(Uri, String)> = Vec::new();
+        let mut seen_paths = std::collections::HashSet::new();
         for path in paths {
-            let Some(uri) = uri_from_path(&path) else { continue };
-            let text = match self.documents.get(uri.as_str()) {
-                Some(open) => open.clone(),
-                None => match read_schema(&path) {
-                    Ok(text) => text,
+            let key = path_key(&path);
+            if !seen_paths.insert(key.clone()) {
+                continue;
+            }
+            let (uri, text) = match open_by_path.get(&key) {
+                Some((open_uri, text)) => match open_uri.parse() {
+                    Ok(uri) => (uri, (*text).clone()),
                     Err(_) => continue,
                 },
+                None => {
+                    let Some(uri) = uri_from_path(&path) else { continue };
+                    let Ok(text) = read_schema(&path) else { continue };
+                    (uri, text)
+                }
             };
             found.push((uri, text));
         }
         for (uri, text) in &self.documents {
-            if !found.iter().any(|(known, _)| known.as_str() == uri)
-                && let Ok(uri) = uri.parse()
-            {
+            let already_seen = path_from_uri(uri).is_some_and(|path| seen_paths.contains(&path_key(&path)))
+                || found.iter().any(|(known, _)| known.as_str() == uri);
+            if !already_seen && let Ok(uri) = uri.parse() {
                 found.push((uri, text.clone()));
             }
         }
@@ -567,5 +594,15 @@ mod tests {
         assert_eq!(percent_decode("a%41%4a"), "aAJ");
         assert_eq!(percent_decode("a%+1b%-1c% 1"), "a%+1b%-1c% 1", "a sign is no hex digit");
         assert_eq!(percent_decode("%4"), "%4");
+    }
+
+    #[test]
+    fn open_documents_match_disk_paths_regardless_of_percent_encoding_case() {
+        let lower = path_from_uri("file:///e%3a/src/Net/A.courier").expect("lowercase drive uri");
+        let upper = path_from_uri("file:///E%3A/src/Net/A.courier").expect("uppercase drive uri");
+        #[cfg(windows)]
+        assert_eq!(path_key(&lower), path_key(&upper));
+        #[cfg(not(windows))]
+        assert_eq!(path_key(&lower), path_key(&lower));
     }
 }

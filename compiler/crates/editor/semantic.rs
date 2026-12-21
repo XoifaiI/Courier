@@ -10,7 +10,7 @@ use courier_compiler::schema::{
 };
 use lsp_types::{SemanticToken, SemanticTokenModifier, SemanticTokenType, SemanticTokens, SemanticTokensLegend};
 
-use crate::declarations::{NameUse, declarations, name_uses};
+use crate::declarations::{NameUse, declarations, is_attribute_name, name_uses};
 use crate::source::{lsp_position, tokenize_unit};
 
 /// What a coloured name is. Its token type's number in the legend is its place in `Colour::ALL`.
@@ -96,7 +96,7 @@ fn classify(
     declared: &HashMap<&str, DeclarationKind>,
 ) -> Option<(Colour, u32)> {
     let word = tokens[index].token.word()?;
-    if index > 0 && tokens[index - 1].token == Token::Symbol("@") {
+    if is_attribute_name(tokens, index) {
         return AttributeName::from_text(word).map(|_| (Colour::Decorator, 0));
     }
     match used? {
@@ -109,7 +109,9 @@ fn classify(
         NameUse::Type(name) => {
             if let Some(&kind) = declared.get(name) {
                 Some((declared_colour(kind), 0))
-            } else if BuiltInType::from_text(name).is_some() || SizedInt::parse(name).is_some() {
+            } else if BuiltInType::from_text(name).is_some()
+                || SizedInt::parse(name).is_some_and(SizedInt::is_supported)
+            {
                 Some((Colour::Type, BUILT_IN))
             } else {
                 None
@@ -189,6 +191,20 @@ mod tests {
             (2, 22, SemanticTokenType::PROPERTY, DECLARATION),
             (2, 25, SemanticTokenType::STRUCT, 0),
             (3, 9, SemanticTokenType::FUNCTION, DECLARATION),
+        ];
+        assert_eq!(coloured(text), expected);
+    }
+
+    #[test]
+    fn unsupported_sized_ints_and_attribute_names_are_classified_accurately() {
+        let text = "struct view { X: u33 }\nevent E from Server { A: u8[..4] @view }";
+        let expected = [
+            (0, 7, SemanticTokenType::STRUCT, DECLARATION),
+            (0, 14, SemanticTokenType::PROPERTY, DECLARATION),
+            (1, 6, SemanticTokenType::EVENT, DECLARATION),
+            (1, 22, SemanticTokenType::PROPERTY, DECLARATION),
+            (1, 25, SemanticTokenType::TYPE, BUILT_IN),
+            (1, 34, SemanticTokenType::DECORATOR, 0),
         ];
         assert_eq!(coloured(text), expected);
     }

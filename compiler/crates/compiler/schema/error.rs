@@ -101,7 +101,7 @@ pub enum SchemaError {
     #[error("\"@{utf8}\" needs a string, or a list or optional of strings", utf8 = AttributeName::Utf8)]
     Utf8Values,
     #[error(
-        "\"@{finite}\" needs an f32, f64 or vector with no range, or a list or optional of them; a number with a range is always finite",
+        "\"@{finite}\" needs an f32, f64, vector or vec2 with no range, or a list or optional of them; a number with a range is always finite",
         finite = AttributeName::Finite
     )]
     FiniteValues,

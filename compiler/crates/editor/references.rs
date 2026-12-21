@@ -10,7 +10,8 @@ use lsp_types::{
 };
 
 use crate::declarations::{
-    NameUse, declarations, declared_kind, enclosing_field, is_field_name, is_instance_class, name_use,
+    NameUse, declarations, declared_kind, enclosing_field, is_attribute_name, is_field_name, is_instance_class,
+    name_use,
 };
 use crate::source::{LineStarts, lsp_range, name_at, span_at, token_at, token_range, tokenize_unit};
 
@@ -65,7 +66,7 @@ pub fn definition_unit(
     let text = files.get(current)?.text;
     let tokens = tokenize(text).ok()?;
     let index = token_at(&tokens, span_at(text, position))?;
-    if is_field_name(&tokens, index) || is_instance_class(&tokens, index) {
+    if is_field_name(&tokens, index) || is_instance_class(&tokens, index) || is_attribute_name(&tokens, index) {
         return None;
     }
     let name = tokens[index].token.word()?;
@@ -96,6 +97,7 @@ fn type_occurrences(files: &[SourceFile], name: &str) -> Vec<Occurrence> {
             let declares = declared_kind(tokens, index).is_some();
             let is_type = !is_field_name(tokens, index)
                 && !is_instance_class(tokens, index)
+                && !is_attribute_name(tokens, index)
                 && enclosing_field(tokens, index).is_some();
             if declares || is_type {
                 occurrences.push(Occurrence { file, span: *span, declares });
@@ -359,5 +361,19 @@ struct S { X: W, Y: W? }";
         let (write, read) = (Some(DocumentHighlightKind::WRITE), Some(DocumentHighlightKind::READ));
         assert_eq!(found, [(0, write), (1, read), (1, read)]);
         assert_eq!(highlights_unit(&files, 0, Position::new(1, 11)).len(), 1, "a field alone");
+    }
+
+    #[test]
+    fn an_attribute_name_is_not_a_type_of_the_same_name() {
+        let text = "struct view { X: u8 }\nevent Hit from Server { V: view, A: u8[..4] @view }";
+        let files = [SourceFile { name: "A.courier", text }];
+        let uris: Vec<Uri> = vec!["file:///a.courier".parse().expect("a uri")];
+        assert_eq!(references_unit(&files, &uris, 0, Position::new(0, 8)).len(), 2, "the struct and the field type");
+        assert_eq!(definition_unit(&files, &uris, 0, Position::new(1, 46)), None, "the attribute goes nowhere");
+        assert_eq!(prepare_rename_unit(&files, 0, Position::new(1, 46)), None, "the attribute is not renameable");
+        assert!(rename_unit(&files, &uris, 0, Position::new(1, 46), "View").is_err());
+        let edit = rename_unit(&files, &uris, 0, Position::new(0, 8), "View").expect("the struct is renamed");
+        let Some(DocumentChanges::Edits(documents)) = edit.document_changes else { panic!("edits") };
+        assert_eq!(documents[0].edits.len(), 2, "@view stays untouched");
     }
 }

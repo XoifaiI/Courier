@@ -209,4 +209,12 @@ mod tests {
         let Some(Hover { contents: HoverContents::Markup(shown), .. }) = hovered else { panic!("a hover on Weapon") };
         assert!(shown.value.starts_with("**Weapon**"), "{}", shown.value);
     }
+
+    #[test]
+    fn an_attribute_does_not_hover_as_a_struct_of_the_same_name() {
+        let text = "struct view { X: u8 }\nevent Hit from Server { A: u8[..4] @view }";
+        let shown = shown(text, 1, 37).expect("a hover on @view");
+        assert!(shown.starts_with("`@view`"), "{shown}");
+        assert!(!shown.contains("**view**"), "{shown}");
+    }
 }

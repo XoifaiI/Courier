@@ -82,8 +82,26 @@ const INSTANCE_CLASSES: [&str; 48] = [
     "WeldConstraint",
 ];
 
+/// What is already written in the current event or function header, for filtering `@` attributes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HeaderContext {
+    is_function: bool,
+    unreliable: bool,
+    existing: Vec<AttributeName>,
+}
+
+/// What is already written on the current field, for filtering suffixes and `@` attributes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FieldContext {
+    is_list: bool,
+    is_optional: bool,
+    in_event: bool,
+    check: Option<AttributeName>,
+    existing: Vec<AttributeName>,
+}
+
 /// What can be typed at the cursor, for completion.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Expected {
     /// A keyword that starts a declaration.
     Declaration,
@@ -99,18 +117,12 @@ enum Expected {
     Type,
     /// A built-in type's arguments, after its `(`.
     Arguments(BuiltInType),
-    /// What may follow a field's type: `?`, a list's brackets, after a list its attributes, and
-    /// the `check` that fits the field's values, if one does.
-    AfterType {
-        is_list: bool,
-        check: Option<AttributeName>,
-    },
-    /// An attribute's name, after `@`: a field's inside braces, with the `check` that fits its
-    /// values, else an event's.
-    Attribute {
-        place: AttributePlace,
-        check: Option<AttributeName>,
-    },
+    /// What may follow a field's type: `?`, list brackets (when not already optional), and valid
+    /// attributes.
+    AfterType(FieldContext),
+    /// An attribute's name, after `@`.
+    EventAttribute(HeaderContext),
+    FieldAttribute(FieldContext),
     Nothing,
 }
 
@@ -220,19 +232,112 @@ fn ends_a_field_type(tokens: &[SpannedToken]) -> bool {
     false
 }
 
-/// The check that fits the values of the field whose type the tokens end with, from the word
-/// after its `:`: `@utf8` for a string, and `@finite` for an `f32`, an `f64` or a `vector` with
-/// no range.
-fn fitting_check(tokens: &[SpannedToken]) -> Option<AttributeName> {
-    let colon = tokens.iter().rposition(|spanned| spanned.token == Token::Symbol(":"))?;
-    let base = BuiltInType::from_text(tokens.get(colon + 1)?.token.word()?)?;
-    let has_range = tokens.get(colon + 2).is_some_and(|next| next.token == Token::Symbol("("));
+/// Collects valid attribute names written in `slice` (`@name ...`).
+fn written_attributes(slice: &[SpannedToken]) -> Vec<AttributeName> {
+    let mut found = Vec::new();
+    for index in 0..slice.len() {
+        if slice[index].token == Token::Symbol("@")
+            && let Some(attr) =
+                slice.get(index + 1).and_then(|next| next.token.word()).and_then(AttributeName::from_text)
+        {
+            found.push(attr);
+        }
+    }
+    found
+}
+
+/// The top-level declaration kind currently open at the end of `tokens`.
+fn enclosing_declaration(tokens: &[SpannedToken]) -> Option<DeclarationKind> {
+    let mut depth = 0i32;
+    let mut current = None;
+    for (index, spanned) in tokens.iter().enumerate() {
+        match spanned.token {
+            Token::Symbol("{") => depth += 1,
+            Token::Symbol("}") => depth -= 1,
+            Token::Keyword(Keyword::Declaration(kind))
+                if depth == 0
+                    && !index
+                        .checked_sub(1)
+                        .is_some_and(|prev| matches!(tokens[prev].token, Token::Keyword(Keyword::Declaration(_)))) =>
+            {
+                current = Some(kind);
+            }
+            _ => {}
+        }
+    }
+    current
+}
+
+/// Header context for a top-level `@` in `tokens` (stopping before the trailing `@`).
+fn header_context(tokens: &[SpannedToken]) -> HeaderContext {
+    let mut start = 0;
+    let mut depth = 0i32;
+    let mut is_function = false;
+    for (index, spanned) in tokens.iter().enumerate() {
+        match spanned.token {
+            Token::Symbol("{") => depth += 1,
+            Token::Symbol("}") => depth -= 1,
+            Token::Keyword(Keyword::Declaration(kind))
+                if depth == 0
+                    && !index
+                        .checked_sub(1)
+                        .is_some_and(|prev| matches!(tokens[prev].token, Token::Keyword(Keyword::Declaration(_)))) =>
+            {
+                start = index;
+                is_function = kind == DeclarationKind::Function;
+            }
+            _ => {}
+        }
+    }
+    let header = &tokens[start..];
+    let unreliable = header.iter().any(|spanned| spanned.token == Token::Keyword(Keyword::Unreliable));
+    HeaderContext { is_function, unreliable, existing: written_attributes(header) }
+}
+
+/// The check that fits the values of a field whose type tokens are `ty_tokens`.
+fn fitting_check(ty_tokens: &[SpannedToken]) -> Option<AttributeName> {
+    let base = BuiltInType::from_text(ty_tokens.first()?.token.word()?)?;
+    let has_range = ty_tokens.get(1).is_some_and(|next| next.token == Token::Symbol("("));
     match base {
         BuiltInType::String => Some(AttributeName::Utf8),
         BuiltInType::F32 | BuiltInType::F64 => Some(AttributeName::Finite),
         BuiltInType::Vector | BuiltInType::Vec2 if !has_range => Some(AttributeName::Finite),
         _ => None,
     }
+}
+
+/// Field context from the current field's `:` up to the end of `tokens`.
+fn field_context(tokens: &[SpannedToken], depth: i32) -> Option<FieldContext> {
+    let mut closed = 0usize;
+    let mut colon = None;
+    for (index, spanned) in tokens.iter().enumerate().rev() {
+        match spanned.token {
+            Token::Symbol(")" | "]") => closed += 1,
+            Token::Symbol("(" | "[") if closed > 0 => closed -= 1,
+            Token::Symbol(":") if closed == 0 => {
+                colon = Some(index);
+                break;
+            }
+            Token::Symbol("," | "{" | "}") if closed == 0 => return None,
+            _ => {}
+        }
+    }
+    let after_colon = &tokens[colon? + 1..];
+    let first_at =
+        after_colon.iter().position(|spanned| spanned.token == Token::Symbol("@")).unwrap_or(after_colon.len());
+    let ty_tokens = &after_colon[..first_at];
+    let last = ty_tokens.last()?.token;
+    let is_optional = last == Token::Symbol("?");
+    let is_list = last == Token::Symbol("]")
+        || (is_optional && ty_tokens.len() >= 2 && ty_tokens[ty_tokens.len() - 2].token == Token::Symbol("]"));
+    let in_event = depth == 1 && enclosing_declaration(tokens) == Some(DeclarationKind::Event);
+    Some(FieldContext {
+        is_list,
+        is_optional,
+        in_event,
+        check: fitting_check(ty_tokens),
+        existing: written_attributes(&after_colon[first_at..]),
+    })
 }
 
 /// What can be typed at `cursor`, from the tokens before it.
@@ -255,15 +360,15 @@ fn expected_at(tokens: &[SpannedToken], cursor: Span) -> Expected {
         }
         (_, Some(Token::Symbol(":"))) if depth > 0 => Expected::Type,
         (_, Some(Token::Symbol("@"))) if depth > 0 => {
-            Expected::Attribute { place: AttributePlace::Field, check: fitting_check(&before) }
+            field_context(&before[..before.len() - 1], depth).map_or(Expected::Nothing, Expected::FieldAttribute)
         }
-        (_, Some(Token::Symbol("@"))) => Expected::Attribute { place: AttributePlace::Event, check: None },
+        (_, Some(Token::Symbol("@"))) => Expected::EventAttribute(header_context(&before[..before.len() - 1])),
         (_, Some(Token::Symbol("(" | ","))) if is_inside_map(&before) => Expected::Type,
         (Some(name), Some(Token::Symbol("("))) if depth > 0 => {
             name.word().and_then(BuiltInType::from_text).map_or(Expected::Nothing, Expected::Arguments)
         }
-        (_, Some(last)) if depth > 0 && ends_a_field_type(&before) => {
-            Expected::AfterType { is_list: last == Token::Symbol("]"), check: fitting_check(&before) }
+        (_, Some(_)) if depth > 0 && ends_a_field_type(&before) => {
+            field_context(&before, depth).map_or(Expected::Nothing, Expected::AfterType)
         }
         _ => Expected::Nothing,
     }
@@ -377,6 +482,10 @@ fn defaults(pieces: &[Piece]) -> String {
 /// is offered too.
 const OFFERED_WIDTHS: [u64; 3] = [8, 16, 32];
 
+fn ranged_vector_arguments() -> Vec<Piece> {
+    vec![value(-1024), Piece::Text(".."), value(1024), Piece::Text(", "), value("0.01")]
+}
+
 /// The built-in types: the sized integers, each of `BuiltInType::ALL`, and the second way to
 /// write a vector. `typed` is the word being typed, offered too when it is a sized int.
 fn built_in_type_items(typed: Option<&str>) -> Vec<CompletionItem> {
@@ -397,7 +506,7 @@ fn built_in_type_items(typed: Option<&str>) -> Vec<CompletionItem> {
     for built_in in BuiltInType::ALL {
         items.push(built_in_type_item(built_in, "", &built_in_type_arguments(built_in), built_in_doc(built_in)));
     }
-    let ranged_vector = [value(-1024), Piece::Text(".."), value(1024), Piece::Text(", "), value("0.01")];
+    let ranged_vector = ranged_vector_arguments();
     items.push(built_in_type_item(
         BuiltInType::Vector,
         "(min..max, step)",
@@ -426,7 +535,10 @@ fn argument_items(built_in: BuiltInType) -> Vec<CompletionItem> {
             })
             .collect();
     }
-    let arguments = built_in_type_arguments(built_in);
+    let arguments = match built_in {
+        BuiltInType::Vector | BuiltInType::Vec2 => ranged_vector_arguments(),
+        _ => built_in_type_arguments(built_in),
+    };
     if arguments.is_empty() {
         return Vec::new();
     }
@@ -434,21 +546,20 @@ fn argument_items(built_in: BuiltInType) -> Vec<CompletionItem> {
     vec![documented(item, built_in_doc(built_in))]
 }
 
-/// What may follow a field's type: `?`, and the three ways to make it a list, after a list its
-/// attributes, and the check that fits its values.
-fn after_type_items(is_list: bool, check: Option<AttributeName>) -> Vec<CompletionItem> {
-    let mut items = vec![
-        snippet_item("?", CompletionItemKind::OPERATOR, "?", Some("optional: may be nil".to_string())),
-        snippet_item("[..N]", CompletionItemKind::OPERATOR, "[..${1:8}]", Some("a list of at most N".to_string())),
-        snippet_item("[N]", CompletionItemKind::OPERATOR, "[${1:4}]", Some("a list of exactly N".to_string())),
-        snippet_item("[]", CompletionItemKind::OPERATOR, "[]", Some("a list of any length".to_string())),
-    ];
-    let attributes = match (is_list, check) {
-        (true, _) => attribute_items(AttributePlace::Field, check),
-        (false, Some(check)) => vec![attribute_item(check)],
-        (false, None) => Vec::new(),
+/// What may follow a field's type: `?` and list brackets (when not already optional), plus valid
+/// attributes.
+fn after_type_items(context: &FieldContext) -> Vec<CompletionItem> {
+    let mut items = if context.is_optional {
+        Vec::new()
+    } else {
+        vec![
+            snippet_item("?", CompletionItemKind::OPERATOR, "?", Some("optional: may be nil".to_string())),
+            snippet_item("[..N]", CompletionItemKind::OPERATOR, "[..${1:8}]", Some("a list of at most N".to_string())),
+            snippet_item("[N]", CompletionItemKind::OPERATOR, "[${1:4}]", Some("a list of exactly N".to_string())),
+            snippet_item("[]", CompletionItemKind::OPERATOR, "[]", Some("a list of any length".to_string())),
+        ]
     };
-    for mut item in attributes {
+    for mut item in field_attribute_items(context) {
         item.label = format!("@{}", item.label);
         item.insert_text = item.insert_text.map(|text| format!("@{text}"));
         items.push(item);
@@ -498,12 +609,41 @@ fn attribute_snippet(attribute: AttributeName) -> String {
     format!("{}({})", attribute.text(), placeholders.join(", "))
 }
 
-/// The attributes that may be written at `place`, each with what it says: of the checks, only
-/// `check`, the one that fits the field's values.
-fn attribute_items(place: AttributePlace, check: Option<AttributeName>) -> Vec<CompletionItem> {
-    let is_check = |attribute: AttributeName| matches!(attribute, AttributeName::Utf8 | AttributeName::Finite);
-    let fits =
-        |attribute: &AttributeName| attribute.place() == place && (!is_check(*attribute) || Some(*attribute) == check);
+fn event_attribute_items(context: &HeaderContext) -> Vec<CompletionItem> {
+    let has = |attr| context.existing.contains(&attr);
+    let has_weight = has(AttributeName::Hot) || has(AttributeName::Cold) || has(AttributeName::Weight);
+    let fits = |&attr: &AttributeName| -> bool {
+        if attr.place() != AttributePlace::Event || has(attr) {
+            return false;
+        }
+        match attr {
+            AttributeName::Delta => !context.is_function && !context.unreliable && !has(AttributeName::Batch),
+            AttributeName::Sync => !context.is_function,
+            AttributeName::Batch => !context.is_function && !has(AttributeName::Delta),
+            AttributeName::Hot | AttributeName::Cold | AttributeName::Weight => !has_weight,
+            _ => false,
+        }
+    };
+    AttributeName::ALL.into_iter().filter(fits).map(attribute_item).collect()
+}
+
+fn field_attribute_items(context: &FieldContext) -> Vec<CompletionItem> {
+    let has = |attr| context.existing.contains(&attr);
+    let fits = |&attr: &AttributeName| -> bool {
+        if attr.place() != AttributePlace::Field || has(attr) || has(AttributeName::View) {
+            return false;
+        }
+        match attr {
+            AttributeName::Utf8 | AttributeName::Finite => Some(attr) == context.check,
+            AttributeName::Sorted => context.is_list && !has(AttributeName::Aligned) && !has(AttributeName::Soa),
+            AttributeName::Distinct => context.is_list && !has(AttributeName::Soa),
+            AttributeName::Soa => context.is_list && !has(AttributeName::Sorted) && !has(AttributeName::Distinct),
+            AttributeName::Deep => context.is_list && has(AttributeName::Soa),
+            AttributeName::View => context.is_list && context.in_event && context.existing.is_empty(),
+            AttributeName::Aligned => context.is_list && !has(AttributeName::Sorted),
+            _ => false,
+        }
+    };
     AttributeName::ALL.into_iter().filter(fits).map(attribute_item).collect()
 }
 
@@ -543,8 +683,9 @@ pub fn completions_unit(files: &[SourceFile], current: usize, position: Position
         }
         Expected::Type => type_items(files, word_at(&tokens, span_at(text, position))),
         Expected::Arguments(built_in) => argument_items(built_in),
-        Expected::AfterType { is_list, check } => after_type_items(is_list, check),
-        Expected::Attribute { place, check } => attribute_items(place, check),
+        Expected::AfterType(context) => after_type_items(&context),
+        Expected::EventAttribute(context) => event_attribute_items(&context),
+        Expected::FieldAttribute(context) => field_attribute_items(&context),
         Expected::Nothing => Vec::new(),
     }
 }
@@ -577,14 +718,27 @@ mod tests {
             labels(&complete("event Hit from Server @", 23)),
             ["delta", "sync", "batch", "hot", "cold", "weight"]
         );
+        assert_eq!(labels(&complete("function Ask from Client @", 26)), ["hot", "cold", "weight"]);
+        assert_eq!(
+            labels(&complete("event Hit from Server unreliable @", 34)),
+            ["sync", "batch", "hot", "cold", "weight"]
+        );
+        assert_eq!(labels(&complete("event Hit from Server @hot @delta @", 35)), ["sync"]);
         assert_eq!(
             labels(&complete("event Hit from Server { A: u8[] @", 33)),
-            ["sorted", "distinct", "soa", "deep", "view", "aligned"]
+            ["sorted", "distinct", "soa", "view", "aligned"]
+        );
+        assert_eq!(labels(&complete("event Hit from Server { A: u8[] @soa @", 38)), ["deep", "aligned"]);
+        assert_eq!(
+            labels(&complete("struct S { A: u8[] @", 20)),
+            ["sorted", "distinct", "soa", "aligned"],
+            "@view is only for events"
         );
         let strings = "event Hit from Server { A: string(..8)[] @";
-        assert_eq!(labels(&complete(strings, 42)), ["sorted", "distinct", "soa", "deep", "view", "aligned", "utf8"]);
+        assert_eq!(labels(&complete(strings, 42)), ["sorted", "distinct", "soa", "view", "aligned", "utf8"]);
         let floats = "event Hit from Server { A: u8, B: vector @";
-        assert_eq!(labels(&complete(floats, 42)), ["sorted", "distinct", "soa", "deep", "view", "aligned", "finite"]);
+        assert_eq!(labels(&complete(floats, 42)), ["finite"]);
+        assert!(complete("event Hit from Server { A: u8 @", 31).is_empty(), "no attributes fit bare u8");
     }
 
     #[test]
@@ -627,6 +781,8 @@ mod tests {
         assert_eq!(labels(&int), ["0..100"]);
         assert_eq!(int[0].insert_text.as_deref(), Some("${1:0}..${2:100}"));
         assert_eq!(labels(&complete("event Hit from Server { A: float(")), ["0..100, 0.01"]);
+        assert_eq!(labels(&complete("event Hit from Server { A: vector(")), ["-1024..1024, 0.01"]);
+        assert_eq!(labels(&complete("event Hit from Server { A: vec2(")), ["-1024..1024, 0.01"]);
         assert_eq!(labels(&complete("event Hit from Server { A: string(")), ["..100"]);
         let classes = complete("event Hit from Server { A: Instance(Pa");
         assert!(labels(&classes).contains(&"Part") && labels(&classes).contains(&"Model"));
@@ -658,10 +814,16 @@ mod tests {
         assert_eq!(labels(&complete("event Hit from Server { A: u8 ")), ["?", "[..N]", "[N]", "[]"]);
         assert_eq!(labels(&complete("event Hit from Server { A: int(0..9) ")), ["?", "[..N]", "[N]", "[]"]);
         let list = complete("event Hit from Server { A: u8[..4] ");
-        assert_eq!(labels(&list)[4..], ["@sorted", "@distinct", "@soa", "@deep", "@view", "@aligned"]);
+        assert_eq!(labels(&list)[4..], ["@sorted", "@distinct", "@soa", "@view", "@aligned"]);
         assert_eq!(labels(&complete("event Hit from Server { A: f32 "))[4..], ["@finite"]);
+        assert_eq!(labels(&complete("event Hit from Server { A: vec2 "))[4..], ["@finite"]);
         assert_eq!(labels(&complete("event Hit from Server { A: vector(0..9, 1) ")).len(), 4, "a quantized vector");
-        assert_eq!(labels(&complete("event Hit from Server { A: string[..4]? "))[4..], ["@utf8"]);
+        assert_eq!(
+            labels(&complete("event Hit from Server { A: string[..4]? ")),
+            ["@sorted", "@distinct", "@soa", "@view", "@aligned", "@utf8"],
+            "optional list gets attributes without invalid ? or []"
+        );
+        assert!(complete("event Hit from Server { A: u8? ").is_empty(), "bare optional takes no ? or []");
         assert!(complete("event Hit from Server { A: u8, ").is_empty(), "a new field's name");
     }
 
