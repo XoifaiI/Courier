@@ -38,6 +38,8 @@ pub const MAX: &str = "math.max";
 pub const MIN: &str = "math.min";
 
 pub const TABLE_CREATE: &str = "table.create";
+pub const TABLE_PACK: &str = "table.pack";
+pub const TABLE_UNPACK: &str = "table.unpack";
 /// `string.len` is used rather than `#`.
 ///
 /// Measured: Bench's 500 strings wrote 9.7% slower natively with `#`, and 4% faster

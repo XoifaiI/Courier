@@ -3,13 +3,14 @@
 use super::declarations::{alias, handler_names};
 use super::emitter::Emitter;
 use super::luau_types::{
-    Perspective, Typed, arguments, batch_parameters, call_type, function_type, handler_type, luau_type, parameters,
-    returns, typed_fields,
+    Perspective, Typed, arguments, batch_parameters, call_type, function_type, handler_type, parameters, returns,
+    typed_fields,
 };
 use super::message::{batch_writer, batch_writer_name, deliver_function, writer, writer_name};
 use super::options::{Mode, Storage, Target};
 use super::pieces::{Piece, stream_position};
 use crate::layout::{EventLayout, Remote};
+use crate::luau::builtins::{TABLE_CREATE, TABLE_PACK, TABLE_UNPACK};
 use crate::luau::{
     Block, Compile, Entry, ExprId, Function, Name, Stmt, TableStyle, TypeBody, TypeField, TypedName, assign, local,
     typed_local, when, when_else,
@@ -110,27 +111,170 @@ pub(crate) fn received<'e, 'a>(emitter: &'e Emitter<'_, 'a>) -> impl Iterator<It
     emitter.layout.events().map(|(_, event)| event).filter(|event| !matches!(event.role, Role::Reply(_)))
 }
 
-/// The functions an event record uses to turn the handler's arguments into a table for
-/// middleware, and back.
-fn pack_and_unpack<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout) -> [ExprId; 2] {
-    let ast = emitter.ast;
+/// The argument field names of `event` as a one-line Luau string array, or `None` when it has
+/// no fields.
+fn field_names_table<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout) -> Option<ExprId> {
     let fields = arguments(&emitter.schema.events[event.event]);
-    let pack_parameters = fields.iter().map(|field| {
-        TypedName::new(Name::Field(&field.name), luau_type(emitter.schema, field.ty, Perspective::Receiver))
-    });
-    let packed = fields
-        .iter()
-        .map(|field| Entry { key: Some(field.name.as_ref().into()), value: ast.name(Name::Field(&field.name)) });
-    let pack = ast.function(
+    if fields.is_empty() {
+        return None;
+    }
+    let ast = emitter.ast;
+    let entries: Vec<Entry> =
+        fields.iter().map(|field| Entry { key: None, value: ast.string(field.name.as_ref()) }).collect();
+    Some(ast.table(entries, TableStyle::OneLine))
+}
+
+/// Calls `MakeEvent("Name")` or `MakeEvent("Name", { "Field", ... })`.
+fn make_event_call<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout) -> ExprId {
+    let ast = emitter.ast;
+    let name = ast.string(emitter.schema.events[event.event].name.as_ref());
+    match field_names_table(emitter, event) {
+        Some(fields) => ast.invoke("MakeEvent", [name, fields]),
+        None => ast.invoke("MakeEvent", [name]),
+    }
+}
+
+/// Calls `Receiver("Name")` or `Receiver("Name", { "Field", ... })`.
+fn receiver_call<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout, with_fields: bool) -> ExprId {
+    let ast = emitter.ast;
+    let name = ast.string(emitter.schema.events[event.event].name.as_ref());
+    match if with_fields { field_names_table(emitter, event) } else { None } {
+        Some(fields) => ast.invoke("Receiver", [name, fields]),
+        None => ast.invoke("Receiver", [name]),
+    }
+}
+
+/// Shared `MakeEvent(Name, Fields?)` helper that builds a `Courier.Event` record with generic
+/// pack/unpack closures from the event's field name list.
+fn make_event_helper<'a>(emitter: &Emitter<'_, 'a>) -> Stmt<'a> {
+    let ast = emitter.ast;
+    let fields = ast.fixed("Fields");
+    let count = ast.fixed("Count");
+    let index = ast.fixed("Index");
+    let args = ast.fixed("Args");
+    let values = ast.fixed("Values");
+
+    let empty_pack = ast.function(
         Compile::Interpreted,
-        pack_parameters.collect(),
-        None,
-        vec![Stmt::Return(vec![ast.table(packed.collect::<Vec<_>>(), TableStyle::OneLine)])],
+        Vec::new(),
+        Some("{ [string]: unknown }".into()),
+        vec![Stmt::Return(vec![ast.table(Vec::new(), TableStyle::OneLine)])],
     );
-    let unpacked = fields.iter().map(|field| ast.field(ast.fixed("Args"), &field.name)).collect();
-    let unpack_parameters = vec![TypedName::new(Name::Fixed("Args"), "{ [string]: unknown }")];
-    let unpack = ast.function(Compile::Interpreted, unpack_parameters, None, vec![Stmt::Return(unpacked)]);
-    [pack, unpack]
+    let empty_unpack = ast.function(Compile::Interpreted, Vec::new(), None, Vec::new());
+    let empty_branch = when(
+        ast.eq(fields, ast.nil()),
+        vec![Stmt::Return(vec![ast.invoke("Courier.Event", [ast.fixed("Name"), empty_pack, empty_unpack])])],
+    );
+
+    let pack_loop = Stmt::For {
+        variable: Name::Fixed("Index"),
+        from: ast.number(1),
+        to: count,
+        body: vec![assign(ast.index(args, ast.index(fields, index)), ast.index(values, index))],
+    };
+    let pack = Function::new(
+        Compile::Interpreted,
+        Vec::new(),
+        Some("{ [string]: unknown }".into()),
+        vec![
+            typed_local(Name::Fixed("Args"), "{ [string]: unknown }", ast.table(Vec::new(), TableStyle::OneLine)),
+            local(Name::Fixed("Values"), ast.invoke(TABLE_PACK, [ast.vararg()])),
+            pack_loop,
+            Stmt::Return(vec![args]),
+        ],
+    )
+    .with_vararg();
+
+    let unpack_loop = Stmt::For {
+        variable: Name::Fixed("Index"),
+        from: ast.number(1),
+        to: count,
+        body: vec![assign(ast.index(values, index), ast.index(args, ast.index(fields, index)))],
+    };
+    let unpack = ast.function(
+        Compile::Interpreted,
+        vec![TypedName::new(Name::Fixed("Args"), "{ [string]: unknown }")],
+        None,
+        vec![
+            typed_local(Name::Fixed("Values"), "{ unknown }", ast.invoke(TABLE_CREATE, [count])),
+            unpack_loop,
+            Stmt::Return(vec![ast.invoke(TABLE_UNPACK, [values, ast.number(1), count])]),
+        ],
+    );
+
+    let body = vec![
+        empty_branch,
+        local(Name::Fixed("Count"), ast.length(fields)),
+        Stmt::Return(vec![ast.invoke("Courier.Event", [ast.fixed("Name"), ast.function_value(pack), unpack])]),
+    ];
+    Stmt::Function {
+        name: Name::Fixed("MakeEvent"),
+        function: Function::new(
+            Compile::Interpreted,
+            vec![TypedName::new(Name::Fixed("Name"), "string"), TypedName::new(Name::Fixed("Fields"), "{ string }?")],
+            Some("Courier.Event".into()),
+            body,
+        ),
+    }
+}
+
+/// Shared `Receiver(Name, Fields?)` helper that builds `{ On, AddMiddleware }` for any received
+/// event or function instead of emitting per-event closures.
+fn receiver_helper<'a>(emitter: &Emitter<'_, 'a>, side: Side) -> Stmt<'a> {
+    let ast = emitter.ast;
+    let name = ast.fixed("Name");
+    let handlers = ast.fixed("Handlers");
+    let handler = ast.fixed("Handler");
+    let slot = || ast.index(handlers, name);
+
+    let disconnect = ast.function(
+        Compile::Interpreted,
+        Vec::new(),
+        None,
+        vec![when(ast.eq(slot(), handler), vec![assign(slot(), ast.nil())])],
+    );
+    let on = ast.function(
+        Compile::Interpreted,
+        vec![TypedName::new(Name::Fixed("Handler"), "any")],
+        Some("() -> ()".into()),
+        vec![assign(slot(), handler), Stmt::Return(vec![disconnect])],
+    );
+
+    let record = ast.fixed("Record");
+    let events_slot = ast.index(ast.fixed("EVENTS"), name);
+    let add_middleware = ast.function(
+        Compile::Interpreted,
+        vec![TypedName::new(Name::Fixed("Middleware"), "any")],
+        Some("() -> ()".into()),
+        vec![
+            local(Name::Fixed("Record"), events_slot),
+            when(
+                ast.eq(record, ast.nil()),
+                vec![assign(record, ast.invoke("MakeEvent", [name, ast.fixed("Fields")])), assign(events_slot, record)],
+            ),
+            Stmt::Return(vec![ast.method(record, "AddMiddleware", [ast.fixed("Middleware")])]),
+        ],
+    );
+
+    let body = vec![
+        typed_local(Name::Fixed("Handlers"), "any", ast.fixed(handler_names(side.other()).table)),
+        Stmt::Return(vec![ast.table(
+            vec![
+                Entry { key: Some("On".into()), value: on },
+                Entry { key: Some("AddMiddleware".into()), value: add_middleware },
+            ],
+            TableStyle::EntryPerLine,
+        )]),
+    ];
+    Stmt::Function {
+        name: Name::Fixed("Receiver"),
+        function: Function::new(
+            Compile::Interpreted,
+            vec![TypedName::new(Name::Fixed("Name"), "string"), TypedName::new(Name::Fixed("Fields"), "{ string }?")],
+            Some("any".into()),
+            body,
+        ),
+    }
 }
 
 impl<'a> Api<'_, '_, 'a> {
@@ -199,49 +343,14 @@ impl<'a> Api<'_, '_, 'a> {
         self.emitter.ast.index(streams, self.stream_index(remote))
     }
 
-    /// `On(Handler)`: sets the event's handler and returns a function that removes it.
-    fn on(&self, event: &EventLayout, handler: String) -> Method<'a> {
-        let ast = self.emitter.ast;
-        let sender = self.side.other();
-        let slot = || ast.field(ast.fixed(handler_names(sender).table), self.event_name(event));
-        let disconnect = self.closure(
-            Vec::new(),
-            None,
-            vec![when(ast.eq(slot(), ast.fixed("Handler")), vec![assign(slot(), ast.nil())])],
-        );
-        let body = vec![assign(slot(), ast.fixed("Handler")), Stmt::Return(vec![disconnect])];
-        Method::new("On", vec![Typed::new("Handler", handler)], Some("() -> ()"), body)
-    }
-
-    /// `AddMiddleware(Middleware)`. A message's record, which runs its middleware, is made here
-    /// the first time: until then its handler is spawned with no record, and the module holds
-    /// none. A function's record answers its invokes, so `bindings` makes it.
-    fn add_middleware(&self, event: &EventLayout) -> Method<'a> {
-        let ast = self.emitter.ast;
-        let name = self.event_name(event);
-        let mut body = Vec::new();
-        let record = if event.role == Role::Message {
-            let [pack, unpack] = pack_and_unpack(self.emitter, event);
-            let made = ast.invoke("Courier.Event", [ast.string(name), pack, unpack]);
-            body.extend([
-                local(Name::Fixed("Record"), ast.field(ast.fixed("EVENTS"), name)),
-                when(
-                    ast.eq(ast.fixed("Record"), ast.nil()),
-                    vec![
-                        assign(ast.fixed("Record"), made),
-                        assign(ast.field(ast.fixed("EVENTS"), name), ast.fixed("Record")),
-                    ],
-                ),
-            ]);
-            ast.fixed("Record")
-        } else {
-            ast.field(ast.fixed("EVENTS"), name)
-        };
-        body.push(Stmt::Return(vec![ast.method(record, "AddMiddleware", [ast.fixed("Middleware")])]));
-        // `Call<N>` (`middleware_types`) names the call type of each event this side receives.
-        let name = &self.emitter.schema.events[event.event].name;
-        let parameters = vec![Typed::new("Middleware", format!("(Call: Call<\"{name}\">) -> ()"))];
-        Method::new("AddMiddleware", parameters, Some("() -> ()"), body)
+    /// The Luau type of a received event's or function's `{ On, AddMiddleware }` object.
+    fn receiver_type(&self, event: &EventLayout) -> String {
+        let declared = &self.emitter.schema.events[event.event];
+        let handler = handler_type(self.emitter.schema, declared, Mode::Api).expect("a received event has a handler");
+        let on_type = function_type(&[Typed::new("Handler", handler)], "() -> ()");
+        let middleware = Typed::new("Middleware", format!("(Call: Call<\"{}\">) -> ()", declared.name));
+        let middleware_type = function_type(&[middleware], "() -> ()");
+        format!("{{ On: {on_type}, AddMiddleware: {middleware_type} }}")
     }
 
     /// `API.AddMiddleware`: adds a middleware to every event `RECEIVED` names, through the
@@ -427,17 +536,10 @@ impl<'a> Api<'_, '_, 'a> {
         methods
     }
 
-    /// The receiver's methods of an event or a function: `On` and `AddMiddleware`.
-    fn receives(&self, event: &EventLayout) -> Vec<Method<'a>> {
-        let declared = &self.emitter.schema.events[event.event];
-        let handler = handler_type(self.emitter.schema, declared, Mode::Api).expect("a received event has a handler");
-        vec![self.on(event, handler), self.add_middleware(event)]
-    }
-
     fn event_object(&self, event: &EventLayout) -> Object {
         let declared = &self.emitter.schema.events[event.event];
         if declared.from != self.side {
-            return self.object(Vec::new(), self.receives(event));
+            return Object { value: receiver_call(self.emitter, event, true), ty: self.receiver_type(event) };
         }
         let mut prelude = vec![writer(self.emitter, event, Storage::Locals, Mode::Api)];
         if declared.batch {
@@ -486,8 +588,15 @@ impl<'a> Api<'_, '_, 'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let declared = &emitter.schema.events[request.event];
         if declared.from != self.side {
-            let prelude = vec![writer(emitter, reply, Storage::Locals, Mode::Api), self.reply(request, reply)];
-            return self.object(prelude, self.receives(request));
+            let body = vec![
+                writer(emitter, reply, Storage::Locals, Mode::Api),
+                self.reply(request, reply),
+                Stmt::Return(vec![receiver_call(emitter, request, false)]),
+            ];
+            return Object {
+                value: ast.call(self.closure(Vec::new(), None, body), []),
+                ty: self.receiver_type(request),
+            };
         }
         let argument_fields = arguments(declared);
         let typed = typed_fields(emitter.schema, argument_fields, Perspective::Sender);
@@ -589,16 +698,16 @@ pub(crate) fn bindings<'a>(emitter: &Emitter<'_, 'a>, side: Side) -> Block<'a> {
     }
     // A side that receives nothing has no records and no middleware to add.
     if received_on(emitter, side).next().is_some() {
+        out.push(make_event_helper(emitter));
         // Only functions' records are made here; a message's is made by its first middleware.
         let events = received_on(emitter, side).filter(|event| event.role != Role::Message).map(|event| {
             let name: &'a str = &emitter.schema.events[event.event].name;
-            let [pack, unpack] = pack_and_unpack(emitter, event);
-            let record = ast.invoke("Courier.Event", [ast.string(name), pack, unpack]);
-            Entry { key: Some(name.into()), value: record }
+            Entry { key: Some(name.into()), value: make_event_call(emitter, event) }
         });
         let table = ast.table(events.collect::<Vec<_>>(), TableStyle::EntryPerLine);
         out.push(typed_local(Name::Fixed("EVENTS"), "{ [string]: Courier.Event }", table));
         out.push(local(Name::Fixed("RECEIVED"), received_here(emitter, side)));
+        out.push(receiver_helper(emitter, side));
     }
     out.push(Stmt::Blank);
     out
