@@ -1,0 +1,1678 @@
+{
+    "C:/Users/Jack/.gemini/antigravity-cli/brain/d8568bf9-5458-4fca-8d1a-a1f3bddb4a8a/scratch/bench_serializer.luau": {
+        "lines": 11791,
+        "bytecode": 430031,
+        "bytecodeInstructionCount": 54782,
+        "codegen": 938836,
+        "readTime": 0.000136,
+        "miscTime": 0.000004,
+        "parseTime": 0.004941,
+        "compileTime": 0.016592,
+        "codegenTime": 0.070484,
+        "lowerStats": {
+            "totalFunctions": 183,
+            "skippedFunctions": 0,
+            "spillsToSlot": 59,
+            "spillsToRestore": 348,
+            "maxSpillSlotsUsed": 1,
+            "blocksPreOpt": 8999,
+            "blocksPostOpt": 10615,
+            "maxBlockInstructions": 508,
+            "regAllocErrors": 0,
+            "loweringErrors": 0,
+            "blockLinearizationStats": {
+                "constPropInstructionCount": 0,
+                "timeSeconds": 0.005116
+            },
+            "functions": [
+                {
+                    "name": "Copy32",
+                    "line": 264,
+                    "bcodeCount": 41,
+                    "irCount": 179,
+                    "asmCount": 75,
+                    "asmSize": 300,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "IsEmpty",
+                    "line": 301,
+                    "bcodeCount": 21,
+                    "irCount": 61,
+                    "asmCount": 61,
+                    "asmSize": 244,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "Finish",
+                    "line": 307,
+                    "bcodeCount": 411,
+                    "irCount": 1806,
+                    "asmCount": 1888,
+                    "asmSize": 7552,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "AppendTo",
+                    "line": 450,
+                    "bcodeCount": 587,
+                    "irCount": 2681,
+                    "asmCount": 2791,
+                    "asmSize": 11164,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "AppendBits",
+                    "line": 583,
+                    "bcodeCount": 39,
+                    "irCount": 180,
+                    "asmCount": 109,
+                    "asmSize": 436,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "WriteCodedSlow",
+                    "line": 592,
+                    "bcodeCount": 153,
+                    "irCount": 602,
+                    "asmCount": 454,
+                    "asmSize": 1816,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "Peek",
+                    "line": 608,
+                    "bcodeCount": 18,
+                    "irCount": 75,
+                    "asmCount": 59,
+                    "asmSize": 236,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "ReadCodedSlow",
+                    "line": 613,
+                    "bcodeCount": 99,
+                    "irCount": 447,
+                    "asmCount": 393,
+                    "asmSize": 1572,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "PackCFrame",
+                    "line": 645,
+                    "bcodeCount": 168,
+                    "irCount": 1456,
+                    "asmCount": 1794,
+                    "asmSize": 7176,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "UnpackRotation",
+                    "line": 690,
+                    "bcodeCount": 62,
+                    "irCount": 228,
+                    "asmCount": 341,
+                    "asmSize": 1364,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "PackUnit",
+                    "line": 713,
+                    "bcodeCount": 55,
+                    "irCount": 269,
+                    "asmCount": 305,
+                    "asmSize": 1220,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "UnpackUnit",
+                    "line": 735,
+                    "bcodeCount": 36,
+                    "irCount": 163,
+                    "asmCount": 185,
+                    "asmSize": 740,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "PackAscii",
+                    "line": 749,
+                    "bcodeCount": 334,
+                    "irCount": 1139,
+                    "asmCount": 744,
+                    "asmSize": 2976,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "UnpackAscii",
+                    "line": 830,
+                    "bcodeCount": 132,
+                    "irCount": 476,
+                    "asmCount": 370,
+                    "asmSize": 1480,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "FloatToBits32",
+                    "line": 874,
+                    "bcodeCount": 12,
+                    "irCount": 48,
+                    "asmCount": 53,
+                    "asmSize": 212,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "BitsToFloat32",
+                    "line": 880,
+                    "bcodeCount": 12,
+                    "irCount": 48,
+                    "asmCount": 53,
+                    "asmSize": 212,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "FloatToBits64",
+                    "line": 886,
+                    "bcodeCount": 17,
+                    "irCount": 61,
+                    "asmCount": 59,
+                    "asmSize": 236,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "BitsToFloat64",
+                    "line": 892,
+                    "bcodeCount": 18,
+                    "irCount": 71,
+                    "asmCount": 58,
+                    "asmSize": 232,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "MapTemplate",
+                    "line": 911,
+                    "bcodeCount": 24,
+                    "irCount": 136,
+                    "asmCount": 281,
+                    "asmSize": 1124,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "ReplayServer",
+                    "line": 945,
+                    "bcodeCount": 88,
+                    "irCount": 409,
+                    "asmCount": 903,
+                    "asmSize": 3612,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 1045,
+                    "bcodeCount": 203,
+                    "irCount": 991,
+                    "asmCount": 876,
+                    "asmSize": 3504,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 1077,
+                    "bcodeCount": 66,
+                    "irCount": 271,
+                    "asmCount": 213,
+                    "asmSize": 852,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 1094,
+                    "bcodeCount": 64,
+                    "irCount": 254,
+                    "asmCount": 219,
+                    "asmSize": 876,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 1111,
+                    "bcodeCount": 80,
+                    "irCount": 305,
+                    "asmCount": 297,
+                    "asmSize": 1188,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 1128,
+                    "bcodeCount": 265,
+                    "irCount": 1166,
+                    "asmCount": 1381,
+                    "asmSize": 5524,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 1200,
+                    "bcodeCount": 83,
+                    "irCount": 313,
+                    "asmCount": 309,
+                    "asmSize": 1236,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 1217,
+                    "bcodeCount": 168,
+                    "irCount": 747,
+                    "asmCount": 553,
+                    "asmSize": 2212,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 1242,
+                    "bcodeCount": 233,
+                    "irCount": 1455,
+                    "asmCount": 1599,
+                    "asmSize": 6396,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 1293,
+                    "bcodeCount": 113,
+                    "irCount": 500,
+                    "asmCount": 620,
+                    "asmSize": 2480,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 1316,
+                    "bcodeCount": 100,
+                    "irCount": 399,
+                    "asmCount": 266,
+                    "asmSize": 1064,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 1336,
+                    "bcodeCount": 73,
+                    "irCount": 287,
+                    "asmCount": 217,
+                    "asmSize": 868,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 1353,
+                    "bcodeCount": 513,
+                    "irCount": 2924,
+                    "asmCount": 3025,
+                    "asmSize": 12100,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 1455,
+                    "bcodeCount": 66,
+                    "irCount": 271,
+                    "asmCount": 213,
+                    "asmSize": 852,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 1472,
+                    "bcodeCount": 114,
+                    "irCount": 491,
+                    "asmCount": 576,
+                    "asmSize": 2304,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 1506,
+                    "bcodeCount": 108,
+                    "irCount": 482,
+                    "asmCount": 589,
+                    "asmSize": 2356,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 1528,
+                    "bcodeCount": 266,
+                    "irCount": 1698,
+                    "asmCount": 1303,
+                    "asmSize": 5212,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 1563,
+                    "bcodeCount": 312,
+                    "irCount": 2113,
+                    "asmCount": 2184,
+                    "asmSize": 8736,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 1624,
+                    "bcodeCount": 342,
+                    "irCount": 2224,
+                    "asmCount": 2180,
+                    "asmSize": 8720,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 1684,
+                    "bcodeCount": 179,
+                    "irCount": 1064,
+                    "asmCount": 1084,
+                    "asmSize": 4336,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 1714,
+                    "bcodeCount": 202,
+                    "irCount": 1079,
+                    "asmCount": 1195,
+                    "asmSize": 4780,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 1766,
+                    "bcodeCount": 91,
+                    "irCount": 419,
+                    "asmCount": 553,
+                    "asmSize": 2212,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 1787,
+                    "bcodeCount": 128,
+                    "irCount": 516,
+                    "asmCount": 558,
+                    "asmSize": 2232,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 1818,
+                    "bcodeCount": 101,
+                    "irCount": 427,
+                    "asmCount": 427,
+                    "asmSize": 1708,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 1848,
+                    "bcodeCount": 254,
+                    "irCount": 1362,
+                    "asmCount": 1329,
+                    "asmSize": 5316,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 1902,
+                    "bcodeCount": 66,
+                    "irCount": 271,
+                    "asmCount": 213,
+                    "asmSize": 852,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 1919,
+                    "bcodeCount": 66,
+                    "irCount": 271,
+                    "asmCount": 212,
+                    "asmSize": 848,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 1936,
+                    "bcodeCount": 389,
+                    "irCount": 1916,
+                    "asmCount": 2329,
+                    "asmSize": 9316,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 2029,
+                    "bcodeCount": 110,
+                    "irCount": 467,
+                    "asmCount": 455,
+                    "asmSize": 1820,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 2060,
+                    "bcodeCount": 168,
+                    "irCount": 994,
+                    "asmCount": 758,
+                    "asmSize": 3032,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 2085,
+                    "bcodeCount": 401,
+                    "irCount": 1798,
+                    "asmCount": 1916,
+                    "asmSize": 7664,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 2163,
+                    "bcodeCount": 338,
+                    "irCount": 1680,
+                    "asmCount": 1927,
+                    "asmSize": 7708,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 2239,
+                    "bcodeCount": 107,
+                    "irCount": 446,
+                    "asmCount": 291,
+                    "asmSize": 1164,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 2260,
+                    "bcodeCount": 150,
+                    "irCount": 630,
+                    "asmCount": 786,
+                    "asmSize": 3144,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 2311,
+                    "bcodeCount": 307,
+                    "irCount": 1547,
+                    "asmCount": 1713,
+                    "asmSize": 6852,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 2374,
+                    "bcodeCount": 288,
+                    "irCount": 1497,
+                    "asmCount": 1844,
+                    "asmSize": 7376,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 2445,
+                    "bcodeCount": 856,
+                    "irCount": 4478,
+                    "asmCount": 5684,
+                    "asmSize": 22736,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 2626,
+                    "bcodeCount": 281,
+                    "irCount": 1128,
+                    "asmCount": 1264,
+                    "asmSize": 5056,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 2696,
+                    "bcodeCount": 401,
+                    "irCount": 1798,
+                    "asmCount": 1917,
+                    "asmSize": 7668,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 2774,
+                    "bcodeCount": 170,
+                    "irCount": 976,
+                    "asmCount": 1191,
+                    "asmSize": 4764,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 2851,
+                    "bcodeCount": 194,
+                    "irCount": 752,
+                    "asmCount": 933,
+                    "asmSize": 3732,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 2902,
+                    "bcodeCount": 64,
+                    "irCount": 254,
+                    "asmCount": 219,
+                    "asmSize": 876,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 2919,
+                    "bcodeCount": 86,
+                    "irCount": 349,
+                    "asmCount": 236,
+                    "asmSize": 944,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 2938,
+                    "bcodeCount": 91,
+                    "irCount": 380,
+                    "asmCount": 278,
+                    "asmSize": 1112,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 2958,
+                    "bcodeCount": 231,
+                    "irCount": 984,
+                    "asmCount": 1118,
+                    "asmSize": 4472,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 3026,
+                    "bcodeCount": 91,
+                    "irCount": 380,
+                    "asmCount": 278,
+                    "asmSize": 1112,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 3046,
+                    "bcodeCount": 182,
+                    "irCount": 760,
+                    "asmCount": 789,
+                    "asmSize": 3156,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 3094,
+                    "bcodeCount": 128,
+                    "irCount": 517,
+                    "asmCount": 562,
+                    "asmSize": 2248,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 3125,
+                    "bcodeCount": 148,
+                    "irCount": 575,
+                    "asmCount": 584,
+                    "asmSize": 2336,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 3161,
+                    "bcodeCount": 242,
+                    "irCount": 959,
+                    "asmCount": 1402,
+                    "asmSize": 5608,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 3234,
+                    "bcodeCount": 138,
+                    "irCount": 553,
+                    "asmCount": 617,
+                    "asmSize": 2468,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 3271,
+                    "bcodeCount": 91,
+                    "irCount": 380,
+                    "asmCount": 278,
+                    "asmSize": 1112,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 3291,
+                    "bcodeCount": 174,
+                    "irCount": 790,
+                    "asmCount": 584,
+                    "asmSize": 2336,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 3319,
+                    "bcodeCount": 107,
+                    "irCount": 474,
+                    "asmCount": 544,
+                    "asmSize": 2176,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 3356,
+                    "bcodeCount": 127,
+                    "irCount": 514,
+                    "asmCount": 304,
+                    "asmSize": 1216,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 3379,
+                    "bcodeCount": 169,
+                    "irCount": 1208,
+                    "asmCount": 1463,
+                    "asmSize": 5852,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 3425,
+                    "bcodeCount": 98,
+                    "irCount": 445,
+                    "asmCount": 590,
+                    "asmSize": 2360,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 3447,
+                    "bcodeCount": 89,
+                    "irCount": 364,
+                    "asmCount": 251,
+                    "asmSize": 1004,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 3466,
+                    "bcodeCount": 169,
+                    "irCount": 1053,
+                    "asmCount": 1044,
+                    "asmSize": 4176,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 3507,
+                    "bcodeCount": 247,
+                    "irCount": 1410,
+                    "asmCount": 1305,
+                    "asmSize": 5220,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 3561,
+                    "bcodeCount": 116,
+                    "irCount": 480,
+                    "asmCount": 296,
+                    "asmSize": 1184,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 3583,
+                    "bcodeCount": 187,
+                    "irCount": 912,
+                    "asmCount": 769,
+                    "asmSize": 3076,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 3610,
+                    "bcodeCount": 73,
+                    "irCount": 287,
+                    "asmCount": 217,
+                    "asmSize": 868,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 3627,
+                    "bcodeCount": 269,
+                    "irCount": 1419,
+                    "asmCount": 1627,
+                    "asmSize": 6508,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 3691,
+                    "bcodeCount": 373,
+                    "irCount": 2568,
+                    "asmCount": 3154,
+                    "asmSize": 12616,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 3764,
+                    "bcodeCount": 687,
+                    "irCount": 3895,
+                    "asmCount": 4636,
+                    "asmSize": 18544,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 3921,
+                    "bcodeCount": 235,
+                    "irCount": 1338,
+                    "asmCount": 1286,
+                    "asmSize": 5144,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 3972,
+                    "bcodeCount": 222,
+                    "irCount": 1089,
+                    "asmCount": 1412,
+                    "asmSize": 5648,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 4043,
+                    "bcodeCount": 300,
+                    "irCount": 1176,
+                    "asmCount": 1475,
+                    "asmSize": 5900,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 4126,
+                    "bcodeCount": 576,
+                    "irCount": 2560,
+                    "asmCount": 3016,
+                    "asmSize": 12064,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 4258,
+                    "bcodeCount": 336,
+                    "irCount": 1944,
+                    "asmCount": 1937,
+                    "asmSize": 7748,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 4335,
+                    "bcodeCount": 234,
+                    "irCount": 1294,
+                    "asmCount": 1408,
+                    "asmSize": 5632,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 4392,
+                    "bcodeCount": 511,
+                    "irCount": 2250,
+                    "asmCount": 2509,
+                    "asmSize": 10036,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 4499,
+                    "bcodeCount": 198,
+                    "irCount": 1188,
+                    "asmCount": 1303,
+                    "asmSize": 5212,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 4544,
+                    "bcodeCount": 245,
+                    "irCount": 1155,
+                    "asmCount": 1013,
+                    "asmSize": 4052,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 4592,
+                    "bcodeCount": 298,
+                    "irCount": 1406,
+                    "asmCount": 1551,
+                    "asmSize": 6204,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 4692,
+                    "bcodeCount": 113,
+                    "irCount": 440,
+                    "asmCount": 285,
+                    "asmSize": 1140,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 4721,
+                    "bcodeCount": 71,
+                    "irCount": 297,
+                    "asmCount": 251,
+                    "asmSize": 1004,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 4739,
+                    "bcodeCount": 73,
+                    "irCount": 287,
+                    "asmCount": 217,
+                    "asmSize": 868,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 4756,
+                    "bcodeCount": 172,
+                    "irCount": 713,
+                    "asmCount": 753,
+                    "asmSize": 3012,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 4803,
+                    "bcodeCount": 322,
+                    "irCount": 1418,
+                    "asmCount": 2038,
+                    "asmSize": 8152,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 4921,
+                    "bcodeCount": 130,
+                    "irCount": 491,
+                    "asmCount": 515,
+                    "asmSize": 2060,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 4954,
+                    "bcodeCount": 71,
+                    "irCount": 301,
+                    "asmCount": 257,
+                    "asmSize": 1028,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 4972,
+                    "bcodeCount": 189,
+                    "irCount": 840,
+                    "asmCount": 1067,
+                    "asmSize": 4268,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 5032,
+                    "bcodeCount": 208,
+                    "irCount": 862,
+                    "asmCount": 1064,
+                    "asmSize": 4256,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 5092,
+                    "bcodeCount": 290,
+                    "irCount": 1176,
+                    "asmCount": 1520,
+                    "asmSize": 6080,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 5173,
+                    "bcodeCount": 190,
+                    "irCount": 810,
+                    "asmCount": 1123,
+                    "asmSize": 4492,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 5241,
+                    "bcodeCount": 228,
+                    "irCount": 1313,
+                    "asmCount": 1265,
+                    "asmSize": 5060,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 5295,
+                    "bcodeCount": 200,
+                    "irCount": 1100,
+                    "asmCount": 1202,
+                    "asmSize": 4808,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 5342,
+                    "bcodeCount": 93,
+                    "irCount": 393,
+                    "asmCount": 268,
+                    "asmSize": 1072,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 5362,
+                    "bcodeCount": 119,
+                    "irCount": 466,
+                    "asmCount": 297,
+                    "asmSize": 1188,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 5393,
+                    "bcodeCount": 140,
+                    "irCount": 904,
+                    "asmCount": 803,
+                    "asmSize": 3212,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 5417,
+                    "bcodeCount": 89,
+                    "irCount": 364,
+                    "asmCount": 258,
+                    "asmSize": 1032,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 5435,
+                    "bcodeCount": 165,
+                    "irCount": 815,
+                    "asmCount": 818,
+                    "asmSize": 3272,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 5463,
+                    "bcodeCount": 157,
+                    "irCount": 1029,
+                    "asmCount": 860,
+                    "asmSize": 3440,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 5490,
+                    "bcodeCount": 113,
+                    "irCount": 440,
+                    "asmCount": 287,
+                    "asmSize": 1148,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 5519,
+                    "bcodeCount": 201,
+                    "irCount": 907,
+                    "asmCount": 656,
+                    "asmSize": 2624,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 5547,
+                    "bcodeCount": 120,
+                    "irCount": 627,
+                    "asmCount": 819,
+                    "asmSize": 3276,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 5580,
+                    "bcodeCount": 99,
+                    "irCount": 427,
+                    "asmCount": 364,
+                    "asmSize": 1456,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 5600,
+                    "bcodeCount": 372,
+                    "irCount": 2369,
+                    "asmCount": 1981,
+                    "asmSize": 7924,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 5656,
+                    "bcodeCount": 99,
+                    "irCount": 405,
+                    "asmCount": 279,
+                    "asmSize": 1116,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 5684,
+                    "bcodeCount": 210,
+                    "irCount": 809,
+                    "asmCount": 1042,
+                    "asmSize": 4168,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 5768,
+                    "bcodeCount": 200,
+                    "irCount": 1027,
+                    "asmCount": 1328,
+                    "asmSize": 5312,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 5831,
+                    "bcodeCount": 78,
+                    "irCount": 463,
+                    "asmCount": 935,
+                    "asmSize": 3740,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 5870,
+                    "bcodeCount": 504,
+                    "irCount": 2187,
+                    "asmCount": 2239,
+                    "asmSize": 8956,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 6013,
+                    "bcodeCount": 105,
+                    "irCount": 469,
+                    "asmCount": 696,
+                    "asmSize": 2784,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 6058,
+                    "bcodeCount": 68,
+                    "irCount": 402,
+                    "asmCount": 844,
+                    "asmSize": 3376,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 6095,
+                    "bcodeCount": 304,
+                    "irCount": 1513,
+                    "asmCount": 1891,
+                    "asmSize": 7564,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 6171,
+                    "bcodeCount": 350,
+                    "irCount": 1699,
+                    "asmCount": 1794,
+                    "asmSize": 7176,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 6254,
+                    "bcodeCount": 155,
+                    "irCount": 772,
+                    "asmCount": 1001,
+                    "asmSize": 4004,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 6304,
+                    "bcodeCount": 206,
+                    "irCount": 971,
+                    "asmCount": 1325,
+                    "asmSize": 5300,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 6382,
+                    "bcodeCount": 50,
+                    "irCount": 264,
+                    "asmCount": 610,
+                    "asmSize": 2440,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 6409,
+                    "bcodeCount": 90,
+                    "irCount": 443,
+                    "asmCount": 704,
+                    "asmSize": 2816,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 6454,
+                    "bcodeCount": 70,
+                    "irCount": 284,
+                    "asmCount": 432,
+                    "asmSize": 1728,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 6493,
+                    "bcodeCount": 214,
+                    "irCount": 989,
+                    "asmCount": 1079,
+                    "asmSize": 4316,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 6561,
+                    "bcodeCount": 318,
+                    "irCount": 1333,
+                    "asmCount": 1764,
+                    "asmSize": 7056,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 6677,
+                    "bcodeCount": 82,
+                    "irCount": 398,
+                    "asmCount": 627,
+                    "asmSize": 2508,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 6718,
+                    "bcodeCount": 237,
+                    "irCount": 1044,
+                    "asmCount": 1450,
+                    "asmSize": 5800,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 6808,
+                    "bcodeCount": 315,
+                    "irCount": 1543,
+                    "asmCount": 2056,
+                    "asmSize": 8224,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 6915,
+                    "bcodeCount": 129,
+                    "irCount": 578,
+                    "asmCount": 901,
+                    "asmSize": 3604,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 6962,
+                    "bcodeCount": 283,
+                    "irCount": 1487,
+                    "asmCount": 1967,
+                    "asmSize": 7868,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 7052,
+                    "bcodeCount": 253,
+                    "irCount": 1141,
+                    "asmCount": 1625,
+                    "asmSize": 6500,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 7147,
+                    "bcodeCount": 778,
+                    "irCount": 3606,
+                    "asmCount": 4872,
+                    "asmSize": 19488,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 7394,
+                    "bcodeCount": 258,
+                    "irCount": 1318,
+                    "asmCount": 1619,
+                    "asmSize": 6476,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 7473,
+                    "bcodeCount": 237,
+                    "irCount": 1044,
+                    "asmCount": 1450,
+                    "asmSize": 5800,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 7563,
+                    "bcodeCount": 174,
+                    "irCount": 1041,
+                    "asmCount": 1388,
+                    "asmSize": 5552,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 7625,
+                    "bcodeCount": 140,
+                    "irCount": 673,
+                    "asmCount": 1039,
+                    "asmSize": 4156,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 7684,
+                    "bcodeCount": 184,
+                    "irCount": 933,
+                    "asmCount": 1232,
+                    "asmSize": 4928,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 7755,
+                    "bcodeCount": 143,
+                    "irCount": 731,
+                    "asmCount": 955,
+                    "asmSize": 3820,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 7811,
+                    "bcodeCount": 90,
+                    "irCount": 443,
+                    "asmCount": 712,
+                    "asmSize": 2848,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 7856,
+                    "bcodeCount": 126,
+                    "irCount": 616,
+                    "asmCount": 719,
+                    "asmSize": 2876,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 7896,
+                    "bcodeCount": 199,
+                    "irCount": 983,
+                    "asmCount": 1482,
+                    "asmSize": 5928,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 7964,
+                    "bcodeCount": 106,
+                    "irCount": 550,
+                    "asmCount": 774,
+                    "asmSize": 3096,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 8005,
+                    "bcodeCount": 77,
+                    "irCount": 362,
+                    "asmCount": 588,
+                    "asmSize": 2352,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 8043,
+                    "bcodeCount": 161,
+                    "irCount": 874,
+                    "asmCount": 1438,
+                    "asmSize": 5752,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 8101,
+                    "bcodeCount": 61,
+                    "irCount": 378,
+                    "asmCount": 812,
+                    "asmSize": 3248,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 8134,
+                    "bcodeCount": 146,
+                    "irCount": 658,
+                    "asmCount": 808,
+                    "asmSize": 3232,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 8188,
+                    "bcodeCount": 255,
+                    "irCount": 1188,
+                    "asmCount": 1224,
+                    "asmSize": 4896,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 8254,
+                    "bcodeCount": 272,
+                    "irCount": 1246,
+                    "asmCount": 1507,
+                    "asmSize": 6028,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 8327,
+                    "bcodeCount": 377,
+                    "irCount": 2114,
+                    "asmCount": 3194,
+                    "asmSize": 12776,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 8418,
+                    "bcodeCount": 633,
+                    "irCount": 2916,
+                    "asmCount": 3864,
+                    "asmSize": 15456,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 8650,
+                    "bcodeCount": 260,
+                    "irCount": 1412,
+                    "asmCount": 1700,
+                    "asmSize": 6800,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 8714,
+                    "bcodeCount": 207,
+                    "irCount": 998,
+                    "asmCount": 1436,
+                    "asmSize": 5744,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 8787,
+                    "bcodeCount": 244,
+                    "irCount": 1231,
+                    "asmCount": 1736,
+                    "asmSize": 6944,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 8872,
+                    "bcodeCount": 416,
+                    "irCount": 1929,
+                    "asmCount": 2820,
+                    "asmSize": 11280,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 9021,
+                    "bcodeCount": 240,
+                    "irCount": 1324,
+                    "asmCount": 1671,
+                    "asmSize": 6684,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 9094,
+                    "bcodeCount": 245,
+                    "irCount": 1336,
+                    "asmCount": 1767,
+                    "asmSize": 7068,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 9152,
+                    "bcodeCount": 359,
+                    "irCount": 1666,
+                    "asmCount": 2265,
+                    "asmSize": 9060,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 9271,
+                    "bcodeCount": 168,
+                    "irCount": 795,
+                    "asmCount": 1092,
+                    "asmSize": 4368,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 9328,
+                    "bcodeCount": 289,
+                    "irCount": 1302,
+                    "asmCount": 1363,
+                    "asmSize": 5452,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 9394,
+                    "bcodeCount": 244,
+                    "irCount": 1566,
+                    "asmCount": 1901,
+                    "asmSize": 7604,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 9477,
+                    "bcodeCount": 132,
+                    "irCount": 666,
+                    "asmCount": 856,
+                    "asmSize": 3424,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 9531,
+                    "bcodeCount": 231,
+                    "irCount": 1071,
+                    "asmCount": 1482,
+                    "asmSize": 5928,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 9615,
+                    "bcodeCount": 79,
+                    "irCount": 457,
+                    "asmCount": 638,
+                    "asmSize": 2552,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 9649,
+                    "bcodeCount": 137,
+                    "irCount": 718,
+                    "asmCount": 1046,
+                    "asmSize": 4184,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 9702,
+                    "bcodeCount": 174,
+                    "irCount": 816,
+                    "asmCount": 1038,
+                    "asmSize": 4152,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 9767,
+                    "bcodeCount": 271,
+                    "irCount": 1300,
+                    "asmCount": 1589,
+                    "asmSize": 6356,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 9851,
+                    "bcodeCount": 153,
+                    "irCount": 685,
+                    "asmCount": 1147,
+                    "asmSize": 4588,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 9920,
+                    "bcodeCount": 229,
+                    "irCount": 1136,
+                    "asmCount": 1262,
+                    "asmSize": 5048,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 9986,
+                    "bcodeCount": 196,
+                    "irCount": 833,
+                    "asmCount": 1066,
+                    "asmSize": 4264,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "ReadReliableOnServer",
+                    "line": 10043,
+                    "bcodeCount": 3614,
+                    "irCount": 17019,
+                    "asmCount": 25507,
+                    "asmSize": 102028,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 11324,
+                    "bcodeCount": 107,
+                    "irCount": 529,
+                    "asmCount": 723,
+                    "asmSize": 2892,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "[anonymous]",
+                    "line": 11363,
+                    "bcodeCount": 411,
+                    "irCount": 1770,
+                    "asmCount": 1478,
+                    "asmSize": 5912,
+                    "bytecodeSummary": []
+                },
+                {
+                    "name": "ReadUnreliableOnServer",
+                    "line": 11443,
+                    "bcodeCount": 1163,
+                    "irCount": 5612,
+                    "asmCount": 7079,
+                    "asmSize": 28316,
+                    "bytecodeSummary": []
+                }
+            ]
+        }
+    }
+}
