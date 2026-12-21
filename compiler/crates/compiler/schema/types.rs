@@ -14,30 +14,25 @@ use crate::ids::id;
 pub type Name<'s> = Cow<'s, str>;
 
 id! {
-    /// A type in `Schema::types`. Equal types share one id (`Schema::intern`), so two ids are
-    /// equal exactly when their types are.
+    /// Interned in `Schema::types`, so equal types always share the same `TypeId`.
     TypeId,
-    /// An enum in `Schema::enums`.
     EnumId,
-    /// A struct in `Schema::structs`.
     StructId,
-    /// A union in `Schema::unions`, declared or made by `Schema::desugar`.
     UnionId,
-    /// A function in `Schema::functions`.
     FunctionId,
 }
 
-/// The limits on a count: an array's length, a map's entries, or a string's or buffer's bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bounds {
-    /// Any count from 0 up.
     Unbounded,
-    /// From `min` to `max` items, both included, with `min` at most `max`.
-    Within { min: u32, max: u32 },
+    /// Inclusive `[min, max]`, with `min <= max`.
+    Within {
+        min: u32,
+        max: u32,
+    },
 }
 
 impl Bounds {
-    /// The fewest items: 0 when unbounded.
     pub fn min(self) -> u32 {
         match self {
             Bounds::Unbounded => 0,
@@ -45,7 +40,6 @@ impl Bounds {
         }
     }
 
-    /// The most items, or `None` when unbounded.
     pub fn max(self) -> Option<u32> {
         match self {
             Bounds::Unbounded => None,
@@ -57,7 +51,6 @@ impl Bounds {
         self != Bounds::Unbounded
     }
 
-    /// The count, when `min` and `max` are the same so every value has exactly that many.
     pub fn fixed(self) -> Option<u32> {
         match self {
             Bounds::Within { min, max } if min == max => Some(max),
@@ -88,29 +81,22 @@ impl Default for ListForm {
 }
 
 impl ListForm {
-    /// Whether the list carries none of the attributes.
     pub fn is_plain(self) -> bool {
         self == ListForm::default()
     }
 
-    /// Whether the list carries `@sorted`.
     pub fn is_sorted(self) -> bool {
         matches!(self, ListForm::Sorted { .. })
     }
 
-    /// Whether the list carries `@aligned`.
     pub fn is_aligned(self) -> bool {
         matches!(self, ListForm::Plain { aligned: true, .. } | ListForm::Columns { aligned: true, .. })
     }
 }
 
-/// How often an event with no weight is sent, against which `@weight` is measured.
 pub const DEFAULT_WEIGHT: f64 = 1.0;
-/// The weight `@hot` gives.
 pub const HOT_WEIGHT: f64 = 32.0;
-/// The weight `@cold` gives.
 pub const COLD_WEIGHT: f64 = 1.0 / 32.0;
-/// The largest weight `@weight(N)` may give.
 pub const MAX_WEIGHT: f64 = 1_000_000.0;
 
 /// The largest span of a sorted list's items, `max - min`: below 2^31, so a gap and the

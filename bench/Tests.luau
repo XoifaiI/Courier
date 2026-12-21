@@ -73,7 +73,7 @@ export type Event = {
 
 export type Message = { [number]: any, n: number }
 
-export type Form = { Columns: boolean?, BufferAsString: boolean? }
+export type Form = { Columns: boolean?, DeepColumns: boolean?, BufferAsString: boolean? }
 
 type ListOptions = { Exact: boolean?, Columns: boolean?, Sorted: boolean?, Distinct: boolean? }
 
@@ -775,14 +775,18 @@ local function VariantFields(Spec: Spec, Name: any): { Field }?
 	return nil
 end
 
-local function ToColumns(Item: Spec, Rows: { { [string]: any } }): { [string]: { any } }
-	local Columns: { [string]: { any } } = {}
+local function ToColumns(Item: Spec, Rows: { { [string]: any } }, Deep: boolean?): { [string]: any }
+	local Columns: { [string]: any } = {}
 	for _, Field in Item.Fields :: { Field } do
 		local Column = table.create(#Rows)
 		for Index, Row in Rows do
 			Column[Index] = Row[Field.Name]
 		end
-		Columns[Field.Name] = Column
+		if Deep and Field.Spec.Kind == "Struct" then
+			Columns[Field.Name] = ToColumns(Field.Spec, Column, true)
+		else
+			Columns[Field.Name] = Column
+		end
 	end
 	return Columns
 end
@@ -806,7 +810,9 @@ local function ShapeValue(Spec: Spec, Value: any, Form: Form): any
 		for Index, Item in Value do
 			Out[Index] = ShapeValue(Spec.Item :: Spec, Item, Form)
 		end
-		return if Spec.Columns and Form.Columns then ToColumns(Spec.Item :: Spec, Out) else Out
+		return if Spec.Columns and Form.Columns
+			then ToColumns(Spec.Item :: Spec, Out, Form.DeepColumns)
+			else Out
 	elseif Kind == "Map" then
 		local Out = {}
 		for Key, Item in Value do
@@ -888,14 +894,21 @@ local function SameFields(Fields: { Field }, Sent: { [string]: any }, Delivered:
 	return true
 end
 
-local function SameList(Spec: Spec, Sent: { any }, Delivered: any, Form: Form): boolean
+local function SameColumns(Item: Spec, Sent: { any }, Delivered: any, Form: Form): boolean
 	if type(Delivered) ~= "table" then
 		return false
 	end
-	local Item = Spec.Item :: Spec
-	if Spec.Columns and Form.Columns then
-		for _, Field in Item.Fields :: { Field } do
-			local Column = Delivered[Field.Name]
+	for _, Field in Item.Fields :: { Field } do
+		local Column = Delivered[Field.Name]
+		if Form.DeepColumns and Field.Spec.Kind == "Struct" then
+			local Nested = table.create(#Sent)
+			for Index, Row in Sent do
+				Nested[Index] = Row[Field.Name]
+			end
+			if not SameColumns(Field.Spec, Nested, Column, Form) then
+				return false
+			end
+		else
 			if type(Column) ~= "table" or #Column ~= #Sent then
 				return false
 			end
@@ -905,7 +918,17 @@ local function SameList(Spec: Spec, Sent: { any }, Delivered: any, Form: Form): 
 				end
 			end
 		end
-		return true
+	end
+	return true
+end
+
+local function SameList(Spec: Spec, Sent: { any }, Delivered: any, Form: Form): boolean
+	if type(Delivered) ~= "table" then
+		return false
+	end
+	local Item = Spec.Item :: Spec
+	if Spec.Columns and Form.Columns then
+		return SameColumns(Item, Sent, Delivered, Form)
 	end
 	if #Delivered ~= #Sent then
 		return false
@@ -1005,6 +1028,34 @@ local function ValidFields(Fields: { Field }, Value: any, Form: Form): boolean
 	return true
 end
 
+local function ValidColumns(Item: Spec, Value: any, Max: number, Count: number?, Form: Form): (boolean, number?)
+	if type(Value) ~= "table" then
+		return false, Count
+	end
+	local Current = Count
+	for _, Field in Item.Fields :: { Field } do
+		local Column = Value[Field.Name]
+		if Form.DeepColumns and Field.Spec.Kind == "Struct" then
+			local Ok, NextCount = ValidColumns(Field.Spec, Column, Max, Current, Form)
+			if not Ok then
+				return false, Current
+			end
+			Current = NextCount
+		else
+			if type(Column) ~= "table" or #Column > Max or (Current and #Column ~= Current) then
+				return false, Current
+			end
+			Current = #Column
+			for _, Entry in Column do
+				if not ValidValue(Field.Spec, Entry, Form) then
+					return false, Current
+				end
+			end
+		end
+	end
+	return true, Current
+end
+
 local function ValidList(Spec: Spec, Value: any, Form: Form): boolean
 	if type(Value) ~= "table" then
 		return false
@@ -1012,20 +1063,8 @@ local function ValidList(Spec: Spec, Value: any, Form: Form): boolean
 	local Item = Spec.Item :: Spec
 	local Max = Spec.Max :: number
 	if Spec.Columns and Form.Columns then
-		local Count: number? = nil
-		for _, Field in Item.Fields :: { Field } do
-			local Column = Value[Field.Name]
-			if type(Column) ~= "table" or #Column > Max or (Count and #Column ~= Count) then
-				return false
-			end
-			Count = #Column
-			for _, Entry in Column do
-				if not ValidValue(Field.Spec, Entry, Form) then
-					return false
-				end
-			end
-		end
-		return true
+		local Ok = ValidColumns(Item, Value, Max, nil, Form)
+		return Ok
 	end
 	if #Value > Max or (Spec.Exact and #Value ~= Max) then
 		return false

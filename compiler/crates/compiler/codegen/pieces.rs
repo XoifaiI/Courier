@@ -68,6 +68,22 @@ pub const HEADER_WORDS: [(&str, u32); 6] = [
 /// `buffer.len` in place of the frame's length added 12 ns to every frame.
 pub(crate) const KEPT_SCRATCH_FRAME: u32 = 1_048_576;
 
+/// The largest staged call queue a server frame reader keeps cleared for reuse; frames with more
+/// staged calls replace the staging arrays so one huge burst cannot pin large tables in memory.
+pub(crate) const KEPT_STAGED_CALLS: u32 = 4096;
+
+/// The largest staged argument array a server frame reader keeps cleared for reuse (see
+/// `KEPT_STAGED_CALLS`).
+pub(crate) const KEPT_STAGED_ARGS: u32 = 16384;
+
+/// The largest byte span copied inline with unrolled 32-byte `f64` word loads/stores (`Copy32`)
+/// instead of calling `buffer.copy`.
+///
+/// Measured (`luau --codegen -O2`): `buffer.copy` has a ~21 ns call-setup floor up to 256 B,
+/// while unrolled `Copy32` + overlapping tail word is 1.1x–8.9x faster up to 160 B and ties
+/// `buffer.copy` at 192 B.
+pub(crate) const INLINE_COPY_MAX: u32 = 160;
+
 /// The runtime's position of a remote's stream in a player's streams, and in the client's.
 pub(crate) fn stream_position(remote: Remote) -> u32 {
     match remote {
@@ -98,6 +114,10 @@ pub(crate) enum Piece {
     ReadScratchLen,
     /// The largest frame whose scratch buffer a reader keeps (see `KEPT_SCRATCH_FRAME`).
     KeptScratchFrame,
+    /// Largest byte span copied inline with `Copy32` instead of `buffer.copy` (`INLINE_COPY_MAX`).
+    InlineCopyMax,
+    /// Copies 32 bytes as four `f64` loads/stores (bit-exact including NaNs; inlined by Luau -O2).
+    Copy32,
     StreamInstanceLists,
     DeltaSent,
     DeltaKept,
@@ -205,21 +225,29 @@ pub(crate) enum Piece {
     SeenBytes,
     SeenLen,
     SeenEpoch,
+    /// Flat staging arrays and replay helpers for frame-atomic server readers (`from == Side::Client`).
+    /// Messages decoded from a client frame are queued here and dispatched only after the entire
+    /// frame validates cleanly through EOF.
+    KeptStagedCalls,
+    KeptStagedArgs,
+    StagedFns,
+    StagedArities,
+    StagedArgs,
+    StagedCount,
+    StagedArgCount,
+    StagedBusy,
+    DropStaged,
+    ReplayServer,
+    ReplayApi,
 }
 
-/// How a piece is declared, once its settings are known.
 enum Text {
-    /// The piece's declaration, as Luau text.
     Luau(Cow<'static, str>),
-    /// A constant `local` of this number.
     Number(u32),
 }
 
-/// Where a piece's declaration comes from.
 enum Body {
-    /// Luau text, the same for every module.
     Luau(&'static str),
-    /// A constant `local` of the number the settings give.
     Number(fn(&PieceSettings) -> u32),
 }
 
@@ -298,6 +326,8 @@ const APPEND_TO_DELTA_NEEDS: &[Piece] = &[
     Piece::HeaderMark,
     Piece::HeaderEnd,
     Piece::Gap,
+    Piece::InlineCopyMax,
+    Piece::Copy32,
     Piece::StreamInstanceLists,
     Piece::StreamInstances,
     Piece::DeltaSent,
@@ -305,7 +335,7 @@ const APPEND_TO_DELTA_NEEDS: &[Piece] = &[
 ];
 
 /// Every piece, in the order they are declared.
-static SPECS: [PieceSpec; 67] = [
+static SPECS: [PieceSpec; 80] = [
     row(Piece::Header, "HEADER", &[], Compile::Interpreted, Body::Number(|_| HEADER_BYTES)),
     row(
         Piece::HeaderBits,
@@ -343,6 +373,8 @@ static SPECS: [PieceSpec; 67] = [
         Body::Luau("local READ_SCRATCH_LEN = 1024\n"),
     ),
     row(Piece::KeptScratchFrame, "KEPT_SCRATCH_FRAME", &[], Compile::Interpreted, Body::Number(|_| KEPT_SCRATCH_FRAME)),
+    row(Piece::InlineCopyMax, "INLINE_COPY_MAX", &[], Compile::Interpreted, Body::Number(|_| INLINE_COPY_MAX)),
+    row(Piece::Copy32, "Copy32", &[], Compile::Native, Body::Luau(include_str!("templates/copy_32.luau"))),
     row(
         Piece::StreamInstanceLists,
         "STREAM_INSTANCES",
@@ -441,6 +473,8 @@ static SPECS: [PieceSpec; 67] = [
             Piece::HeaderMark,
             Piece::HeaderEnd,
             Piece::EndSlack,
+            Piece::InlineCopyMax,
+            Piece::Copy32,
             Piece::StreamInstanceLists,
         ],
         Compile::Native,
@@ -533,6 +567,8 @@ static SPECS: [PieceSpec; 67] = [
             Piece::HeaderMark,
             Piece::HeaderEnd,
             Piece::Gap,
+            Piece::InlineCopyMax,
+            Piece::Copy32,
             Piece::StreamInstanceLists,
             Piece::StreamInstances,
             Piece::Full,
@@ -712,13 +748,79 @@ static SPECS: [PieceSpec; 67] = [
     row(Piece::SeenBytes, "SEEN_BYTES", &[], Compile::Interpreted, Body::Luau("local SEEN_BYTES = buffer.create(0)\n")),
     row(Piece::SeenLen, "SEEN_LEN", &[], Compile::Interpreted, Body::Luau("local SEEN_LEN = 0\n")),
     row(Piece::SeenEpoch, "SEEN_EPOCH", &[], Compile::Interpreted, Body::Luau("local SEEN_EPOCH = 0\n")),
+    row(Piece::KeptStagedCalls, "KEPT_STAGED_CALLS", &[], Compile::Interpreted, Body::Number(|_| KEPT_STAGED_CALLS)),
+    row(Piece::KeptStagedArgs, "KEPT_STAGED_ARGS", &[], Compile::Interpreted, Body::Number(|_| KEPT_STAGED_ARGS)),
+    row(Piece::StagedFns, "STAGED_FNS", &[], Compile::Interpreted, Body::Luau("local STAGED_FNS: { any } = {}\n")),
+    row(
+        Piece::StagedArities,
+        "STAGED_ARITIES",
+        &[],
+        Compile::Interpreted,
+        Body::Luau("local STAGED_ARITIES: { number } = {}\n"),
+    ),
+    row(Piece::StagedArgs, "STAGED_ARGS", &[], Compile::Interpreted, Body::Luau("local STAGED_ARGS: { any } = {}\n")),
+    row(Piece::StagedCount, "STAGED_COUNT", &[], Compile::Interpreted, Body::Luau("local STAGED_COUNT = 0\n")),
+    row(
+        Piece::StagedArgCount,
+        "STAGED_ARG_COUNT",
+        &[],
+        Compile::Interpreted,
+        Body::Luau("local STAGED_ARG_COUNT = 0\n"),
+    ),
+    row(Piece::StagedBusy, "STAGED_BUSY", &[], Compile::Interpreted, Body::Luau("local STAGED_BUSY = false\n")),
+    row(
+        Piece::DropStaged,
+        "DropStaged",
+        &[
+            Piece::KeptStagedCalls,
+            Piece::KeptStagedArgs,
+            Piece::StagedFns,
+            Piece::StagedArities,
+            Piece::StagedArgs,
+            Piece::StagedCount,
+            Piece::StagedArgCount,
+        ],
+        Compile::Interpreted,
+        Body::Luau(include_str!("templates/drop_staged.luau")),
+    ),
+    row(
+        Piece::ReplayServer,
+        "ReplayServer",
+        &[
+            Piece::KeptStagedCalls,
+            Piece::KeptStagedArgs,
+            Piece::StagedFns,
+            Piece::StagedArities,
+            Piece::StagedArgs,
+            Piece::StagedCount,
+            Piece::StagedArgCount,
+            Piece::StagedBusy,
+        ],
+        Compile::Native,
+        Body::Luau(include_str!("templates/replay_server.luau")),
+    ),
+    row(
+        Piece::ReplayApi,
+        "ReplayApi",
+        &[
+            Piece::KeptStagedCalls,
+            Piece::KeptStagedArgs,
+            Piece::StagedFns,
+            Piece::StagedArities,
+            Piece::StagedArgs,
+            Piece::StagedCount,
+            Piece::StagedArgCount,
+            Piece::StagedBusy,
+        ],
+        Compile::Native,
+        Body::Luau(include_str!("templates/replay_api.luau")),
+    ),
 ];
 
 // `Pieces` holds one bit for each piece.
 const _: () = assert!(SPECS.len() <= u128::BITS as usize);
 
 impl Piece {
-    /// Every piece, in the order they are declared.
     pub(crate) fn all() -> impl DoubleEndedIterator<Item = Piece> {
         SPECS.iter().map(|spec| spec.piece)
     }
@@ -727,17 +829,14 @@ impl Piece {
         &SPECS[self as usize]
     }
 
-    /// The Luau name the piece declares.
     pub(crate) fn name(self) -> &'static str {
         self.spec().name
     }
 
-    /// The pieces this one's Luau uses, each declared before it.
     fn needs(self, settings: &PieceSettings) -> &'static [Piece] {
         if self == Piece::AppendTo && settings.delta { APPEND_TO_DELTA_NEEDS } else { self.spec().needs }
     }
 
-    /// How Luau runs the piece, if it is a function.
     fn compile(self) -> Compile {
         self.spec().compile
     }
@@ -753,29 +852,24 @@ impl Piece {
     }
 }
 
-/// A set of pieces.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Pieces(u128);
 
 impl Pieces {
-    /// These pieces and `piece`.
     #[must_use]
     pub(crate) fn with(self, piece: Piece) -> Pieces {
         Pieces(self.0 | (1 << piece as u32))
     }
 
-    /// Whether `piece` is in the set.
     pub(crate) fn contains(self, piece: Piece) -> bool {
         self.0 & (1 << piece as u32) != 0
     }
 
-    /// Whether code that used these pieces writes into a stream, and calls `OnFull` when it
-    /// fills: what `SetOnFull` sets is used only then.
+    /// True when generated code can call `OnFull` (so `SetOnFull` is reachable).
     pub(crate) fn fills_streams(self) -> bool {
         self.contains(Piece::Full) || self.contains(Piece::Overflow)
     }
 
-    /// These pieces and every piece they need.
     fn with_needs(self, settings: &PieceSettings) -> Pieces {
         // A piece's needs come before it, so going backwards meets a needed piece only after
         // everything that needs it.
@@ -941,6 +1035,8 @@ mod tests {
             Piece::EndSlack,
             Piece::Gap,
             Piece::Sender,
+            Piece::InlineCopyMax,
+            Piece::Copy32,
             Piece::StreamInstanceLists,
             Piece::OnFull,
             Piece::IsEmpty,

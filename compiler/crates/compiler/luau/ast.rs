@@ -645,48 +645,39 @@ impl<'a> Ast<'a> {
         out
     }
 
-    /// The terms added left to right; 0 for none.
     pub fn sum(&self, terms: impl IntoIterator<Item = ExprId>) -> ExprId {
         terms.into_iter().reduce(|total, term| self.add(total, term)).unwrap_or_else(|| self.number(0))
     }
 }
 
-/// `local name = value`.
 pub fn local<'a>(name: Name<'a>, value: ExprId) -> Stmt<'a> {
     Stmt::Local { name, ty: None, value }
 }
 
-/// `local name: ty = value`.
 pub fn typed_local<'a>(name: Name<'a>, ty: impl Into<TypeText<'a>>, value: ExprId) -> Stmt<'a> {
     Stmt::Local { name, ty: Some(ty.into()), value }
 }
 
-/// `target = value`.
 pub fn assign<'a>(target: ExprId, value: ExprId) -> Stmt<'a> {
     Stmt::Assign(vec![target], vec![value])
 }
 
-/// `if condition then body end`.
 pub fn when<'a>(condition: ExprId, body: Block<'a>) -> Stmt<'a> {
     Stmt::If { branches: vec![Branch { condition, body }], otherwise: None }
 }
 
-/// `if condition then body else otherwise end`.
 pub fn when_else<'a>(condition: ExprId, body: Block<'a>, otherwise: Block<'a>) -> Stmt<'a> {
     Stmt::If { branches: vec![Branch { condition, body }], otherwise: Some(otherwise) }
 }
 
-/// `target += by`.
 pub fn increase<'a>(target: ExprId, by: ExprId) -> Stmt<'a> {
     Stmt::Compound(target, CompoundOp::Add, by)
 }
 
-/// `target -= by`.
 pub fn decrease<'a>(target: ExprId, by: ExprId) -> Stmt<'a> {
     Stmt::Compound(target, CompoundOp::Sub, by)
 }
 
-/// `target *= by`.
 pub fn scale<'a>(target: ExprId, by: ExprId) -> Stmt<'a> {
     Stmt::Compound(target, CompoundOp::Mul, by)
 }

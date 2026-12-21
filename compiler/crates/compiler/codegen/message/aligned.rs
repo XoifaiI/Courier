@@ -11,21 +11,18 @@ use super::read::Reader;
 use super::whole::{vector_read, vector_write};
 use super::write::{Writer, local_number};
 use crate::layout::{ByteVector, Encoding, Layout, LeafKind, NodeId, PathId, Tail};
-use crate::luau::builtins::{BAND, READF32, READF64, RSHIFT, WRITEF32, WRITEF64};
-use crate::luau::{Ast, Block, ExprId, Name, Stmt, assign, increase, local, typed_local};
+use crate::luau::builtins::{BAND, READF32, READF64, WRITEF32, WRITEF64};
+use crate::luau::{Ast, Block, Expr, ExprId, Name, Stmt, assign, increase, local, typed_local};
 
-/// The cursor `behind` bits on, padded up to the next byte.
 pub(super) fn aligned_cursor(ast: &Ast<'_>, behind: u32) -> ExprId {
     let past = ast.add(ast.fixed("Cursor"), ast.number(behind + 7));
     ast.invoke(BAND, [past, ast.hex(0xffff_fff8)])
 }
 
-/// Moves `Cursor`, a writer's or a reader's, up to the next byte, where a padded list starts.
 pub(super) fn align_cursor<'a>(ast: &Ast<'a>) -> Stmt<'a> {
     assign(ast.fixed("Cursor"), aligned_cursor(ast, 0))
 }
 
-/// The nodes of the run of aligned floats that starts at tail `index` of `node`.
 pub(super) fn aligned_run(layout: &Layout, node: NodeId, index: usize) -> Vec<NodeId> {
     let run = layout.tails(node)[index..].iter().map_while(|tail| match *tail {
         Tail::Aligned { node, .. } => Some(node),
@@ -34,36 +31,32 @@ pub(super) fn aligned_run(layout: &Layout, node: NodeId, index: usize) -> Vec<No
     run.collect()
 }
 
-/// Whether tail `index` of `node` is aligned and not the first of its run.
 pub(super) fn continues_run(layout: &Layout, node: NodeId, index: usize) -> bool {
     let tails = layout.tails(node);
     index > 0 && matches!(tails[index], Tail::Aligned { .. }) && matches!(tails[index - 1], Tail::Aligned { .. })
 }
 
-/// Whether a node's tails are all aligned floats, of which it has some: its size is known.
+/// True when a node has aligned-float tails and no variable tails, so its size is bounded statically.
 pub(super) fn is_sized(layout: &Layout, node: NodeId) -> bool {
     let tails = layout.tails(node);
     !tails.is_empty() && tails.iter().all(|tail| matches!(tail, Tail::Aligned { .. }))
 }
 
-/// Moves the cursor past a run of aligned floats of `bits` that starts at bit `start`.
 pub(super) fn past_aligned<'a>(ast: &Ast<'a>, start: Name<'a>, bits: u32) -> Stmt<'a> {
     assign(ast.fixed("Cursor"), ast.add(ast.name(start), ast.number(bits)))
 }
 
-/// The bits a run of aligned floats takes.
 pub(super) fn run_bits(layout: &Layout, nodes: &[NodeId]) -> u32 {
     nodes.iter().map(|node| layout.node(*node).bits).sum()
 }
 
-/// How an aligned float's leaf is written and read: an f32 or an f64.
 #[derive(Clone, Copy)]
 enum Float {
     Single,
     Double,
 }
 
-/// The float of a leaf, none for a double's high word, which its low word's call covers.
+/// Returns `None` for a double's high word because its low word's `f64` read/write covers both.
 fn float_of(kind: LeafKind) -> Option<Float> {
     match kind {
         LeafKind::Value(Encoding::F32) => Some(Float::Single),
@@ -73,7 +66,6 @@ fn float_of(kind: LeafKind) -> Option<Float> {
     }
 }
 
-/// If an aligned tail node is a full-precision 2D or 3D vector, returns its `ByteVector` kind.
 fn aligned_vector(layout: &Layout, node: NodeId) -> Option<ByteVector> {
     layout.byte_vectors(node).into_iter().next()
 }
@@ -99,10 +91,16 @@ impl<'a> Writer<'_, '_, 'a> {
             let base = layout.node(node).base;
             if let Some(vec) = aligned_vector(layout, node) {
                 block.extend(emitter.scope(base, || {
-                    let value = emitter.temp('X');
+                    let read = emitter.read(base);
                     let at = byte_plus(ast, byte, offset);
-                    writes.push(ast.run(ast.invoke(vector_write(vec), [self.stream(), at, ast.name(value)])));
-                    vec![typed_local(value, "Vector3", emitter.read(base))]
+                    if matches!(ast.expr(read), Expr::Name(_)) {
+                        writes.push(ast.run(ast.invoke(vector_write(vec), [self.stream(), at, read])));
+                        Vec::new()
+                    } else {
+                        let value = emitter.temp('X');
+                        writes.push(ast.run(ast.invoke(vector_write(vec), [self.stream(), at, ast.name(value)])));
+                        vec![typed_local(value, "Vector3", read)]
+                    }
                 }));
             } else {
                 block.extend(emitter.scope(base, || {
@@ -130,7 +128,6 @@ impl<'a> Writer<'_, '_, 'a> {
     }
 }
 
-/// The statements that read a run of aligned floats, and one value per node.
 pub(super) struct AlignedReads<'a> {
     pub(super) statements: Block<'a>,
     pub(super) values: Vec<ExprId>,
@@ -147,7 +144,7 @@ impl<'a> Reader<'_, '_, 'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let layout = emitter.layout;
         let byte = emitter.temp('B');
-        let mut out = vec![local(byte, ast.invoke(RSHIFT, [ast.name(start), ast.number(3)]))];
+        let mut out = vec![local(byte, ast.floor_div(ast.name(start), ast.number(8)))];
         let mut values = Vec::new();
         let mut offset = 0;
         for (node_index, &node) in nodes.iter().enumerate() {

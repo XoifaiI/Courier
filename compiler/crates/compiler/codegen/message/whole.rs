@@ -31,7 +31,6 @@ pub(super) enum Direct {
 }
 
 impl Direct {
-    /// The buffer function that writes it.
     pub(super) fn write(self) -> &'static str {
         match self {
             Direct::U8 => WRITEU8,
@@ -42,7 +41,6 @@ impl Direct {
         }
     }
 
-    /// The buffer function that reads it.
     pub(super) fn read(self) -> &'static str {
         match self {
             Direct::U8 => READU8,
@@ -54,18 +52,14 @@ impl Direct {
     }
 }
 
-/// How a leaf of a padded item is stored directly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DirectLeaf {
-    /// With a buffer call of its own.
     Call(Direct),
-    /// A double's high word, which its low word's `Direct::F64` covers.
+    /// A double's high word, covered by its low word's `Direct::F64`.
     HighWord,
 }
 
 impl DirectLeaf {
-    /// How a leaf is stored directly, if it can be: a whole float, or an int of a whole number
-    /// of bytes, starting on a byte.
     pub(super) fn of(leaf: &Leaf) -> Option<DirectLeaf> {
         if !leaf.is_placed() || leaf.is_flag() || !leaf.position().is_multiple_of(8) {
             return None;
@@ -82,7 +76,6 @@ impl DirectLeaf {
         Some(DirectLeaf::Call(call))
     }
 
-    /// The leaf's own buffer call, if it has one.
     pub(super) fn call(self) -> Option<Direct> {
         match self {
             DirectLeaf::Call(call) => Some(call),
@@ -91,7 +84,6 @@ impl DirectLeaf {
     }
 }
 
-/// The Luau `buffer.writevectorf32x*` builtin for `vec`.
 pub(super) fn vector_write(vec: ByteVector) -> &'static str {
     match vec {
         ByteVector::Vec2(_) => WRITEVEC2,
@@ -99,7 +91,6 @@ pub(super) fn vector_write(vec: ByteVector) -> &'static str {
     }
 }
 
-/// The Luau `buffer.readvectorf32x*` builtin for `vec`.
 pub(super) fn vector_read(vec: ByteVector) -> &'static str {
     match vec {
         ByteVector::Vec2(_) => READVEC2,
@@ -107,23 +98,19 @@ pub(super) fn vector_read(vec: ByteVector) -> &'static str {
     }
 }
 
-/// Which axis a leaf is of a vector in `vectors`, read or written whole, if it is one: 0 for the
-/// axis that holds the vector, and 1 or 2 for the others.
+/// Returns the axis index (0, 1, or 2) if `slot` belongs to a whole-read/written byte vector.
 pub(super) fn axis_of(vectors: &[ByteVector], slot: usize) -> Option<usize> {
     vectors.iter().find_map(|vec| vec.axes().iter().position(|axis| axis.index() == slot))
 }
 
-/// The `ByteVector` whose first axis sits at `slot`, if any.
 pub(super) fn vector_at(vectors: &[ByteVector], slot: usize) -> Option<ByteVector> {
     vectors.iter().copied().find(|vec| vec.first().index() == slot)
 }
 
-/// How many items of `bits` each, of one or two bytes, make one 32-bit word.
 fn items_per_word(bits: u32) -> u32 {
     WORD_BITS / bits
 }
 
-/// The loop that reads a list four bytes at a time, and how many items it reads.
 pub(super) struct WordLoop<'a> {
     pub(super) body: Stmt<'a>,
     pub(super) done: ExprId,
@@ -153,7 +140,6 @@ impl<'a> Writer<'_, '_, 'a> {
         (leaves.len() == 1 || has_float || all_raw).then_some(writes)
     }
 
-    /// The path of the vector `vec`.
     fn vector_path(&self, element: NodeId, vec: ByteVector) -> PathId {
         let axis = self.emitter.layout.leaf(element, vec.first()).path;
         self.emitter.layout.path(axis).parent.expect("an axis is a field of its vector")
@@ -164,7 +150,7 @@ impl<'a> Writer<'_, '_, 'a> {
     ///
     /// Measured: written from the item's first byte up, an item had 64 bytes less native code,
     /// but Bench's Entities wrote about 1% slower.
-    fn write_whole_item(
+    pub(super) fn write_whole_item(
         &self,
         element: NodeId,
         writes: &[DirectLeaf],
@@ -337,7 +323,6 @@ impl<'a> Writer<'_, '_, 'a> {
 }
 
 impl<'a> Reader<'_, '_, 'a> {
-    /// The vectors of a node read whole: in a padded list, those of two or three f32s in a row.
     pub(super) fn byte_vectors(&self, context: ReadContext<'a>, node: NodeId) -> Vec<ByteVector> {
         if !context.start.is_aligned() {
             return Vec::new();
@@ -345,7 +330,6 @@ impl<'a> Reader<'_, '_, 'a> {
         self.emitter.layout.byte_vectors(node)
     }
 
-    /// Reads a whole vector (`vec2` or `vector`) into `name`.
     pub(super) fn vector_assign(&self, leaf: &Leaf, vec: ByteVector, name: Name<'a>) -> Stmt<'a> {
         let ast = self.emitter.ast;
         let offset = at_byte(ast, leaf.position() / 8);

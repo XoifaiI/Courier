@@ -36,29 +36,65 @@ local function AppendTo(Stream: Stream, From: Stream)
 			buffer.writeu8(Stream, Last, bit32.band(buffer.readu8(Stream, Last), bit32.lshift(1, Kept) - 1))
 		end
 		if Rest > 0 then
+			local To8 = Body // 8
 			local From8 = (HEADER_BITS + Bits - Rest) // 8
-			buffer.copy(Stream, Body // 8, From, From8, bit32.rshift(Rest + 7, 3))
+			local RestBytes = bit32.rshift(Rest + 7, 3)
+			if RestBytes > INLINE_COPY_MAX then
+				buffer.copy(Stream, To8, From, From8, RestBytes)
+			elseif RestBytes >= 8 then
+				local Offset = 0
+				local End32 = RestBytes - 32
+				while Offset <= End32 do
+					Copy32(Stream, To8 + Offset, From, From8 + Offset)
+					Offset += 32
+				end
+				local End8 = RestBytes - 8
+				while Offset <= End8 do
+					buffer.writef64(Stream, To8 + Offset, buffer.readf64(From, From8 + Offset))
+					Offset += 8
+				end
+				if Offset < RestBytes then
+					buffer.writef64(Stream, To8 + RestBytes - 8, buffer.readf64(From, From8 + RestBytes - 8))
+				end
+			elseif RestBytes >= 4 then
+				buffer.writeu32(Stream, To8, buffer.readu32(From, From8))
+				buffer.writeu32(Stream, To8 + RestBytes - 4, buffer.readu32(From, From8 + RestBytes - 4))
+			elseif RestBytes >= 2 then
+				buffer.writeu16(Stream, To8, buffer.readu16(From, From8))
+				buffer.writeu8(Stream, To8 + RestBytes - 1, buffer.readu8(From, From8 + RestBytes - 1))
+			else
+				buffer.writeu8(Stream, To8, buffer.readu8(From, From8))
+			end
 		end
 	end
 	buffer.writeu32(Stream, HEADER_CURSOR, Body + Rest)
 	if Bytes > 0 then
 		Top -= Bytes
-		if Bytes > 48 then
+		if Bytes > INLINE_COPY_MAX then
 			buffer.copy(Stream, Top, From, FromTop, Bytes)
+		elseif Bytes >= 8 then
+			local Offset = 0
+			local End32 = Bytes - 32
+			while Offset <= End32 do
+				Copy32(Stream, Top + Offset, From, FromTop + Offset)
+				Offset += 32
+			end
+			local End8 = Bytes - 8
+			while Offset <= End8 do
+				buffer.writef64(Stream, Top + Offset, buffer.readf64(From, FromTop + Offset))
+				Offset += 8
+			end
+			if Offset < Bytes then
+				buffer.writef64(Stream, Top + Bytes - 8, buffer.readf64(From, FromTop + Bytes - 8))
+			end
+		elseif Bytes >= 4 then
+			buffer.writeu32(Stream, Top, buffer.readu32(From, FromTop))
+			buffer.writeu32(Stream, Top + Bytes - 4, buffer.readu32(From, FromTop + Bytes - 4))
+		elseif Bytes >= 2 then
+			buffer.writeu16(Stream, Top, buffer.readu16(From, FromTop))
+			buffer.writeu8(Stream, Top + Bytes - 1, buffer.readu8(From, FromTop + Bytes - 1))
 		else
-			local Index = 0
-			while Index + 8 <= Bytes do
-				buffer.writef64(Stream, Top + Index, buffer.readf64(From, FromTop + Index))
-				Index += 8
-			end
-			if Index + 4 <= Bytes then
-				buffer.writeu32(Stream, Top + Index, buffer.readu32(From, FromTop + Index))
-				Index += 4
-			end
-			while Index < Bytes do
-				buffer.writeu8(Stream, Top + Index, buffer.readu8(From, FromTop + Index))
-				Index += 1
-			end
+			buffer.writeu8(Stream, Top, buffer.readu8(From, FromTop))
 		end
 		buffer.writeu32(Stream, HEADER_TOP, Top)
 		buffer.writeu32(Stream, HEADER_LIMIT, Top * 8 - GAP)

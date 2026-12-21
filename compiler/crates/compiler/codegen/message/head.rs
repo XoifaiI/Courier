@@ -27,12 +27,10 @@ use crate::luau::{Ast, Block, Declaration, ExprId, Name, Stmt, assign, local};
 /// How many scaled words a writer keeps at once; their names are reused in turn.
 const SCALED: u32 = 2;
 
-/// `byte + offset`, a place in the buffer counted from the byte held in the local `byte`.
 pub(super) fn byte_plus<'a>(ast: &Ast<'a>, byte: Name<'a>, offset: u32) -> ExprId {
     ast.plus(ast.name(byte), f64::from(offset))
 }
 
-/// `Byte + offset`: a byte of the head, counted from the first.
 pub(super) fn at_byte<'a>(ast: &Ast<'a>, offset: u32) -> ExprId {
     byte_plus(ast, Name::Fixed("Byte"), offset)
 }
@@ -80,7 +78,6 @@ impl<'a> Writer<'_, '_, 'a> {
         parts.into_iter().map(|terms| ast.sum(terms)).collect()
     }
 
-    /// Writes each word straight to its bytes, as the cursor is on a byte.
     fn write_aligned_words(&self, node: NodeId, values: &[ExprId], words: Range<u32>) -> Block<'a> {
         let ast = self.emitter.ast;
         let bits = self.emitter.layout.node(node).bits;
@@ -405,7 +402,6 @@ impl<'a> Reader<'_, '_, 'a> {
         out
     }
 
-    /// Loads the head words of a whole node.
     pub(super) fn load_head(&self, context: ReadContext<'a>, node: NodeId, first: FirstWord) -> Block<'a> {
         self.load_words(context, node, first, 0..self.emitter.layout.node(node).words())
     }
@@ -448,7 +444,6 @@ impl<'a> Reader<'_, '_, 'a> {
         }
     }
 
-    /// Whether a flag's bit is set, in its loaded head word.
     pub(super) fn flag_value(&self, leaf: &Leaf) -> ExprId {
         let ast = self.emitter.ast;
         let word = ast.name(WordLocal::Shifted.name(leaf.word()));

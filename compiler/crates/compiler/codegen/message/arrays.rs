@@ -534,7 +534,7 @@ impl<'a> Reader<'_, '_, 'a> {
         }
         let bits: u32 = nodes.iter().map(|node| emitter.layout.node(*node).bits).sum();
         let past = ast.add(self.cursor(), ast.add(ast.mul(total, ast.number(bits)), ast.number(7)));
-        out.push(local(end, ast.invoke(RSHIFT, [past, ast.number(3)])));
+        out.push(local(end, ast.floor_div(past, ast.number(8))));
         HeadEnd::Hoisted(end)
     }
 

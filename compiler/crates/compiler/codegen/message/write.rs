@@ -13,13 +13,14 @@ use std::ops::Range;
 use super::HeadCheck;
 use super::aligned::{align_cursor, aligned_run, continues_run, is_sized};
 use super::delta::{DeltaFields, ListDelta};
-use super::field_checks::check_fields;
+use super::field_checks::{CheckBinding, CheckSide, check_fields};
+use super::whole::DirectLeaf;
 use crate::codegen::emitter::{Binding, Emitter};
 use crate::codegen::luau_types::{Perspective, batch_parameters, parameters, typed_fields};
 use crate::codegen::options::{Mode, Storage};
 use crate::codegen::pieces::Piece;
-use crate::layout::{Count, EventLayout, Layout, LeafKind, NodeId, PathId, Tail};
-use crate::luau::builtins::{ERROR, MIN, READU32, WRITEU32};
+use crate::layout::{BatchLayout, Count, EventLayout, Layout, LeafKind, NodeId, PathId, Tail};
+use crate::luau::builtins::{BAND, ERROR, MIN, READU32, WRITEU32};
 use crate::luau::{
     BinOp, Block, Compile, ExprId, Function, Name, Stmt, TypedName, assign, increase, local, typed_local, when,
     when_else,
@@ -86,10 +87,6 @@ pub(super) struct Context<'c> {
     pub(super) prefix: &'c str,
     /// The node starts on a byte, inside a padded array, so whole bytes are written directly.
     pub(super) aligned: bool,
-}
-
-impl Context<'_> {
-    pub(super) const TOP: Context<'static> = Context { prefix: "", aligned: false };
 }
 
 /// The Luau locals that hold a node's values while it is written.
@@ -350,15 +347,15 @@ impl<'a> Writer<'_, '_, 'a> {
     fn argument_checks(&self, event: &EventLayout, mode: Mode) -> Block<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let declared = &emitter.schema.events[event.event];
-        let (owner, fields): (&str, &'a [Field<'a>]) = match (mode, event.role) {
+        let (owner, fields, binding): (&str, &'a [Field<'a>], CheckBinding) = match (mode, event.role) {
             (Mode::Api, Role::Reply(function)) => {
                 let function = emitter.schema.function(function);
-                (&function.name, &function.results)
+                (&function.name, &function.results, CheckBinding::None)
             }
-            _ => (&declared.name, &declared.fields),
+            _ => (&declared.name, &declared.fields, CheckBinding::TopLevel(emitter.layout.node(event.node).base)),
         };
         let mut values: Vec<ExprId> = fields.iter().map(|field| ast.name(Name::Field(&field.name))).collect();
-        let checks = check_fields(emitter, owner, fields, &mut values, &|failure, place| {
+        let checks = check_fields(emitter, CheckSide::Write, binding, owner, fields, &mut values, &|failure, place| {
             vec![self.fail(failure.message(place))]
         });
         match (mode, event.role) {
@@ -370,7 +367,8 @@ impl<'a> Writer<'_, '_, 'a> {
     fn message_body(&self, event: &EventLayout) -> Block<'a> {
         let node = event.node;
         let locals = WriteLocals::new(self.emitter, node);
-        let context = Context::TOP;
+        let aligned = self.emitter.layout.channels[event.channel].is_byte_aligned(self.emitter.layout);
+        let context = Context { prefix: "", aligned };
         let mut body = self.delta_start();
         body.extend(self.early_values(node, &locals, context));
         body.extend(self.counts(node, &locals, context));
@@ -385,7 +383,6 @@ impl<'a> Writer<'_, '_, 'a> {
         body
     }
 
-    /// The worst-case bits one message of a sized or tail-free event takes.
     fn fixed_item_bits(&self, event: &EventLayout) -> u32 {
         let layout = self.emitter.layout;
         let mut bits = layout.node(event.node).bits;
@@ -399,7 +396,6 @@ impl<'a> Writer<'_, '_, 'a> {
         bits
     }
 
-    /// Commits `Cursor` (and `Mark` if set) back to the stream header.
     fn commit_batch_header(&self) -> Block<'a> {
         let ast = self.emitter.ast;
         let mut out = vec![self.write_header(Piece::HeaderCursor, self.cursor())];
@@ -414,7 +410,6 @@ impl<'a> Writer<'_, '_, 'a> {
         out
     }
 
-    /// Runs `@utf8` / `@finite` checks over every item of a batch before touching the stream.
     fn batch_argument_checks(&self, event: &EventLayout, count: ExprId) -> Block<'a> {
         let (emitter, ast) = (self.emitter, self.emitter.ast);
         let declared = &emitter.schema.events[event.event];
@@ -427,10 +422,113 @@ impl<'a> Writer<'_, '_, 'a> {
             .iter()
             .map(|field| ast.index(ast.name(Name::Field(&field.name)), ast.name(index)))
             .collect();
-        let checks = check_fields(emitter, &declared.name, &declared.fields, &mut values, &|failure, place| {
-            vec![self.fail(failure.message(place))]
-        });
+        let checks = check_fields(
+            emitter,
+            CheckSide::Write,
+            CheckBinding::None,
+            &declared.name,
+            &declared.fields,
+            &mut values,
+            &|failure, place| vec![self.fail(failure.message(place))],
+        );
         vec![Stmt::For { variable: index, from: ast.number(1), to: count, body: checks }]
+    }
+
+    /// Wire-batched loop for a whole-byte `@batch` event: writes one batch tag, coded count,
+    /// byte-alignment pad, and tight byte-aligned `buffer.write*` item loop per stream chunk.
+    fn batch_wire_body(&self, event: &EventLayout, batch: &BatchLayout, count: ExprId) -> Block<'a> {
+        const MAX_CHUNK: f64 = 1_048_576.0;
+        const BATCH_COUNT_K: u32 = 2;
+        let (emitter, ast) = (self.emitter, self.emitter.ast);
+        let batch_code = emitter.layout.batch_code(event).expect("a batch layout carries a channel code");
+        let stride_bits = emitter.layout.node(batch.node).bits;
+        let overhead = batch_code.width + 48 + 7;
+        let writes: Vec<DirectLeaf> = emitter
+            .layout
+            .leaves(batch.node)
+            .iter()
+            .map(|leaf| DirectLeaf::of(leaf).expect("a wire batch item holds only whole-byte leaves"))
+            .collect();
+        let vectors = emitter.layout.byte_vectors(batch.node);
+        let base = emitter.layout.node(batch.node).base;
+        let batch_index = emitter.temp('I');
+        let byte = emitter.temp('B');
+        let done = emitter.temp('D');
+        let room = emitter.temp('R');
+        let chunk = emitter.temp('K');
+
+        for field in &emitter.schema.events[event.event].fields {
+            let child = emitter.layout.child(base, &field.name);
+            emitter.bind(child, Binding::Column { column: Name::Field(&field.name), position: batch_index });
+        }
+        let item_body =
+            self.write_whole_item(batch.node, &writes, byte, &vectors, Context { prefix: "", aligned: true });
+
+        let avail = || {
+            ast.floor_div(
+                ast.sub(ast.sub(ast.fixed("Limit"), self.cursor()), ast.number(overhead)),
+                ast.number(stride_bits),
+            )
+        };
+        let mut flush_block = self.commit_batch_header();
+        flush_block.push(assign(ast.fixed("Mark"), ast.number(0)));
+        let (rest, aligned, bytes) = (ast.number(0), ast.boolean(false), ast.number(0));
+        flush_block.push(
+            ast.run(
+                emitter.call(Piece::Full, [self.stream(), ast.number(overhead + stride_bits), rest, aligned, bytes]),
+            ),
+        );
+        flush_block.push(assign(self.cursor(), self.header(Piece::HeaderCursor)));
+        flush_block.push(assign(ast.fixed("Limit"), self.header(Piece::HeaderLimit)));
+        flush_block.push(assign(ast.name(room), avail()));
+
+        let mut loop_body = vec![
+            local(room, avail()),
+            when(ast.binary(BinOp::Le, ast.name(room), ast.number(0)), flush_block),
+            local(chunk, ast.invoke(MIN, [ast.sub(count, ast.name(done)), ast.name(room)])),
+            when(ast.gt(ast.name(chunk), ast.number(MAX_CHUNK)), vec![assign(ast.name(chunk), ast.number(MAX_CHUNK))]),
+            assign(
+                self.cursor(),
+                emitter.call(
+                    Piece::AppendBits,
+                    [self.stream(), self.cursor(), ast.number(batch_code.code), ast.number(batch_code.width)],
+                ),
+            ),
+            assign(
+                self.cursor(),
+                emitter.call(
+                    Piece::WriteCoded,
+                    [self.stream(), self.cursor(), ast.sub(ast.name(chunk), ast.number(1)), ast.number(BATCH_COUNT_K)],
+                ),
+            ),
+            when(
+                ast.eq(ast.fixed("Mark"), ast.number(0)),
+                vec![assign(
+                    ast.fixed("Mark"),
+                    ast.add(ast.sub(self.cursor(), emitter.piece(Piece::HeaderBits)), ast.number(1)),
+                )],
+            ),
+            assign(self.cursor(), ast.invoke(BAND, [ast.add(self.cursor(), ast.number(7)), ast.hex(0xffff_fff8)])),
+            local(byte, ast.floor_div(self.cursor(), ast.number(8))),
+            Stmt::For {
+                variable: batch_index,
+                from: ast.add(ast.name(done), ast.number(1)),
+                to: ast.add(ast.name(done), ast.name(chunk)),
+                body: item_body,
+            },
+            increase(self.cursor(), ast.mul(ast.name(chunk), ast.number(stride_bits))),
+            increase(ast.name(done), ast.name(chunk)),
+        ];
+
+        let mut out = vec![
+            local(Name::Fixed("Cursor"), self.header(Piece::HeaderCursor)),
+            local(Name::Fixed("Limit"), self.header(Piece::HeaderLimit)),
+            local(Name::Fixed("Mark"), ast.number(0)),
+            local(done, ast.number(0)),
+            Stmt::While { condition: ast.lt(ast.name(done), count), body: std::mem::take(&mut loop_body) },
+        ];
+        out.extend(self.commit_batch_header());
+        out
     }
 
     /// Chunked register-resident loop for a sized or tail-free `@batch` event: reads `Cursor`
@@ -456,7 +554,8 @@ impl<'a> Writer<'_, '_, 'a> {
 
         let item_body = emitter.scope(base, || {
             let locals = WriteLocals::new(emitter, node);
-            let context = Context::TOP;
+            let aligned = emitter.layout.channels[event.channel].is_byte_aligned(emitter.layout);
+            let context = Context { prefix: "", aligned };
             let mut body = self.early_values(node, &locals, context);
             body.extend(self.head(node, &locals, context, emitter.layout.sent_id(event)));
             body.extend(self.tails(node, &locals, context, emitter.layout.node(node).bits));
@@ -559,12 +658,10 @@ impl<'a> Writer<'_, '_, 'a> {
         out
     }
 
-    /// Whether the message holds a string or buffer, which uses `Top` and `Limit`.
     fn has_bytes(&self, event: &EventLayout) -> bool {
         self.emitter.layout.any_tail(event.node, &|tail| matches!(tail, Tail::Bytes { .. }))
     }
 
-    /// Whether the message holds an Instance, which uses the stream's list of them.
     fn has_instances(&self, event: &EventLayout) -> bool {
         self.emitter.layout.any_tail(event.node, &|tail| matches!(tail, Tail::Instance { .. }))
     }
@@ -614,12 +711,10 @@ fn reply_parameters<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout) -> Optio
     Some(ReplySignature { parameters: all, result })
 }
 
-/// The name of `event`'s writer: `WriteHit`.
 pub(crate) fn writer_name<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout) -> Name<'a> {
     emitter.ast.symbol("writer", format!("Write{}", emitter.schema.events[event.event].name))
 }
 
-/// The name of `event`'s batch writer: `WriteBatchHit`.
 pub(crate) fn batch_writer_name<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout) -> Name<'a> {
     emitter.ast.symbol("batch writer", format!("WriteBatch{}", emitter.schema.events[event.event].name))
 }
@@ -646,7 +741,22 @@ pub(crate) fn batch_writer<'a>(
 
     let sized = is_sized(emitter.layout, event.node);
     let tail_free = emitter.layout.tails(event.node).is_empty();
-    if sized || tail_free {
+    if let Some(batch) = &event.batch {
+        let writer = Writer {
+            emitter,
+            overflow_arguments: Vec::new(),
+            overflow_call: OnceCell::new(),
+            event_name: &declared.name,
+            sender_level: mode.sender_level(),
+            reply: None,
+            mark: Mark::First,
+            sized: true,
+            delta: DeltaFields::of(emitter, event.node),
+        };
+        body.extend(writer.batch_argument_checks(event, count));
+        body.extend(writer.batch_wire_body(event, batch, count));
+        emitter.hoist(&mut body);
+    } else if sized || tail_free {
         let raw_mark = Mark::of(emitter.layout, event.node);
         let mark = if raw_mark == Mark::Unpadded { Mark::Unpadded } else { Mark::First };
         let writer = Writer {
@@ -685,7 +795,6 @@ pub(crate) fn batch_writer<'a>(
     Stmt::Function { name: batch_writer_name(emitter, event), function }
 }
 
-/// The writer function of `event`.
 pub(crate) fn writer<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout, storage: Storage, mode: Mode) -> Stmt<'a> {
     let ast = emitter.ast;
     emitter.begin_function();
@@ -733,7 +842,6 @@ pub(crate) fn writer<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout, storage
     Stmt::Function { name: writer_name(emitter, event), function }
 }
 
-/// `local name: number = value`.
 pub(super) fn local_number<'a>(name: Name<'a>, value: ExprId) -> Stmt<'a> {
     typed_local(name, "number", value)
 }

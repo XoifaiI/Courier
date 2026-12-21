@@ -56,7 +56,7 @@ local MAX_CYCLES = 1000
 local STREAM_BYTES = 4 * 1024 * 1024
 local CONTROL_ROW = "Courier (again)"
 local SENDER = { Name = "BenchPlayer" }
-local COLUMNS: Tests.Form = { Columns = true }
+local COLUMNS: Tests.Form = { Columns = true, DeepColumns = true }
 local LEFT_OUT: { [string]: true } = {
 	QuickNet = true, -- one unreliable call a frame with no size cap, past the 900 bytes Roblox takes
 }

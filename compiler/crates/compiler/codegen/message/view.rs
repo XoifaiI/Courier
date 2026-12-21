@@ -12,7 +12,7 @@ use super::read::{ReadContext, ReadLocals, Reader};
 use crate::codegen::luau_types::{VIEW_COUNT, VIEW_INDEX, VIEW_READ};
 use crate::codegen::pieces::Piece;
 use crate::layout::{NodeId, Shape};
-use crate::luau::builtins::{BAND, BUFFER_COPY, BUFFER_CREATE, ERROR, RSHIFT};
+use crate::luau::builtins::{BAND, BUFFER_COPY, BUFFER_CREATE, ERROR};
 use crate::luau::{
     BinOp, Block, Compile, Entry, ExprId, Name, Stmt, TableStyle, TypedName, increase, local, typed_local, when,
 };
@@ -32,7 +32,7 @@ impl<'a> Reader<'_, '_, 'a> {
         let item_context = ReadContext { head_end: None, checked: false, ..context };
         out.extend(self.refuse_too_many(element, total));
         let (first_byte, start) = (emitter.temp('B'), emitter.temp('S'));
-        out.push(local(first_byte, ast.invoke(RSHIFT, [self.cursor(), ast.number(3)])));
+        out.push(local(first_byte, ast.floor_div(self.cursor(), ast.number(8))));
         out.push(local(start, ast.invoke(BAND, [self.cursor(), ast.number(7)])));
         if self.checks_values() {
             let mut each = Vec::new();
@@ -44,7 +44,7 @@ impl<'a> Reader<'_, '_, 'a> {
         // The view keeps its own copy of its bytes, padded as the frame is: the frame's buffer
         // is reused for the next frame, and a view kept that long must not see it.
         let (length, bytes) = (emitter.temp('L'), emitter.temp('V'));
-        let end_byte = ast.invoke(RSHIFT, [ast.add(self.cursor(), ast.number(7)), ast.number(3)]);
+        let end_byte = ast.floor_div(ast.add(self.cursor(), ast.number(7)), ast.number(8));
         out.push(local(length, ast.sub(end_byte, ast.name(first_byte))));
         let padded = ast.add(ast.name(length), emitter.piece(Piece::ReadPad));
         out.push(local(bytes, ast.invoke(BUFFER_CREATE, [padded])));

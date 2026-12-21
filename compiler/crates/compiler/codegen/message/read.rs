@@ -26,7 +26,7 @@ use crate::codegen::luau_types::sender_type;
 use crate::codegen::options::{Mode, Storage};
 use crate::codegen::pieces::Piece;
 use crate::layout::{ByteVector, Encoding, EventLayout, LeafKind, NodeId, Shape, ShapeId, Tail};
-use crate::luau::builtins::{ERROR, RSHIFT, VECTOR3_NEW};
+use crate::luau::builtins::{ERROR, VECTOR3_NEW};
 use crate::luau::{
     Block, Branch, CallStyle, Compile, Declaration, Entry, ExprId, Function, Name, Stmt, TableStyle, TypedName, assign,
     increase, local, when, when_else,
@@ -113,7 +113,6 @@ impl<'a> ReadLocals<'a> {
     }
 }
 
-/// The name of `event`'s reader: `ReadHit`.
 pub(super) fn reader_name<'a>(emitter: &Emitter<'_, 'a>, event: &EventLayout) -> Name<'a> {
     emitter.ast.symbol("reader", format!("Read{}", emitter.schema.events[event.event].name))
 }
@@ -135,24 +134,20 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         self.emitter.ast.fixed("Cursor")
     }
 
-    /// The byte the cursor is in.
     pub(super) fn cursor_byte(&self) -> ExprId {
         let ast = self.emitter.ast;
-        ast.invoke(RSHIFT, [self.cursor(), ast.number(3)])
+        ast.floor_div(self.cursor(), ast.number(8))
     }
 
-    /// The frame being read.
     pub(super) fn source(&self) -> ExprId {
         self.emitter.ast.fixed("Source")
     }
 
-    /// Where the bits end: the strings' bytes start at `ByteCursor`.
     pub(super) fn bit_limit(&self) -> ExprId {
         let ast = self.emitter.ast;
         ast.mul(ast.fixed("ByteCursor"), ast.number(8))
     }
 
-    /// The bits left between the cursor and the strings.
     pub(super) fn bits_left(&self) -> ExprId {
         self.emitter.ast.sub(self.bit_limit(), self.cursor())
     }
@@ -181,7 +176,6 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         Stmt::Return(vec![ast.number(-1), ast.number(0), ast.number(0)])
     }
 
-    /// Makes the code `make` makes read an item of a view.
     pub(super) fn in_view<T>(&self, make: impl FnOnce() -> T) -> T {
         let outer = self.viewing.replace(true);
         let made = make();
@@ -256,7 +250,6 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         layout.fields(fields).iter().map(|field| self.shape_value(field.shape, leaves, tails, vectors, None)).collect()
     }
 
-    /// Reads a node and returns its value.
     pub(super) fn node_read(
         &self,
         context: ReadContext<'a>,
@@ -691,7 +684,6 @@ impl<'f, 'e, 'a> Reader<'f, 'e, 'a> {
         out.push(Stmt::If { branches, otherwise: None });
     }
 
-    /// Whether the node, or a node inside it, holds an Instance.
     pub(super) fn has_instances(&self, node: NodeId) -> bool {
         self.emitter.layout.any_tail(node, &|tail| matches!(tail, Tail::Instance { .. }))
     }

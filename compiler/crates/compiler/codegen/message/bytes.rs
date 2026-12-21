@@ -8,7 +8,6 @@ use crate::layout::{BytesKind, Count, PathId, ascii_bytes};
 use crate::luau::builtins::{BUFFER_COPY, BUFFER_CREATE, READSTRING, RSHIFT, WRITESTRING};
 use crate::luau::{Ast, Block, ExprId, Name, Stmt, assign, decrease, local, when};
 
-/// The Luau expression for `ascii_bytes(characters)`, for counts known only at run time.
 fn ascii_length(ast: &Ast, characters: ExprId) -> ExprId {
     ast.invoke(RSHIFT, [ast.add(ast.mul(characters, ast.number(7)), ast.number(7)), ast.number(3)])
 }
@@ -24,19 +23,16 @@ impl<'a> Writer<'_, '_, 'a> {
         )]
     }
 
-    /// Makes room for `length` bytes at the back.
     pub(super) fn lower_top(&self, length: ExprId) -> Block<'a> {
         let mut out = vec![decrease(self.emitter.ast.fixed("Top"), length)];
         out.extend(self.limit_at_top());
         out
     }
 
-    /// Copies the string or buffer at `path` to `Top`.
     pub(super) fn copy_bytes(&self, path: PathId, kind: BytesKind, length: ExprId) -> Stmt<'a> {
         self.copy_bytes_at(self.emitter.read(path), kind, length, self.emitter.ast.fixed("Top"))
     }
 
-    /// Copies `length` bytes of the string or buffer `value` to `at`.
     pub(super) fn copy_bytes_at(&self, value: ExprId, kind: BytesKind, length: ExprId, at: ExprId) -> Stmt<'a> {
         let ast = self.emitter.ast;
         let copy = match kind {
@@ -113,7 +109,7 @@ impl<'a> Reader<'_, '_, 'a> {
         if !context.checked {
             let front = match context.head_end {
                 Some(end) => ast.name(end),
-                None => ast.invoke(RSHIFT, [ast.add(self.cursor(), ast.number(7)), ast.number(3)]),
+                None => ast.floor_div(ast.add(self.cursor(), ast.number(7)), ast.number(8)),
             };
             let room = ast.sub(ast.fixed("ByteCursor"), front);
             out.push(when(ast.gt(bytes, room), vec![self.refuse()]));

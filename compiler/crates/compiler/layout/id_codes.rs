@@ -33,18 +33,14 @@ pub struct IdCode {
 }
 
 impl IdCodes {
-    /// The codes of a channel of one event that sends no ids: the event's and the end's are
-    /// empty, and nothing in a frame ends it.
     pub fn without_ids() -> IdCodes {
         IdCodes { codes: vec![IdCode { code: 0, width: 0 }; 2] }
     }
 
-    /// Whether messages start with their event's id.
     pub fn sends_ids(&self) -> bool {
         self.bits() > 0
     }
 
-    /// The widest code: a reader looks a code up in a table of every window this wide.
     pub fn bits(&self) -> u32 {
         self.codes.iter().map(|code| code.width).max().expect("there are symbols")
     }
@@ -74,17 +70,14 @@ impl IdCodes {
         IdCodes { codes: canonical_codes(&widths) }
     }
 
-    /// Whether every code is as wide, and so each symbol's code is the symbol itself.
     pub fn is_even(&self) -> bool {
         self.codes.iter().all(|code| code.width == self.bits())
     }
 
-    /// The fewest bits a code takes: a reader stops once fewer are left.
     pub fn first_bits(&self) -> u32 {
         self.codes.iter().map(|code| code.width).min().expect("there are symbols")
     }
 
-    /// A symbol's code.
     pub fn code(&self, symbol: u32) -> IdCode {
         self.codes[symbol as usize]
     }

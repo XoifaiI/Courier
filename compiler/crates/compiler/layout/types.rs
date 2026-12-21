@@ -19,32 +19,21 @@ use crate::schema::{EnumId, Event, ListForm, Role, Side, UnionId};
 pub const WIRE_FORMAT: u32 = 8;
 
 id! {
-    /// A node in `Layout::nodes`.
     NodeId,
-    /// A path in `Layout::paths`.
     PathId,
-    /// A shape in `Layout::shapes`.
     ShapeId,
-    /// A group in `Layout::groups`.
     GroupId,
-    /// A leaf's index within its node.
     LeafSlot,
-    /// A tail's index within its node.
     TailSlot,
 }
 
-/// The bits in a head word: heads are written and read as words of this many bits.
 pub const WORD_BITS: u32 = 32;
-
-/// The most bits a leaf takes: one head word.
 pub const MAX_LEAF_BITS: u32 = WORD_BITS;
 
-/// The head word that holds a bit position.
 pub fn word_of(position: u32) -> u32 {
     position / WORD_BITS
 }
 
-/// How far into its head word a bit position is.
 pub fn offset_in_word(position: u32) -> u32 {
     position % WORD_BITS
 }
@@ -175,27 +164,22 @@ pub struct Leaf {
 }
 
 impl Leaf {
-    /// A leaf of `bits` bits at bit `position` of its head.
     pub(super) fn placed(kind: LeafKind, path: PathId, bits: u32, position: u32, check_max: Option<u64>) -> Leaf {
         Leaf { kind, path, placement: Placement::Placed { bits, position, check_max } }
     }
 
-    /// Whether the leaf is a single bit that is true or false.
     pub fn is_flag(&self) -> bool {
         matches!(self.kind, LeafKind::Presence | LeafKind::Changed | LeafKind::ByItem | LeafKind::Value(Encoding::Bool))
     }
 
-    /// A leaf that is always 0, with no bits.
     pub(super) fn constant(kind: LeafKind, path: PathId) -> Leaf {
         Leaf { kind, path, placement: Placement::Constant }
     }
 
-    /// Whether the leaf is always 0, takes no bits and is not read from the frame.
     pub fn is_constant(&self) -> bool {
         matches!(self.placement, Placement::Constant)
     }
 
-    /// The enum whose only value the leaf is, when it is a constant enum.
     pub fn constant_enum(&self) -> Option<EnumId> {
         match self.kind {
             LeafKind::Value(Encoding::Enum { id, .. }) if self.is_constant() => Some(id),
@@ -203,17 +187,14 @@ impl Leaf {
         }
     }
 
-    /// Whether the leaf is the constant tag of a union of one variant, which is always that one.
     pub fn is_constant_tag(&self) -> bool {
         self.is_constant() && matches!(self.kind, LeafKind::Tag { .. })
     }
 
-    /// Whether the leaf has bits of its own, rather than being a digit of a group.
     pub fn is_placed(&self) -> bool {
         matches!(self.placement, Placement::Placed { .. })
     }
 
-    /// The bits it takes in the head: 0 when it is packed into a group.
     pub fn bits(&self) -> u32 {
         match self.placement {
             Placement::Placed { bits, .. } => bits,
@@ -221,7 +202,6 @@ impl Leaf {
         }
     }
 
-    /// The bit it starts at, from the start of the node's head: 0 when it is packed into a group.
     pub fn position(&self) -> u32 {
         match self.placement {
             Placement::Placed { position, .. } => position,
@@ -229,8 +209,7 @@ impl Leaf {
         }
     }
 
-    /// The largest value a writer stores, when the leaf's bits could hold more: a reader
-    /// refuses more.
+    /// Upper bound a reader must enforce when `bits` can encode values past the schema range.
     pub fn check_max(&self) -> Option<u64> {
         match self.placement {
             Placement::Placed { check_max, .. } => check_max,
@@ -238,7 +217,6 @@ impl Leaf {
         }
     }
 
-    /// Where the leaf sits in its group's number, if it is packed into one.
     pub fn digit(&self) -> Option<Digit> {
         match self.placement {
             Placement::Placed { .. } | Placement::Constant => None,
@@ -246,7 +224,6 @@ impl Leaf {
         }
     }
 
-    /// The largest value the leaf holds.
     pub fn max_value(&self) -> u64 {
         match self.placement {
             Placement::Placed { bits, check_max, .. } => check_max.unwrap_or_else(|| mask(bits)),
@@ -255,7 +232,14 @@ impl Leaf {
         }
     }
 
-    /// The head word the leaf starts in.
+    pub fn is_whole_byte(&self) -> bool {
+        if !self.is_placed() || self.is_flag() || !self.position().is_multiple_of(8) {
+            return false;
+        }
+        matches!(self.kind, LeafKind::Value(Encoding::F32 | Encoding::F64 { .. }))
+            || matches!(self.bits(), 8 | 16 | WORD_BITS)
+    }
+
     pub fn word(&self) -> u32 {
         word_of(self.position())
     }
@@ -485,37 +469,37 @@ pub struct Node {
 }
 
 impl Node {
-    /// The 32-bit words its head spans.
     pub fn words(&self) -> u32 {
         self.bits.div_ceil(WORD_BITS)
     }
 }
 
-/// One event of a channel.
+/// Compact wire-level batch layout for a whole-byte `@batch` event.
 #[derive(Debug, Clone, PartialEq)]
-pub struct EventLayout {
-    /// Its index in `Schema::events`.
-    pub event: usize,
-    /// Its number among its channel's events, from 1; 0 ends a frame.
+pub struct BatchLayout {
     pub id: u32,
-    /// Its channel's index in `Layout::channels`, whose `ids` hold the code it is sent as.
-    pub channel: usize,
-    pub role: Role,
     pub node: NodeId,
 }
 
-/// One of the two remotes each side sends over.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EventLayout {
+    pub event: usize,
+    pub id: u32,
+    pub channel: usize,
+    pub role: Role,
+    pub node: NodeId,
+    pub batch: Option<BatchLayout>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Remote {
     Reliable,
-    /// For events declared `unreliable`.
     Unreliable,
 }
 
 impl Remote {
     pub const BOTH: [Remote; 2] = [Remote::Reliable, Remote::Unreliable];
 
-    /// The remote an event is sent over.
     pub fn of(event: &Event) -> Remote {
         if event.is_reliable() { Remote::Reliable } else { Remote::Unreliable }
     }
@@ -529,6 +513,22 @@ pub struct Channel {
     pub remote: Remote,
     pub ids: IdCodes,
     pub events: Vec<EventLayout>,
+}
+
+impl Channel {
+    /// Total non-EOF symbols on this channel (all single events plus any wire batch symbols).
+    pub fn symbol_count(&self) -> usize {
+        self.events.len() + self.events.iter().filter(|event| event.batch.is_some()).count()
+    }
+
+    /// Whether every message on this channel leaves the bit cursor on a byte boundary.
+    pub fn is_byte_aligned(&self, layout: &Layout) -> bool {
+        !self.events.is_empty()
+            && self
+                .events
+                .iter()
+                .all(|event| layout.tails(event.node).is_empty() && layout.node(event.node).bits.is_multiple_of(8))
+    }
 }
 
 /// A full-precision vector of 2 (`vec2`) or 3 (`vector`) f32 axes sitting side by side from a
@@ -645,6 +645,12 @@ impl<'a> Layout<'a> {
     /// The code `event` is sent as, `width` bits wide: none in a channel that sends no ids.
     pub fn event_code(&self, event: &EventLayout) -> IdCode {
         self.channels[event.channel].ids.code(event.id)
+    }
+
+    /// The wire batch code of `event`, if it has a dedicated byte-aligned batch format.
+    pub fn batch_code(&self, event: &EventLayout) -> Option<IdCode> {
+        let batch = event.batch.as_ref()?;
+        Some(self.channels[event.channel].ids.code(batch.id))
     }
 
     /// The id `event` is sent as, or None in a channel that sends no ids.

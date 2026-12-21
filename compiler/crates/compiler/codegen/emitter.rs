@@ -166,23 +166,19 @@ impl<'e, 'a> Emitter<'e, 'a> {
         Name::Temp(letter, next)
     }
 
-    /// The runtime's `piece`, which the module declares from here on.
     pub(crate) fn piece(&self, piece: Piece) -> ExprId {
         self.pieces.set(self.pieces.get().with(piece));
         self.ast.fixed(piece.name())
     }
 
-    /// A call of the runtime's function `piece`.
     pub(crate) fn call(&self, piece: Piece, arguments: impl IntoIterator<Item = ExprId>) -> ExprId {
         self.ast.call(self.piece(piece), arguments)
     }
 
-    /// The runtime pieces the module's code used so far.
     pub(crate) fn used_pieces(&self) -> Pieces {
         self.pieces.get()
     }
 
-    /// Forgets the state of the function before, for the next one.
     pub(crate) fn begin_function(&self) {
         self.temporaries.set(0);
         self.bindings.borrow_mut().clear();
@@ -191,7 +187,7 @@ impl<'e, 'a> Emitter<'e, 'a> {
         self.current_scope.set(None);
     }
 
-    /// From now on the value at `path` comes from `binding`; a later binding of the same path wins.
+    /// Binds `path` to `binding`; later bindings for the same path shadow earlier ones.
     pub(crate) fn bind(&self, path: PathId, binding: Binding<'a>) {
         self.bindings.borrow_mut().push((path, binding));
     }
@@ -224,7 +220,6 @@ impl<'e, 'a> Emitter<'e, 'a> {
         self.record(path, expr)
     }
 
-    /// Notes a read of the value at `path`, for `hoist`.
     fn record(&self, path: PathId, expr: ExprId) -> ExprId {
         if let Some(scope) = self.current_scope.get() {
             self.reads.borrow_mut().push(FieldRead { path, expr, scope, hoisted: false });
@@ -245,7 +240,6 @@ impl<'e, 'a> Emitter<'e, 'a> {
         block
     }
 
-    /// Whether `path` is `ancestor` or below it.
     fn is_within(&self, mut path: PathId, ancestor: PathId) -> bool {
         loop {
             if path == ancestor {
@@ -258,7 +252,6 @@ impl<'e, 'a> Emitter<'e, 'a> {
         }
     }
 
-    /// How many steps `path` is below its root.
     fn depth(&self, mut path: PathId) -> usize {
         let mut depth = 0;
         while let Some(parent) = self.layout.path(path).parent {

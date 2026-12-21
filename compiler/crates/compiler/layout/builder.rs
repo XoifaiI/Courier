@@ -14,11 +14,11 @@ use super::numbers::{bits_for, float_steps, mask, rotation_steps, unit_steps};
 use super::order::{MAX_ARRANGED_BITS, arrange};
 use super::packing::{Chunk, group_bits, groups};
 use super::types::{
-    BytesKind, Channel, Count, Digit, Encoding, EventLayout, Group, GroupId, InstanceKind, Layout, Leaf, LeafKind,
-    LeafSlot, MAX_LEAF_BITS, Node, NodeId, Path, PathId, Remote, SORTED_K_BITS, Shape, ShapeField, ShapeId, Tail,
-    TailSlot,
+    BatchLayout, BytesKind, Channel, Count, Digit, Encoding, EventLayout, Group, GroupId, InstanceKind, Layout, Leaf,
+    LeafKind, LeafSlot, MAX_LEAF_BITS, Node, NodeId, Path, PathId, Remote, SORTED_K_BITS, Shape, ShapeField, ShapeId,
+    Tail, TailSlot,
 };
-use crate::schema::{Bounds, Event, Field, ListForm, Schema, Side, Type, TypeId, UnionId};
+use crate::schema::{Bounds, DEFAULT_WEIGHT, Event, Field, ListForm, Schema, Side, Type, TypeId, UnionId};
 
 /// The Exp-Golomb order of a coded length of a string, ascii or buffer: these tend to be longer
 /// than lists.
@@ -202,16 +202,46 @@ impl<'a> Builder<'a> {
         let mut event_indices: Vec<usize> =
             (0..schema.events.len()).filter(|index| is_sent(&schema.events[*index])).collect();
         event_indices.sort_by(|a, b| schema.events[*b].weight.total_cmp(&schema.events[*a].weight));
-        let weights: Vec<f64> = event_indices.iter().map(|index| schema.events[*index].weight).collect();
+        let mut batch_nodes: Vec<Option<NodeId>> = Vec::with_capacity(event_indices.len());
+        let mut batch_count: u32 = 0;
+        for &index in &event_indices {
+            let event = &schema.events[index];
+            let candidate = if event.batch && !event.is_delta() {
+                self.trail.push(Some(&event.name));
+                let base = self.path(None, None);
+                let node =
+                    self.node(0, base, |builder, base| builder.fields_with_delta(&event.fields, base, |_| false))?;
+                self.trail.pop();
+                let meta = self.layout.node(node);
+                let eligible = self.layout.tails(node).is_empty()
+                    && self.layout.groups(node).is_empty()
+                    && meta.bits > 0
+                    && meta.bits.is_multiple_of(8)
+                    && self.layout.leaves(node).iter().all(Leaf::is_whole_byte);
+                eligible.then_some(node)
+            } else {
+                None
+            };
+            if candidate.is_some() {
+                batch_count += 1;
+            }
+            batch_nodes.push(candidate);
+        }
+        let mut weights: Vec<f64> = event_indices.iter().map(|index| schema.events[*index].weight).collect();
+        weights.extend(std::iter::repeat_n(DEFAULT_WEIGHT, batch_count as usize));
         let ids = match event_indices[..] {
-            [lone] if fewest_bits(schema, &schema.events[lone]).is_some_and(|bits| bits >= MIN_BITS_WITHOUT_ID) => {
+            [lone]
+                if batch_count == 0
+                    && fewest_bits(schema, &schema.events[lone]).is_some_and(|bits| bits >= MIN_BITS_WITHOUT_ID) =>
+            {
                 IdCodes::without_ids()
             }
             _ => IdCodes::new(&weights),
         };
         let channel = self.layout.channels.len();
         let mut event_layouts = Vec::with_capacity(event_indices.len());
-        for (position, &index) in event_indices.iter().enumerate() {
+        let mut next_batch_id = event_indices.len() as u32 + 1;
+        for (position, (&index, batch_node)) in event_indices.iter().zip(batch_nodes).enumerate() {
             let event = &schema.events[index];
             let id = position as u32 + 1;
             let code_bits = ids.code(id).width;
@@ -219,7 +249,12 @@ impl<'a> Builder<'a> {
             let base = self.path(None, None);
             let node = self.node(code_bits, base, |builder, base| builder.event_fields(event, base))?;
             self.trail.pop();
-            event_layouts.push(EventLayout { event: index, id, channel, role: event.role, node });
+            let batch = batch_node.map(|batch_node| {
+                let batch_id = next_batch_id;
+                next_batch_id += 1;
+                BatchLayout { id: batch_id, node: batch_node }
+            });
+            event_layouts.push(EventLayout { event: index, id, channel, role: event.role, node, batch });
         }
         Ok(Channel { from, remote, ids, events: event_layouts })
     }
